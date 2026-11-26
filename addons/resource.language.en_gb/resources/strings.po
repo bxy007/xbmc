@@ -27030,7 +27030,7 @@ msgstr ""
 
 #. Help for the Standard Dolby Vision output mode selector.
 msgctxt "#69261"
-msgid "Choose the output mode for Display-Led standard Dolby Vision. IPT-PQc2 is the default path. IPT-PQc2 direct subtitles and YCbCr direct subtitles avoid Core 3 color conversion for higher video precision while bypassing Dolby Vision subtitle tone mapping; if unsupported during playback, output automatically reverts to IPT-PQc2 with a notification."
+msgid "Choose the output mode for Display-Led standard Dolby Vision. IPT-PQc2 is the default path. IPT-PQc2 direct subtitles and YCbCr direct subtitles avoid Core 3 color conversion for higher video precision while bypassing Dolby Vision subtitle tone mapping. In YCbCr direct subtitles mode, IPT-encoded sources (such as Profile 5) automatically fall back to IPT-PQc2 direct subtitles without a notification; if unsupported during playback, output automatically reverts to IPT-PQc2 with a notification."
 msgstr ""
 
 msgctxt "#69262"
@@ -27067,4 +27067,8 @@ msgstr ""
 
 msgctxt "#69270"
 msgid "hardware check failed"
+msgstr ""
+
+msgctxt "#69271"
+msgid "direct IPT-PQc2 subtitles unavailable"
 msgstr ""

@@ -985,21 +985,45 @@ static std::string ParseStatusToken(const std::string& status, const std::string
   return "";
 }
 
+static bool ParseSettledStdStatus(const std::string& status,
+                                  const std::string& prefix,
+                                  bool retrySourceUnavailable,
+                                  std::string& active,
+                                  std::string& reason)
+{
+  active = ParseStatusToken(status, prefix + "active");
+  reason = ParseStatusToken(status, prefix + "reason");
+  const std::string enabled = ParseStatusToken(status, prefix + "enabled");
+  const std::string request = ParseStatusToken(status, prefix + "request");
+  if (request.empty() || request != ParseStatusToken(status, prefix + "handled"))
+    return false;
+  if (reason == "disabled")
+    return enabled == "0" && active == "0";
+  if (enabled != "1" || reason.empty() || reason == "idle" || reason == "settings_blocked" ||
+      reason == "source_changed" || reason == "no_output" || reason == "ycc_requested")
+    return false;
+  if (active == "1")
+    return ParseStatusToken(status, "verify_pending") != "1";
+  return active == "0" && !(reason == "source_unavailable" && retrySourceUnavailable);
+}
+
 void CDolbyVisionAML::ApplyStdOutputSetting()
 {
   const int mode = GetEffectiveStdOutputMode();
-  const bool wantIpt = (mode == 1);
+  const bool wantIpt = (mode == 1 || mode == 2);
   const bool wantYcc = (mode == 2);
 
-  // Disable any inactive route first so direct 1<->2 switches never collide.
-  if (!wantYcc)
-    SetStdSysfs("/sys/module/amdolby_vision/parameters/dv_std_ycc", false);
+  // Mode 2 prefers YCbCr direct subtitles and enables direct IPT as an atomic
+  // kernel fallback for IPT-encoded sources (e.g. Profile 5). Disable IPT
+  // before YCC and enable YCC before IPT to avoid transient intermediate routes.
   if (!wantIpt)
     SetStdSysfs("/sys/module/amdolby_vision/parameters/dv_std_ipt", false);
-  if (wantIpt)
-    SetStdSysfs("/sys/module/amdolby_vision/parameters/dv_std_ipt", true);
+  if (!wantYcc)
+    SetStdSysfs("/sys/module/amdolby_vision/parameters/dv_std_ycc", false);
   if (wantYcc)
     SetStdSysfs("/sys/module/amdolby_vision/parameters/dv_std_ycc", true);
+  if (wantIpt)
+    SetStdSysfs("/sys/module/amdolby_vision/parameters/dv_std_ipt", true);
 }
 
 void CDolbyVisionAML::ProcessStdOutputCheck()
@@ -1039,30 +1063,49 @@ bool CDolbyVisionAML::CheckStdOutputStatus(int mode)
       !aml_is_dv_enable() || aml_dv_dolby_vision_mode() != DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)
     return false;
 
-  const char* statusPath = (mode == 1)
-                               ? "/sys/module/amdolby_vision/parameters/dv_std_ipt_status"
-                               : "/sys/module/amdolby_vision/parameters/dv_std_ycc_status";
-  CSysfsPath sp(statusPath);
-  const auto statusOpt = sp.Get<std::string>();
-  if (!statusOpt)
+  constexpr const char* iptStatusPath = "/sys/module/amdolby_vision/parameters/dv_std_ipt_status";
+  CSysfsPath routeStatus(mode == 1 ? iptStatusPath
+                                  : "/sys/module/amdolby_vision/parameters/dv_std_ycc_status");
+  std::string status = routeStatus.Get<std::string>().value_or("");
+  std::string active;
+  std::string reason;
+  if (!ParseSettledStdStatus(status, "", m_checksLeft != 0, active, reason) ||
+      reason == "disabled")
     return false;
-  const std::string& status = *statusOpt;
-  const std::string active = ParseStatusToken(status, "active");
-  const std::string reason = ParseStatusToken(status, "reason");
-  const std::string request = ParseStatusToken(status, "request");
-  if (ParseStatusToken(status, "enabled") != "1" || request.empty() ||
-      request != ParseStatusToken(status, "handled") || reason.empty() ||
-      reason == "idle" || reason == "disabled" || reason == "settings_blocked" ||
-      reason == "source_changed" || reason == "no_output")
-    return false;
+
+  const bool iptFallback = mode == 2 && active == "0" && reason == "source_ipt";
+  if (iptFallback)
+  {
+    // Current kernels publish both route decisions in one YCC status snapshot.
+    // Older kernels expose the IPT decision only in its separate status file.
+    std::string prefix = "ipt_";
+    if (ParseStatusToken(status, "ipt_enabled").empty())
+    {
+      CSysfsPath iptStatus(iptStatusPath);
+      status = iptStatus.Get<std::string>().value_or("");
+      prefix.clear();
+      if (status.empty())
+      {
+        CSysfsPath iptControl("/sys/module/amdolby_vision/parameters/dv_std_ipt");
+        if (m_checksLeft || (iptControl.Exists() && iptControl.Get<std::string>() != "N"))
+          return false;
+        reason = "disabled";
+      }
+    }
+    if (reason != "disabled" &&
+        !ParseSettledStdStatus(status, prefix, m_checksLeft != 0, active, reason))
+      return false;
+  }
 
   if (active == "1")
   {
-    CLog::Log(LOGINFO, "Dolby Vision: STDV direct mode {} active ({})", mode, status);
+    if (iptFallback)
+      CLog::Log(LOGINFO, "Dolby Vision: STDV direct mode 2 active via direct IPT fallback ({})", status);
+    else
+      CLog::Log(LOGINFO, "Dolby Vision: STDV direct mode {} active ({})", mode, status);
     return true;
   }
-  if (active != "0" || (reason == "source_unavailable" && m_checksLeft))
-    return false;
+
   if (m_requestedCheck.load() != PlaybackCheck::None || m_stdOutputDirty.load())
     return true;
 
@@ -1070,6 +1113,10 @@ bool CDolbyVisionAML::CheckStdOutputStatus(int mode)
   if (reason == "hw_verify_failed")
   {
     reasonId = 69270;
+  }
+  else if (reason == "disabled")
+  {
+    reasonId = 69271;
   }
   else if (reason == "mode")
   {
