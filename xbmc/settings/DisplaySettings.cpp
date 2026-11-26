@@ -110,11 +110,8 @@ static std::string ModeFlagsToString(unsigned int flags, bool identifier)
   return res;
 }
 
-bool kernel_display_is_4k_50_60()
+static bool is_4k_50_60_mode(const std::string& m)
 {
-  CSysfsPath display_mode{"/sys/class/display/mode"};
-  if (!display_mode.Exists()) return false;
-  const std::string m = display_mode.Get<std::string>().value();
   const bool is_4k = (m.find("2160p") != std::string::npos ||
                       m.find("smpte") != std::string::npos);
   const bool is_50_or_60hz = (m.find("60hz") != std::string::npos ||
@@ -122,7 +119,37 @@ bool kernel_display_is_4k_50_60()
   return is_4k && is_50_or_60hz;
 }
 
-std::string compute_bandwidth_safe_fmt_attr(const RESOLUTION_INFO& res)
+bool kernel_display_is_4k_50_60()
+{
+  return is_4k_50_60_mode(CSysfsPath("/sys/class/display/mode").GetOrDefault<std::string>());
+}
+
+static bool kernel_supports_444(const std::string& mode, const std::string& depth)
+{
+  const std::string attr = "444," + depth;
+  const std::string dcCap =
+      CSysfsPath("/sys/class/amhdmitx/amhdmitx0/dc_cap").GetOrDefault<std::string>();
+  if (mode.empty() || dcCap.find(attr) == std::string::npos)
+    return false;
+
+  // dc_cap includes vendor exclusions but does not check this timing's TMDS clock.
+  const std::string request = mode + "," + attr;
+  if (request.size() >= 32) // hdmitx stores a NUL-terminated 32-byte query.
+    return false;
+
+  static std::mutex queryMutex;
+  std::lock_guard lock(queryMutex);
+  constexpr const char* validMode = "/sys/class/amhdmitx/amhdmitx0/valid_mode";
+  std::ofstream query(validMode);
+  query << request;
+  query.close();
+  if (!query)
+    return false;
+  return CSysfsPath(validMode).Get<int>().value_or(0) == 1;
+}
+
+static std::string compute_fmt_attr(const RESOLUTION_INFO& res, const std::string& wireMode,
+                                    bool force422)
 {
   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
   std::string force_cs_arr[] = { "rgb", "420", "422", "444" };
@@ -143,7 +170,7 @@ std::string compute_bandwidth_safe_fmt_attr(const RESOLUTION_INFO& res)
     return fp_attr;
   }
 
-  if (aml_is_force_422_override_active())
+  if (force422)
   {
     logComponentM(LOGDEBUG, LOGVIDEO,
                   "aml_is_force_422_override_active()=1 return=,422,12bit");
@@ -166,7 +193,7 @@ std::string compute_bandwidth_safe_fmt_attr(const RESOLUTION_INFO& res)
   const bool target_is_4k_50_60 = (res.iScreenWidth >= 3840 &&
                                    res.iScreenHeight >= 2160 &&
                                    res.fRefreshRate >= 49.9f);
-  const bool is_4k_50_60 = target_is_4k_50_60 || kernel_display_is_4k_50_60();
+  const bool is_4k_50_60 = target_is_4k_50_60 || is_4k_50_60_mode(wireMode);
   const bool unsafe_cs = (cur_force_cs == 0 || cur_force_cs == 1 || cur_force_cs == 4);
   const bool unsafe_cd = (target_cd == 2 || target_cd == 3);
   const bool guard_active = is_4k_50_60 && unsafe_cs && unsafe_cd;
@@ -185,7 +212,10 @@ std::string compute_bandwidth_safe_fmt_attr(const RESOLUTION_INFO& res)
   if (eff_force_cs > 0)
     fmt_attr += std::string(force_cs_arr[eff_force_cs - 1] + ",").c_str();
   else if (eff_limit_cd >= 2)
-    fmt_attr += is_4k_50_60 ? "422," : "422,";
+  {
+    fmt_attr += (!is_4k_50_60 && kernel_supports_444(wireMode, limit_cd_arr[eff_limit_cd - 1]))
+                    ? "444," : "422,";
+  }
   if (eff_limit_cd > 0)
     fmt_attr += limit_cd_arr[eff_limit_cd - 1].c_str();
 
@@ -199,7 +229,7 @@ std::string compute_bandwidth_safe_fmt_attr(const RESOLUTION_INFO& res)
 
   if (guard_active && eff_force_cs == 3)
   {
-    static std::string s_last_logged_fmt_attr;
+    static thread_local std::string s_last_logged_fmt_attr;
     if (s_last_logged_fmt_attr != fmt_attr)
     {
       logM(LOGINFO,
@@ -213,6 +243,13 @@ std::string compute_bandwidth_safe_fmt_attr(const RESOLUTION_INFO& res)
   }
 
   return fmt_attr;
+}
+
+std::string compute_bandwidth_safe_fmt_attr(const RESOLUTION_INFO& res, const std::string& targetMode)
+{
+  const std::string mode = targetMode.empty()
+      ? CSysfsPath("/sys/class/display/mode").GetOrDefault<std::string>() : targetMode;
+  return compute_fmt_attr(res, mode, aml_is_force_422_override_active());
 }
 
 namespace
@@ -311,10 +348,8 @@ void queue_resolution_ini_persist(const std::string& content)
   bool startWriter = false;
   {
     std::lock_guard<CCriticalSection> lock(g_resIniLock);
-    if (content == g_resIniOnDisk)
-      return;
     g_resIniDesired = content;
-    if (g_resIniWriterActive)
+    if (g_resIniWriterActive || content == g_resIniOnDisk)
       return;
     g_resIniWriterActive = true;
     startWriter = true;
@@ -328,7 +363,7 @@ void queue_resolution_ini_persist(const std::string& content)
     run_resolution_ini_writer();
 }
 
-std::string build_resolution_ini_content(bool nativeGui, const std::string& fmt_attr)
+std::string build_resolution_ini_content(bool nativeGui)
 {
   std::string allfmt_names;
   CSysfsPath amhdmitx0_allfmt_names{"/sys/class/amhdmitx/amhdmitx0/allfmt_names"};
@@ -342,7 +377,7 @@ std::string build_resolution_ini_content(bool nativeGui, const std::string& fmt_
   content += "kernel_hdmimode=" + desktop_info.strId + "\n";
   content += "frac_rate_policy=" + std::to_string(frac) + "\n";
   content += "native_4k_gui=" + std::to_string(nativeGui) + "\n";
-  content += "hdmitx=" + fmt_attr + "\n";
+  content += "hdmitx=" + compute_fmt_attr(desktop_info, desktop_info.strId, false) + "\n";
   content += "allfmt_names=" + allfmt_names + "\n";
   return content;
 }
@@ -370,10 +405,9 @@ bool write_resolution_ini(RESOLUTION_INFO res)
     return true;
   }
 
-  std::string fmt_attr;
   {
     CAmlHdmiWireGuard wire(__FUNCTION__);
-    fmt_attr = compute_bandwidth_safe_fmt_attr(res);
+    const std::string fmt_attr = compute_bandwidth_safe_fmt_attr(res);
 
     CSysfsPath attr_path{"/sys/class/amhdmitx/amhdmitx0/attr"};
     const std::string prev_attr = attr_path.Exists() ? attr_path.Get<std::string>().value() : "";
@@ -398,7 +432,7 @@ bool write_resolution_ini(RESOLUTION_INFO res)
   if (winSystem && winSystem->GetGfxContext().IsFullScreenVideo())
     logComponentM(LOGDEBUG, LOGVIDEO, "write_resolution_ini - fullscreen video active, /flash persist skipped (boot hint stays at desktop)");
   else
-    queue_resolution_ini_persist(build_resolution_ini_content(nativeGui, fmt_attr));
+    queue_resolution_ini_persist(build_resolution_ini_content(nativeGui));
 
   const auto wri_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now() - t_wri_start).count();

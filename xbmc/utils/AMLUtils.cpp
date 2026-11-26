@@ -745,13 +745,14 @@ bool aml_dv_eotf_override_active()
 {
   if (!aml_is_dv_enable())
     return false;
-  const enum DV_TYPE current_dv_type = aml_dv_type();
   const unsigned int current_dv_mode = aml_dv_dolby_vision_mode();
-  const bool engine_in_ipt =
-      (current_dv_mode == DOLBY_VISION_OUTPUT_MODE_IPT ||
-       current_dv_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL);
-  return engine_in_ipt && (current_dv_type == DV_TYPE_DISPLAY_LED ||
-                           current_dv_type == DV_TYPE_PLAYER_LED_LLDV);
+  if (current_dv_mode != DOLBY_VISION_OUTPUT_MODE_IPT &&
+      current_dv_mode != DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)
+    return false;
+  // The video processor and VS10 can select a different transport from the saved preference.
+  CSysfsPath type{"/sys/module/amdolby_vision/parameters/xbmc_dv_type"};
+  const int wireType = type.Exists() ? type.Get<int>().value_or(aml_dv_type()) : aml_dv_type();
+  return wireType == DV_TYPE_DISPLAY_LED || wireType == DV_TYPE_PLAYER_LED_LLDV;
 }
 
 unsigned int aml_dv_dolby_vision_mode()
@@ -1792,7 +1793,8 @@ void aml_dv_off(bool restoreFollows)
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_hdr10_for_dv_ll_inject_num", 0);
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vsvdb_inject", false);
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vsvdb_inject_num", 0);
-  CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vsvdb_payload", std::string{});
+  // A zero-byte write never reaches the sysfs setter. A newline clears the payload.
+  CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vsvdb_payload", '\n');
   aml_dv_write_vsvdb_policy();
   aml_dv_clear_stream_metadata();
 
@@ -3111,27 +3113,12 @@ bool aml_set_display_resolution(const RESOLUTION_INFO &res, std::string framebuf
   {
     if (display_mode.Exists())
     {
-      const bool dv_on = aml_is_dv_enable();
-      const bool target_is_4k_50_60 = (res.iScreenWidth >= 3840 &&
-                                        res.iScreenHeight >= 2160 &&
-                                        res.fRefreshRate >= 49.9f);
-      const bool dv_eotf_override = aml_dv_eotf_override_active();
-      if (!dv_on || (target_is_4k_50_60 && !dv_eotf_override))
+      if (!aml_dv_eotf_override_active())
       {
         CSysfsPath attr_path{"/sys/class/amhdmitx/amhdmitx0/attr"};
-        const std::string prev_attr = attr_path.Exists() ? attr_path.Get<std::string>().value() : "";
-        const std::string fmt_attr = compute_bandwidth_safe_fmt_attr(res);
-        {
-          CAmlDvWireStep step("attr_pre");
-          attr_path.Set(fmt_attr);
-        }
-        if (dv_on && target_is_4k_50_60)
-          logM(LOGDEBUG, "aml_set_display_resolution - DV-on bandwidth-safe attr pre-write before 4K@50/60 mode change: was=[{}] new=[{}] {}",
-               prev_attr, fmt_attr, (prev_attr != fmt_attr) ? "CHANGED" : "unchanged");
-      }
-      else if (dv_on && target_is_4k_50_60 && dv_eotf_override)
-      {
-        logM(LOGDEBUG, "aml_set_display_resolution - 4K@50/60 with DV EOTF override active (DV-Std/LL): SKIP attr pre-write to avoid amvecm vs kernel-forced-wire mismatch");
+        const std::string fmt_attr = compute_bandwidth_safe_fmt_attr(res, mode);
+        CAmlDvWireStep step("attr_pre");
+        attr_path.Set(fmt_attr);
       }
       const auto t_dm_start = std::chrono::steady_clock::now();
       {
