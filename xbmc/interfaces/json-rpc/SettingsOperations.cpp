@@ -26,6 +26,12 @@
 #include "settings/lib/SettingSection.h"
 #include "utils/StringUtils.h"
 #include "utils/Variant.h"
+#if defined(HAS_LIBAMCODEC)
+#include "utils/AMLUtils.h"
+#endif
+
+#include <limits>
+#include <unordered_set>
 
 using namespace JSONRPC;
 
@@ -197,13 +203,85 @@ JSONRPC_STATUS CSettingsOperations::GetSettings(const std::string &method, ITran
   return OK;
 }
 
+static bool IsHiddenModalCoreElecSettingWritable(const std::string& canonicalId)
+{
+#if defined(HAS_LIBAMCODEC)
+  static const std::unordered_set<std::string> kWritableAllowlist = {
+      // Display Device: Dolby Vision profile
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_INJECT,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_DV_HDMI_FORMAT,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_DV_CUSTOM_PRIMARIES,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_MAX_LUM,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_DV_MIN_LUM,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_DV_WP_PRESET,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_DV_WP_X,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_DV_WP_Y,
+      // Display Device: HDR10 profile
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_OVERRIDE,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_HDMI_FORMAT,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_CS,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_CUSTOM_PRIMARIES,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_MAX_LUM,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_MIN_LUM,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_WP_PRESET,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_WP_X,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_WP_Y,
+      // Display Device: SDR profile & projector calculator memory
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_OVERRIDE,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_HDMI_FORMAT,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_CS,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_CUSTOM_PRIMARIES,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_MAX_LUM,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_MIN_LUM,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_WP_PRESET,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_WP_X,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_WP_Y,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_OSD_NITS,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_PROJ_SIZE,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_PROJ_ASPECT,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_PROJ_GAIN_PRESET,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_PROJ_GAIN_CUSTOM,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_PROJ_LUMENS,
+      // VS10 modal settings
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR8,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR10,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR_BOOST,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR_SRC_MAX_NITS,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10_DYNAMIC_L1,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10PLUS,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRHLG,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_DV,
+  };
+  return kWritableAllowlist.count(canonicalId) > 0;
+#else
+  (void)canonicalId;
+  return false;
+#endif
+}
+
+static bool IsHiddenModalCoreElecSettingReadable(const std::string& canonicalId)
+{
+  if (IsHiddenModalCoreElecSettingWritable(canonicalId))
+    return true;
+#if defined(HAS_LIBAMCODEC)
+  // Derived VSVDB hex payload is readable for diagnostics but never writable.
+  if (canonicalId == CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_PAYLOAD)
+    return true;
+#endif
+  return false;
+}
+
 JSONRPC_STATUS CSettingsOperations::GetSettingValue(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
 {
   std::string settingId = parameterObject["setting"].asString();
 
   SettingPtr setting = CServiceBroker::GetSettingsComponent()->GetSettings()->GetSetting(settingId);
-  if (setting == nullptr ||
-      !setting->IsVisible())
+  if (setting == nullptr)
+    return InvalidParams;
+  const std::string& canonicalId = setting->GetId();
+  if (!setting->IsVisible() && !IsHiddenModalCoreElecSettingReadable(canonicalId))
     return InvalidParams;
 
   CVariant value;
@@ -227,7 +305,7 @@ JSONRPC_STATUS CSettingsOperations::GetSettingValue(const std::string &method, I
 
   case SettingType::List:
   {
-    SerializeSettingListValues(CServiceBroker::GetSettingsComponent()->GetSettings()->GetList(settingId), value);
+    SerializeSettingListValues(CServiceBroker::GetSettingsComponent()->GetSettings()->GetList(canonicalId), value);
     break;
   }
 
@@ -242,15 +320,51 @@ JSONRPC_STATUS CSettingsOperations::GetSettingValue(const std::string &method, I
   return OK;
 }
 
+#if defined(HAS_LIBAMCODEC)
+static CVariant GetAmlSettingRevisionValue(const SettingPtr& setting)
+{
+  // XML serialization rounds doubles. Compare the typed value for RPC gain changes.
+  if (setting->GetType() == SettingType::Number)
+    return CVariant(std::static_pointer_cast<CSettingNumber>(setting)->GetValue());
+
+  std::string value;
+  bool isDefault;
+  setting->GetCommittedSnapshot(value, isDefault);
+  return CVariant(value);
+}
+#endif
+
 JSONRPC_STATUS CSettingsOperations::SetSettingValue(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
 {
   std::string settingId = parameterObject["setting"].asString();
   CVariant value = parameterObject["value"];
 
   SettingPtr setting = CServiceBroker::GetSettingsComponent()->GetSettings()->GetSetting(settingId);
-  if (setting == nullptr ||
-      !setting->IsVisible())
+  if (setting == nullptr)
     return InvalidParams;
+  const std::string& canonicalId = setting->GetId();
+  if (!setting->IsVisible() && !IsHiddenModalCoreElecSettingWritable(canonicalId))
+    return InvalidParams;
+
+#if defined(HAS_LIBAMCODEC)
+  if (aml_is_display_profile_setting(canonicalId))
+  {
+    if (!aml_rpc_apply_display_profile_setting(canonicalId, &value))
+      return InvalidParams;
+    result = true;
+    return OK;
+  }
+  // Only serialize Amlogic desktop/projector/VS10 settings (never hold a transaction lock around
+  // arbitrary Kodi settings whose callbacks can stop WebServer or show modal dialogs).
+  const bool amlSerialized = aml_is_serialized_setting(canonicalId);
+  std::unique_lock<std::recursive_mutex> amlLock(aml_settings_commit_mutex(), std::defer_lock);
+  CVariant amlBeforeVal;
+  if (amlSerialized)
+  {
+    amlLock.lock();
+    amlBeforeVal = GetAmlSettingRevisionValue(setting);
+  }
+#endif
 
   switch (setting->GetType())
   {
@@ -262,11 +376,22 @@ JSONRPC_STATUS CSettingsOperations::SetSettingValue(const std::string &method, I
     break;
 
   case SettingType::Integer:
+  {
     if (!value.isInteger() && !value.isUnsignedInteger())
       return InvalidParams;
 
-    result = std::static_pointer_cast<CSettingInt>(setting)->SetValue((int)value.asInteger());
+#if defined(HAS_LIBAMCODEC)
+    if (amlSerialized &&
+        (value.isUnsignedInteger()
+             ? value.asUnsignedInteger() > static_cast<uint64_t>(std::numeric_limits<int>::max())
+             : value.asInteger() < std::numeric_limits<int>::min() ||
+                   value.asInteger() > std::numeric_limits<int>::max()))
+      return InvalidParams;
+#endif
+    result = std::static_pointer_cast<CSettingInt>(setting)->SetValue(
+        static_cast<int>(value.asInteger()));
     break;
+  }
 
   case SettingType::Number:
     if (!value.isDouble())
@@ -291,7 +416,7 @@ JSONRPC_STATUS CSettingsOperations::SetSettingValue(const std::string &method, I
     for (CVariant::const_iterator_array itValue = value.begin_array(); itValue != value.end_array(); ++itValue)
       values.push_back(*itValue);
 
-    result = CServiceBroker::GetSettingsComponent()->GetSettings()->SetList(settingId, values);
+    result = CServiceBroker::GetSettingsComponent()->GetSettings()->SetList(canonicalId, values);
     break;
   }
 
@@ -301,6 +426,19 @@ JSONRPC_STATUS CSettingsOperations::SetSettingValue(const std::string &method, I
     return InvalidParams;
   }
 
+#if defined(HAS_LIBAMCODEC)
+  if (amlSerialized && result.asBoolean())
+  {
+    const CVariant amlAfterVal = GetAmlSettingRevisionValue(setting);
+    if (amlAfterVal != amlBeforeVal)
+    {
+      aml_bump_setting_field_version(canonicalId);
+      if (aml_is_projector_setting(canonicalId))
+        aml_projector_settings_version().fetch_add(1, std::memory_order_acq_rel);
+    }
+  }
+#endif
+
   return OK;
 }
 
@@ -309,9 +447,28 @@ JSONRPC_STATUS CSettingsOperations::ResetSettingValue(const std::string &method,
   std::string settingId = parameterObject["setting"].asString();
 
   SettingPtr setting = CServiceBroker::GetSettingsComponent()->GetSettings()->GetSetting(settingId);
-  if (setting == nullptr ||
-      !setting->IsVisible())
+  if (setting == nullptr)
     return InvalidParams;
+  const std::string& canonicalId = setting->GetId();
+  if (!setting->IsVisible() && !IsHiddenModalCoreElecSettingWritable(canonicalId))
+    return InvalidParams;
+
+#if defined(HAS_LIBAMCODEC)
+  if (aml_is_display_profile_setting(canonicalId))
+  {
+    if (!aml_rpc_apply_display_profile_setting(canonicalId, nullptr))
+      return InvalidParams;
+    return ACK;
+  }
+  const bool amlSerialized = aml_is_serialized_setting(canonicalId);
+  std::unique_lock<std::recursive_mutex> amlLock(aml_settings_commit_mutex(), std::defer_lock);
+  CVariant amlBeforeVal;
+  if (amlSerialized)
+  {
+    amlLock.lock();
+    amlBeforeVal = GetAmlSettingRevisionValue(setting);
+  }
+#endif
 
   switch (setting->GetType())
   {
@@ -328,6 +485,19 @@ JSONRPC_STATUS CSettingsOperations::ResetSettingValue(const std::string &method,
   default:
     return InvalidParams;
   }
+
+#if defined(HAS_LIBAMCODEC)
+  if (amlSerialized)
+  {
+    const CVariant amlAfterVal = GetAmlSettingRevisionValue(setting);
+    if (amlAfterVal != amlBeforeVal)
+    {
+      aml_bump_setting_field_version(canonicalId);
+      if (aml_is_projector_setting(canonicalId))
+        aml_projector_settings_version().fetch_add(1, std::memory_order_acq_rel);
+    }
+  }
+#endif
 
   return ACK;
 }

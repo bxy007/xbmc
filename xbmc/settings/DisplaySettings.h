@@ -11,6 +11,7 @@
 #include "settings/ISubSettings.h"
 #include "settings/lib/ISettingCallback.h"
 #include "threads/CriticalSection.h"
+#include "utils/AMLUtils.h"
 #include "utils/Observer.h"
 #include "windowing/Resolution.h"
 
@@ -168,12 +169,24 @@ private:
   float m_verticalShift;      // current vertical shift
   bool  m_nonLinearStretched;   // current non-linear stretch
 
-  bool m_resolutionChangeAborted;
   mutable CCriticalSection m_critical;
 };
 
+struct AmlVerifiedBootHint
+{
+  std::string modeName;
+  int fracRatePolicy{-1};
+  unsigned int expectedDvMode{DOLBY_VISION_OUTPUT_MODE_BYPASS};
+  AmlHdmiWirePlan plan;
+  unsigned int edidGen{0};
+};
+
+std::string compute_sdr_target_fmt_attr(const RESOLUTION_INFO& res,
+                                        const std::string& targetMode = "");
 bool write_resolution_ini(RESOLUTION_INFO res);
 bool write_current_resolution_ini();
+void persist_current_resolution_ini_boot_hint(const AmlVerifiedBootHint& hint);
+bool kernel_supports_hdmi_fmt(const std::string& mode, const std::string& cs, const std::string& depth);
 std::string compute_bandwidth_safe_fmt_attr(const RESOLUTION_INFO& res,
                                             const std::string& targetMode = {});
 bool kernel_display_is_4k_50_60();

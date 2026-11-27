@@ -15,7 +15,11 @@ extern "C" {
 #include <libavutil/pixfmt.h>
 }
 
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -55,6 +59,23 @@ enum DV_MODE : int
   DV_MODE_OFF
 };
 
+enum DV_GUI_MODE : int
+{
+  DV_GUI_SDR = 0,
+  DV_GUI_HDR10 = 1,
+  DV_GUI_DV = 2
+};
+
+enum AmlHdmiFormat : int
+{
+  AML_HDMI_FMT_AUTO = 0,
+  AML_HDMI_FMT_444_12BIT = 1,
+  AML_HDMI_FMT_422_12BIT = 2,
+  AML_HDMI_FMT_444_10BIT = 3,
+  AML_HDMI_FMT_422_10BIT = 4,
+  AML_HDMI_FMT_444_8BIT = 5
+};
+
 enum DV_TYPE : int
 {
   DV_TYPE_DISPLAY_LED = 0,
@@ -81,6 +102,7 @@ enum DV_COLORIMETRY : int
 
 #define FLAG_FORCE_DOVI_LL      (unsigned int)(0x4000)
 #define FLAG_FORCE_RGB_OUTPUT   (unsigned int)(0x8000)
+#define FLAG_FORCE_HDMI_PKT     (unsigned int)(0x8000000)
 #define FLAG_TOGGLE_FRAME       (unsigned int)(0x80000000)
 
 #define DOLBY_VISION_LL_DISABLE (unsigned int)(0)
@@ -117,6 +139,7 @@ struct AMLHdmiAudioCaps
 };
 AMLHdmiAudioCaps aml_get_hdmi_audio_caps();
 bool aml_display_support_dv_ll();
+bool aml_display_support_dv_ll_rgb444();
 bool aml_display_support_dv_std();
 bool aml_display_support_3d();
 bool aml_display_is_widescreen();
@@ -130,8 +153,12 @@ bool aml_support_vp9();
 bool aml_support_av1();
 bool aml_support_dolby_vision();
 bool aml_dolby_vision_enabled();
+bool aml_dv_enabled();
+enum DV_GUI_MODE aml_dv_gui_mode();
+unsigned int aml_dv_gui_output_mode();
 std::string aml_dv_output_mode_to_string(unsigned int mode);
 std::string aml_dv_mode_to_string(enum DV_MODE mode);
+std::string aml_dv_gui_mode_to_string(enum DV_GUI_MODE mode);
 std::string aml_dv_type_to_string(enum DV_TYPE type);
 void aml_dv_set_vs10_mode(unsigned int mode, StreamHdrType hdrType, bool force = false);
 void aml_dv_wait_video_off(int timeout);
@@ -150,13 +177,15 @@ bool aml_dv_apply_pending_output();
 bool aml_dv_playback_active();
 void aml_dv_restore_gui_osd_max();
 void aml_dv_set_osd_max(int max);
-int aml_dv_osd_max_nits();
+int aml_dv_osd_max_nits(std::optional<unsigned int> targetMode = std::nullopt);
+void aml_dv_push_osd_srgb();
 bool aml_dv_bdj_overlay_visible();
 int  aml_dv_sdr_boost_param();
 void aml_dv_set_sdr_source_max_nits(int value);
 void aml_apply_hdr10_overrides();
 bool aml_is_dv_enable();
 bool aml_is_force_422_override_active();
+std::optional<AmlHdmiFormat> aml_dv_active_hdmi_format();
 bool aml_dv_player_led_output_active(StreamHdrType hdrType, unsigned int bitDepth);
 bool aml_dv_eotf_override_active();
 void aml_set_bdj_overlay_active(bool active);
@@ -164,6 +193,32 @@ std::string aml_get_plane_state_diag();
 void aml_dv_display_trigger();
 void aml_dv_display_trigger_tick();
 void aml_dv_display_auto_now();
+
+class CDVCoreGuard
+{
+public:
+  enum class Acquire
+  {
+    Wait,
+    Abortable,
+    TryOnce,
+  };
+
+  explicit CDVCoreGuard(const char* tag, Acquire mode = Acquire::Wait);
+  ~CDVCoreGuard();
+  bool Owns() const { return m_owns; }
+  CDVCoreGuard(const CDVCoreGuard&) = delete;
+  CDVCoreGuard& operator=(const CDVCoreGuard&) = delete;
+
+private:
+  static thread_local int s_lockDepth;
+  const char* m_tag;
+  const char* m_prevHolder{nullptr};
+  bool m_owns{false};
+  bool m_diag{false};
+  bool m_outermost{false};
+  std::chrono::steady_clock::time_point m_acquired{};
+};
 
 class CAmlHdmiWireGuard
 {
@@ -192,11 +247,17 @@ private:
   const char* m_prevTag;
   int64_t m_prevSinceMs;
 };
-void aml_dv_start();
+void aml_dv_start(bool force = false);
+void aml_dv_apply_desktop_bypass();
+bool aml_dv_apply_desktop_start(bool force = false);
+void aml_dv_mark_deferred_desktop_reconcile();
+uint64_t aml_dv_playback_session_generation();
+void aml_dv_process_deferred_close();
 void aml_dv_set_subtitles(bool visible);
 int aml_dv_l5_subs_signal_mode();
 void aml_dv_push_l5_flags();
 void aml_dv_set_xbmc_osd(bool osd_active);
+unsigned int aml_vs10_by_hdrtype(StreamHdrType hdrType, unsigned int bitDepth);
 unsigned int aml_vs10_by_setting(const std::string setting);
 enum DV_MODE aml_dv_mode();
 enum DV_TYPE aml_dv_type();
@@ -217,7 +278,11 @@ void aml_set_audio_passthrough(bool passthrough);
 void aml_set_3d_video_mode(unsigned int mode, bool framepacking_support, int view_mode);
 bool aml_mode_to_resolution(const char *mode, RESOLUTION_INFO &res);
 bool aml_get_native_resolution(RESOLUTION_INFO &res);
-bool aml_set_native_resolution(const RESOLUTION_INFO &res, std::string framebuffer_name, const int stereo_mode, bool force_mode_switch);
+bool aml_set_native_resolution(const RESOLUTION_INFO& res,
+                               std::string framebuffer_name,
+                               int stereo_mode,
+                               bool force_mode_switch,
+                               bool apply_pending_output = true);
 bool aml_probe_resolutions(std::vector<RESOLUTION_INFO> &resolutions);
 bool aml_set_display_resolution(const RESOLUTION_INFO &res, std::string framebuffer_name, bool force_mode_switch);
 void aml_handle_scale(const RESOLUTION_INFO &res);
@@ -239,20 +304,15 @@ unsigned int aml_dv_video_processor_mode();
 unsigned int aml_dv_active_video_processor_mode();
 unsigned int aml_dv_display_caps_generation();
 void aml_dv_notify_display_caps_changed();
+unsigned int aml_dv_edid_generation();
+bool aml_dv_refresh_edid_generation();
+int aml_display_dv_ll_rgb_max_bits();
 void aml_dv_set_disc_session(bool active);
 
 bool aml_dv_vs10_converting();
 bool aml_dv_refresh_vs10_converting(StreamHdrType hdrType, unsigned int bitDepth);
 bool aml_dv_vsvdb_v1_enabled();
 void aml_dv_write_vsvdb_policy();
-void set_vsvdb_payload_ver(enum DV_TYPE dv_type, int max_lum_nits_value, int source_max_pq);
-std::string aml_compute_vsvdb_payload(enum DV_TYPE dv_type, int max_lum_nits_value, int source_max_pq);
-int aml_dv_effective_max_lum_nits(int dvType);
-std::string aml_build_vsvdb_payload_v1(bool syncSettings);
-std::string aml_build_vsvdb_payload_v2(enum DV_TYPE dv_type, bool syncSettings);
-void CalculateVSVDBPayload();
-void CalculateVSVDBPayload_2(enum DV_TYPE dv_type);
-
 void aml_set_audio_ddr_urgent(bool enable);
 void aml_reset_audio_from_vs10_change();
 void aml_reset_audio_from_player_open();
@@ -290,3 +350,227 @@ bool aml_fill_vsvdb_primaries_from_edid(AmlDvCapSnapshot& out);
  * \brief Prefer DV VSVDB primaries from dv_cap; if unavailable, use base EDID.
  */
 bool aml_ensure_display_vsvdb_primaries(AmlDvCapSnapshot& out);
+
+enum class AmlDisplayProfileMode : int
+{
+  DV = 0,
+  HDR = 1,
+  SDR = 2
+};
+
+enum AmlDisplayGamut : int
+{
+  AML_GAMUT_P3 = 0,
+  AML_GAMUT_BT2020 = 1,
+  AML_GAMUT_BT709 = 2,
+  AML_GAMUT_DISPLAY = 3,
+  AML_GAMUT_EPSON_LS12000 = 4,
+  AML_GAMUT_ADOBERGB = 5,
+  AML_GAMUT_CUSTOM = 6
+};
+
+enum AmlWhitePointPreset : int
+{
+  AML_WP_D65 = 0,
+  AML_WP_WOLED_AWP = 1,
+  AML_WP_QDOLED_AWP = 2,
+  AML_WP_JUDD_VOSS = 3,
+  AML_WP_CUSTOM = 4
+};
+
+struct AmlDisplayEdidInfo
+{
+  bool hasDv{false};
+  bool hasDvPrimaries{false};
+  bool hasDvMin{false};
+  bool hasDvWhitePoint{false};
+  double dvWpX{0.3127};
+  double dvWpY{0.3290};
+  int dvVer{0};
+  int dvMaxNits{0};
+  double dvMinNits{0.0};
+  int dvMatchedGamut{AML_GAMUT_DISPLAY};
+  std::array<double, 6> dvPrimaries{0.680, 0.320, 0.265, 0.690, 0.150, 0.060};
+
+  bool hasHdr10{false};
+  bool hasHdrStaticLum{false};
+  bool hasHdrMin{false};
+  int hdrMaxNits{0};
+  int hdrAvgNits{0};
+  double hdrMinNits{0.0};
+
+  bool hasBaseEdid{false};
+  bool hasBaseWhitePoint{false};
+  std::array<double, 6> basePrimaries{0.640, 0.330, 0.300, 0.600, 0.150, 0.060};
+  double baseWpX{0.3127};
+  double baseWpY{0.3290};
+};
+
+struct AmlDisplayProfileConfig
+{
+  bool overrideEnabled{false};
+  int hdmiFormat{AML_HDMI_FMT_AUTO};
+  int gamut{AML_GAMUT_BT2020};
+  std::array<double, 6> customPrimaries{0.680, 0.320, 0.265, 0.690, 0.150, 0.060};
+  int maxLumNits{1000};
+  double minLumNits{0.0};
+  int wpPreset{AML_WP_D65};
+  double wpX{0.3127};
+  double wpY{0.3290};
+  int sdrOsdNits{100};
+};
+
+bool aml_read_display_edid_info(AmlDisplayEdidInfo& out);
+AmlDisplayProfileConfig aml_default_display_profile(AmlDisplayProfileMode mode);
+AmlDisplayProfileConfig aml_load_display_profile(AmlDisplayProfileMode mode);
+AmlDisplayProfileConfig aml_load_desktop_effective_display_profile(AmlDisplayProfileMode mode);
+AmlDisplayProfileMode aml_display_profile_mode(unsigned int outputMode, DV_TYPE type);
+AmlDisplayProfileConfig aml_effective_display_profile(AmlDisplayProfileMode mode,
+                                                       const AmlDisplayProfileConfig& saved,
+                                                       const AmlDisplayEdidInfo& edid);
+AmlDisplayProfileConfig aml_current_display_profile(AmlDisplayProfileMode mode, DV_TYPE type,
+                                                    std::array<double, 6>* prim = nullptr);
+AmlDisplayProfileConfig aml_current_desktop_display_profile(AmlDisplayProfileMode mode, DV_TYPE type,
+                                                            std::array<double, 6>* prim = nullptr);
+struct AmlPendingDesktopHdmiFormatPreview
+{
+  int candidateFormat{AML_HDMI_FMT_AUTO};
+  int previousFormat{AML_HDMI_FMT_AUTO};
+  uint64_t configVersion{0};
+};
+
+bool aml_save_display_profile(AmlDisplayProfileMode mode, const AmlDisplayProfileConfig& cfg);
+bool aml_commit_display_profile_dialog(AmlDisplayProfileMode mode,
+                                       const AmlDisplayProfileConfig& initialProfile,
+                                       const AmlDisplayProfileConfig& draft,
+                                       bool wasReset,
+                                       std::optional<AmlPendingDesktopHdmiFormatPreview>* outPendingHdmiFormat,
+                                       int* errStringId = nullptr);
+std::recursive_mutex& aml_settings_commit_mutex();
+std::atomic<uint64_t>& aml_projector_settings_version();
+uint64_t aml_setting_field_version(const std::string& id);
+uint64_t aml_bump_setting_field_version(const std::string& id);
+bool aml_is_projector_setting(const std::string& id);
+bool aml_is_vs10_setting(const std::string& id);
+bool aml_is_serialized_setting(const std::string& settingId);
+bool aml_can_set_display_resolution(const RESOLUTION_INFO& res, bool force_mode_switch);
+void aml_resolve_whitepoint_xy(int preset, double customX, double customY, double& outX, double& outY);
+bool aml_resolve_gamut_primaries(int gamut,
+                                 const std::array<double, 6>& customPrim,
+                                 const AmlDisplayEdidInfo& edid,
+                                 AmlDisplayProfileMode mode,
+                                 std::array<double, 6>& outPrim);
+bool aml_validate_cie_primaries_and_wp(const std::array<double, 6>& prim, double wx, double wy);
+bool aml_validate_vsvdb_primaries(const std::array<double, 6>& prim);
+void aml_dv_push_hdr10_dynamic_l1();
+bool aml_parse_custom_primaries(const std::string& str, std::array<double, 6>& outPrim);
+std::string aml_format_custom_primaries(const std::array<double, 6>& prim);
+std::string aml_build_vsvdb_payload_for_profile(const AmlDisplayProfileConfig& prof,
+                                                const std::array<double, 6>& prim,
+                                                AmlDisplayProfileMode mode, DV_TYPE type,
+                                                int sourceMaxPq);
+void aml_dv_push_color_profile(AmlDisplayProfileMode mode,
+                               const AmlDisplayProfileConfig& prof,
+                               const std::array<double, 6>& prim,
+                               bool enableHdrDovi5);
+void aml_dv_clear_color_profile();
+void aml_dv_queue_profile_refresh(AmlDisplayProfileMode mode);
+void aml_dv_process_profile_refresh();
+class TiXmlElement;
+class CSettings;
+
+struct AmlRawGuiSettingEntry
+{
+  bool present{false};
+  bool isDefault{false};
+  std::string value;
+};
+
+void aml_capture_raw_guisettings_xml(const TiXmlElement* root);
+bool aml_get_raw_guisetting(const std::string& id, AmlRawGuiSettingEntry& out);
+bool aml_migrate_gui_luminance_nits_on_load(CSettings* s);
+void aml_refresh_committed_display_profiles_from_settings(const CSettings* s = nullptr);
+
+struct AmlDesktopPreviewOverride
+{
+  bool active{false};
+  bool enabled{true};
+  int guiMode{DV_GUI_SDR};
+  int type{DV_TYPE_PLAYER_LED_LLDV};
+  int vp{0};
+  std::optional<int> hdrHdmiFormat;
+  std::optional<int> dvHdmiFormat;
+};
+
+void aml_dv_set_desktop_preview(const AmlDesktopPreviewOverride& preview);
+void aml_dv_clear_desktop_preview();
+bool aml_dv_is_desktop_preview_active();
+std::optional<AmlDesktopPreviewOverride> aml_dv_get_desktop_preview();
+void aml_dv_on_playback_started_during_preview();
+
+struct AmlHdmiWirePlan
+{
+  std::string fmtAttr;
+  bool useLldvRgb444{false};
+  bool force422{false};
+  bool coreDeepColor12{false};
+  int activeHdmiFormat{AML_HDMI_FMT_AUTO};
+  bool verified{false};
+
+  bool operator==(const AmlHdmiWirePlan& o) const
+  {
+    return fmtAttr == o.fmtAttr && useLldvRgb444 == o.useLldvRgb444 &&
+           force422 == o.force422 && coreDeepColor12 == o.coreDeepColor12 &&
+           activeHdmiFormat == o.activeHdmiFormat && verified == o.verified;
+  }
+  bool operator!=(const AmlHdmiWirePlan& o) const { return !(*this == o); }
+};
+
+AmlHdmiWirePlan aml_resolve_hdmi_wire_plan(const RESOLUTION_INFO& res,
+                                           const std::string& targetMode,
+                                           unsigned int outputMode,
+                                           DV_TYPE dvType,
+                                           unsigned int dvVp,
+                                           int profileHdmiFormat,
+                                           bool hdr10PlusOverride = false);
+
+struct AmlHdmiTxWireState
+{
+  bool valid{false};
+  bool dvEnabled{false};
+  unsigned int dvMode{DOLBY_VISION_OUTPUT_MODE_BYPASS};
+  int curVic{0};
+  int fracRatePolicy{-1};
+  std::string modeName;
+  std::string vicMode;
+  std::string colourDepth;
+  std::string colourSpace;
+  std::string eotf;
+  unsigned int capsGen{0};
+  unsigned int edidGen{0};
+};
+
+AmlHdmiTxWireState aml_read_hdmi_tx_wire_state();
+bool aml_tx_matches_timing(const AmlHdmiTxWireState& tx,
+                           const std::string& expectedMode,
+                           int expectedFracRate = -1);
+bool aml_tx_matches_wire_plan(const AmlHdmiTxWireState& tx,
+                              unsigned int expectedDvMode,
+                              const AmlHdmiWirePlan& plan,
+                              unsigned int expectedEdidGen,
+                              const std::string& expectedMode = {},
+                              int expectedFracRate = -1);
+
+class CVariant;
+
+bool aml_validate_display_profile(AmlDisplayProfileMode mode,
+                                  const AmlDisplayProfileConfig& cfg,
+                                  int* errStringId = nullptr);
+bool aml_is_display_profile_setting(const std::string& settingId);
+bool aml_rpc_apply_display_profile_setting(const std::string& settingId,
+                                           const CVariant* newValue);
+
+int aml_vs10_hlg_default(int type, bool hdrPq, bool hlg);
+void aml_dv_fill_vs10_options(const std::string& settingId,
+                              std::vector<std::pair<std::string, int>>& outOptions,
+                              int& current);

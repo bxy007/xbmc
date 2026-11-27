@@ -123,6 +123,10 @@ CDVDVideoCodecAmlogic::CDVDVideoCodecAmlogic(CProcessInfo &processInfo)
           CSettings::SETTING_COREELEC_AMLOGIC_DV_CMV40_AUTO2_THRESHOLD,
           CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_INJECT,
           CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_MAX_LUM,
+          CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_OVERRIDE,
+          CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_MAX_LUM,
+          CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_OVERRIDE,
+          CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_MAX_LUM,
           CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE,
           CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR,
           CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5,
@@ -163,6 +167,10 @@ void CDVDVideoCodecAmlogic::OnSettingChanged(const std::shared_ptr<const CSettin
       id == CSettings::SETTING_COREELEC_AMLOGIC_DV_CMV40_AUTO2_THRESHOLD ||
       id == CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_INJECT ||
       id == CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_MAX_LUM ||
+      id == CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_OVERRIDE ||
+      id == CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_MAX_LUM ||
+      id == CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_OVERRIDE ||
+      id == CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_MAX_LUM ||
       id == CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE ||
       id == CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR)
     m_dvSettingsGeneration.fetch_add(1, std::memory_order_release);
@@ -243,8 +251,13 @@ void CDVDVideoCodecAmlogic::ApplyDynamicDoViSettings(bool initialize)
   const auto threshold = static_cast<DOVICMv40AutoThreshold>(
       settings->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_CMV40_AUTO_TRIGGER));
   const int auto2Threshold = settings->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_CMV40_AUTO2_THRESHOLD);
-  const int dvType = settings->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE);
-  const int displayMaxLum = mode != DOVICMv40Mode::CMV40_NONE ? aml_dv_effective_max_lum_nits(dvType) : 0;
+  const auto dvType = aml_dv_type();
+  int displayMaxLum = 0;
+  if (mode != DOVICMv40Mode::CMV40_NONE)
+  {
+    const auto target = aml_display_profile_mode(aml_vs10_by_hdrtype(m_hints.hdrType, m_hints.bitdepth), dvType);
+    displayMaxLum = aml_current_display_profile(target, dvType).maxLumNits;
+  }
   const int videoProcessor = settings->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR);
   m_dvSettingsGenApplied = gen;
   m_cmv40DisplayCapsGenApplied = capsGen;
@@ -268,7 +281,7 @@ void CDVDVideoCodecAmlogic::ApplyDynamicDoViSettings(bool initialize)
   m_cmv40VideoProcessorApplied = videoProcessor;
 
   logM(LOGINFO, "DV HEVC bitstream - CMv4.0 append mode [{:d}] auto trigger [{:d}] auto2 headroom [{:d}%] display [{:d}nits] dvType [{:d}]",
-       static_cast<int>(mode), static_cast<int>(threshold), auto2Threshold, displayMaxLum, dvType);
+       static_cast<int>(mode), static_cast<int>(threshold), auto2Threshold, displayMaxLum, static_cast<int>(dvType));
 }
 
 std::unique_ptr<CDVDVideoCodec> CDVDVideoCodecAmlogic::Create(CProcessInfo& processInfo)

@@ -185,18 +185,23 @@ bool CSettingsManager::Save(
   if (serializer == nullptr)
     return false;
 
-  std::shared_lock lock(m_critical);
+  {
+    std::shared_lock lock(m_critical);
 
-  std::shared_lock settingsLock(m_settingsCritical);
+    std::shared_lock settingsLock(m_settingsCritical);
 
-  if (!m_initialized)
-    return false;
+    if (!m_initialized)
+      return false;
 
-  if (!OnSettingsSaving())
-    return false;
+    if (!OnSettingsSaving())
+      return false;
 
-  serializedValues = serializer->SerializeValues(this);
+    serializedValues = serializer->SerializeValues(this);
+  }
 
+  // Notify OnSettingsSaved() AFTER releasing m_critical/m_settingsCritical so handlers such as
+  // CProfileManager::OnSettingsSaved() -> CProfileManager::Save() never deadlock with
+  // CProfileManager::LoadProfile() -> CSettingsManager::Unload().
   OnSettingsSaved();
 
   return true;
@@ -206,21 +211,23 @@ void CSettingsManager::Unload()
 {
   std::lock_guard lock(m_settingsCritical);
 
-  if (!m_loaded)
+  // Publish the unloaded state before advancing the generation so an implicit save cannot
+  // attach to the new generation while the old profile's values are being reset.
+  const bool wasLoaded = m_loaded.exchange(false, std::memory_order_acq_rel);
+  BumpLoadGeneration();
+  if (!wasLoaded)
     return;
-
-  // needs to be set before calling CSetting::Reset() to avoid calls to
-  // OnSettingChanging() and OnSettingChanged()
-  m_loaded = false;
 
   for (auto& setting : m_settings)
     setting.second.setting->Reset();
 
+  BumpStateVersion();
   OnSettingsUnloaded();
 }
 
 void CSettingsManager::Clear()
 {
+  BumpLoadGeneration();
   std::lock_guard lock(m_critical);
 
   Unload();
@@ -766,12 +773,20 @@ bool CSettingsManager::Serialize(TiXmlNode *parent) const
     TiXmlElement settingElement(SETTING_XML_ELM_SETTING);
     settingElement.SetAttribute(SETTING_XML_ATTR_ID, setting.second.setting->GetId());
 
+    std::string strValue;
+    bool isDefault = true;
+    if (!setting.second.setting->GetCommittedSnapshot(strValue, isDefault))
+    {
+      isDefault = setting.second.setting->IsDefault();
+      strValue = setting.second.setting->ToString();
+    }
+
     // add the default attribute
-    if (setting.second.setting->IsDefault())
+    if (isDefault)
       settingElement.SetAttribute(SETTING_XML_ELM_DEFAULT, "true");
 
     // add the value
-    TiXmlText value(setting.second.setting->ToString());
+    TiXmlText value(strValue);
     settingElement.InsertEndChild(value);
 
     if (parent->InsertEndChild(settingElement) == nullptr)

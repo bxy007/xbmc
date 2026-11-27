@@ -870,7 +870,11 @@
           <level>2</level>
           <default>2</default>
           <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
+            <dependency type="visible">
+              <condition on="property" name="amldisplaysupportdv" />
+            </dependency>
             <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="is">0</dependency>
             <dependency type="visible" setting="coreelec.amlogic.dolbyvision.std.source.metadata.level5" operator="is">true</dependency>
             <dependency type="visible">
@@ -3530,28 +3534,26 @@
         </dependencies>
         <control type="toggle" />
       </setting>
-      <setting id="videoscreen.guipeakluminance.hlg" type="integer" label="69232" help="69233">
-        <requirement>
-          <condition>HAVE_AMCODEC</condition>
-        </requirement>
-        <dependencies>
-          <dependency type="visible" on="property" name="ishdrdisplay"/>
-        </dependencies>
+      <setting id="coreelec.amlogic.dolbyvision.gui.mode" type="integer" label="69481" help="69482">
+        <requirement>HAVE_AMCODEC</requirement>
+        <visible>false</visible>
         <level>2</level>
-        <default>50</default>
-        <control type="slider" format="percentage" range="0,100" />
-      </setting>
-
-      <setting id="videoscreen.guisaturation.hlg" type="integer" label="69234" help="69235">
-        <requirement>
-          <condition>HAVE_AMCODEC</condition>
-        </requirement>
+        <default>0</default>
         <dependencies>
-          <dependency type="visible" on="property" name="ishdrdisplay"/>
+          <dependency type="visible" on="property" name="ishdrdisplay" />
+          <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+          <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
+          <dependency type="visible">
+            <or>
+              <condition on="property" name="amldisplaysupporthdrpq" />
+              <condition on="property" name="amldisplaysupportdv" />
+            </or>
+          </dependency>
         </dependencies>
-        <level>2</level>
-        <default>50</default>
-        <control type="slider" format="percentage" range="0,100" />
+        <constraints>
+          <options>DolbyVisionGuiMode</options>
+        </constraints>
+        <control type="list" format="string" />
       </setting>
 
       <setting id="videoscreen.guipeakluminance" type="integer" label="69220" help="69221">
@@ -3559,7 +3561,6 @@
           <or>
             <condition>HAS_DX</condition>
             <condition>HAS_MEDIACODEC</condition>
-            <condition>HAVE_AMCODEC</condition>
           </or>
         </requirement>
         <dependencies>
@@ -3568,13 +3569,29 @@
             <or>
               <condition on="property" name="hassystemsdrpeakluminance" operator="!is" />
               <condition setting="videoscreen.usesystemsdrpeakluminance" operator="is">false</condition>
-              <condition>HAVE_AMCODEC</condition>
             </or>
           </dependency>
         </dependencies>
         <level>2</level>
         <default>45</default>
         <control type="slider" format="percentage" range="0,100" />
+      </setting>
+
+      <setting id="videoscreen.guipeakluminance.hdr10.nits" type="integer" label="69498" help="69499">
+        <requirement>
+          <condition>HAVE_AMCODEC</condition>
+        </requirement>
+        <dependencies>
+          <dependency type="visible" on="property" name="ishdrdisplay"/>
+        </dependencies>
+        <level>2</level>
+        <default>150</default>
+        <constraints>
+          <minimum>30</minimum>
+          <step>10</step>
+          <maximum>1000</maximum>
+        </constraints>
+        <control type="slider" format="integer" range="30,10,1000" />
       </setting>
 
       <setting id="videoscreen.guisdrsaturation" type="integer" label="69222" help="69223">
@@ -3601,6 +3618,67 @@
         <control type="slider" format="percentage" range="0,100" />
       </setting>
 
+      <setting id="videoscreen.guipeakluminance.dolbyvision.nits" type="integer" label="69224" help="69225">
+        <requirement>
+          <condition>HAVE_AMCODEC</condition>
+        </requirement>
+        <dependencies>
+          <dependency type="visible" on="property" name="ishdrdisplay"/>
+          <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+          <dependency type="visible">
+            <condition on="property" name="amldisplaysupportdv" />
+          </dependency>
+        </dependencies>
+        <level>2</level>
+        <default>120</default>
+        <constraints>
+          <minimum>30</minimum>
+          <step>10</step>
+          <maximum>1000</maximum>
+        </constraints>
+        <control type="slider" format="integer" range="30,10,1000" />
+      </setting>
+
+      <setting id="videoscreen.guisaturation.dolbyvision" type="integer" label="69226" help="69227">
+        <requirement>
+          <condition>HAVE_AMCODEC</condition>
+        </requirement>
+        <dependencies>
+          <dependency type="visible" on="property" name="ishdrdisplay"/>
+          <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+          <dependency type="visible">
+            <condition on="property" name="amldisplaysupportdv" />
+          </dependency>
+        </dependencies>
+        <level>2</level>
+        <default>50</default>
+        <control type="slider" format="percentage" range="0,100" />
+      </setting>
+
+      <setting id="videoscreen.guipeakluminance.hlg" type="integer" label="69232" help="69233">
+        <requirement>
+          <condition>HAVE_AMCODEC</condition>
+        </requirement>
+        <dependencies>
+          <dependency type="visible" on="property" name="ishdrdisplay"/>
+        </dependencies>
+        <level>2</level>
+        <default>50</default>
+        <control type="slider" format="percentage" range="0,100" />
+      </setting>
+
+      <setting id="videoscreen.guisaturation.hlg" type="integer" label="69234" help="69235">
+        <requirement>
+          <condition>HAVE_AMCODEC</condition>
+        </requirement>
+        <dependencies>
+          <dependency type="visible" on="property" name="ishdrdisplay"/>
+        </dependencies>
+        <level>2</level>
+        <default>50</default>
+        <control type="slider" format="percentage" range="0,100" />
+      </setting>
+
       <setting id="videoscreen.guisrgbtransfer" type="boolean" label="69236" help="69237">
         <requirement>
           <condition>HAVE_AMCODEC</condition>
@@ -3623,30 +3701,6 @@
         <level>2</level>
         <default>true</default>
         <control type="toggle" />
-      </setting>
-
-      <setting id="videoscreen.guipeakluminance.dolbyvision" type="integer" label="69224" help="69225">
-        <requirement>
-          <condition>HAVE_AMCODEC</condition>
-        </requirement>
-        <dependencies>
-          <dependency type="visible" on="property" name="ishdrdisplay"/>
-        </dependencies>
-        <level>2</level>
-        <default>40</default>
-        <control type="slider" format="percentage" range="0,100" />
-      </setting>
-
-      <setting id="videoscreen.guisaturation.dolbyvision" type="integer" label="69226" help="69227">
-        <requirement>
-          <condition>HAVE_AMCODEC</condition>
-        </requirement>
-        <dependencies>
-          <dependency type="visible" on="property" name="ishdrdisplay"/>
-        </dependencies>
-        <level>2</level>
-        <default>50</default>
-        <control type="slider" format="percentage" range="0,100" />
       </setting>
 
       </group>
@@ -4495,29 +4549,20 @@
       </group>
     </category>
     <category id="coreelec" label="14278" help="14279">
-      <group id="2" label="60001">
-        <setting id="coreelec.amlogic.dolbyvision.mode" type="integer" label="60011" help="60012">
+      <!-- Group 1: Output Mode -->
+      <group id="1" label="69400">
+        <setting id="coreelec.amlogic.dolbyvision.enabled" type="boolean" label="69479" help="69480">
           <requirement>HAVE_AMCODEC</requirement>
           <visible>true</visible>
           <level>2</level>
-          <default>1</default>
-          <constraints>
-            <options>
-              <option label="60013">0</option> <!-- On-->
-              <option label="60014">1</option> <!-- On demand -->
-              <option label="60015">2</option> <!-- Off -->
-            </options>
-          </constraints>
-          <control type="spinner" format="string" />
+          <default>true</default>
+          <control type="toggle" />
         </setting>
-        <setting id="coreelec.amlogic.dolbyvision.mode.on.luminance" type="integer" label="60016" help="60017" parent="coreelec.amlogic.dolbyvision.mode">
+        <setting id="coreelec.amlogic.dolbyvision.mode.on.luminance" type="integer" label="60016" help="60017">
           <requirement>HAVE_AMCODEC</requirement>
           <visible>false</visible>
           <level>2</level>
           <default>100</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="is">0</dependency>
-          </dependencies>
           <constraints>
             <minimum>50</minimum>
             <step>10</step>
@@ -4525,18 +4570,874 @@
           </constraints>
           <control type="slider" format="integer" />
         </setting>
+        <setting id="coreelec.amlogic.dolbyvision.gui.nits.migrated" type="boolean" label="69481" help="69482">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>false</default>
+          <control type="toggle" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.gui.nits.v2.migrated" type="boolean" label="69481" help="69482">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>false</default>
+          <control type="toggle" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.type" type="integer" label="60021" help="60022">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>3</default>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
+            <dependency type="visible">
+              <condition on="property" name="amldisplaysupportdv" />
+            </dependency>
+          </dependencies>
+          <constraints>
+            <options>DolbyVisionType</options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.std.output" type="integer" label="69260" help="69261" parent="coreelec.amlogic.dolbyvision.type">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0</default>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
+            <dependency type="visible">
+              <condition on="property" name="amldisplaysupportdv" />
+            </dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="is">0</dependency>
+          </dependencies>
+          <constraints>
+            <options>
+              <option label="69262">0</option>
+              <option label="69263">1</option>
+              <option label="69264">2</option>
+            </options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.std.source.metadata.level5" type="boolean" label="60150" help="60151" parent="coreelec.amlogic.dolbyvision.type">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>true</default>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
+            <dependency type="visible">
+              <condition on="property" name="amldisplaysupportdv" />
+            </dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="is">0</dependency>
+          </dependencies>
+          <control type="toggle" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.std.source.metadata.level5.osdst" type="boolean" label="60152" help="60153" parent="coreelec.amlogic.dolbyvision.std.source.metadata.level5">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>true</default>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
+            <dependency type="visible">
+              <condition on="property" name="amldisplaysupportdv" />
+            </dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="is">0</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.std.source.metadata.level5" operator="is">true</dependency>
+          </dependencies>
+          <control type="toggle" />
+        </setting>
+        <!-- Hidden legacy mode mirror and one-time layout migration flag -->
+        <setting id="coreelec.amlogic.dolbyvision.mode" type="integer" label="60011" help="60012">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>1</default>
+          <constraints>
+            <options>
+              <option label="60013">0</option> <!-- On -->
+              <option label="60014">1</option> <!-- On demand -->
+              <option label="60015">2</option> <!-- Off -->
+            </options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.output.layout.migrated" type="boolean">
+          <requirement>HAVE_AMCODEC</requirement>
+          <level>4</level>
+          <visible>false</visible>
+          <default>false</default>
+        </setting>
+      </group>
+
+      <!-- Group 2: Display Device (3 skin-independent modal popups + hidden persistent profiles) -->
+      <group id="2" label="69401">
+        <setting id="coreelec.amlogic.dolbyvision.display.dv.configure" type="action" label="69405" help="69406">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="is">1</dependency>
+            <dependency type="visible">
+              <condition on="property" name="amldisplaysupportdvll" />
+            </dependency>
+          </dependencies>
+          <control type="button" format="action" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.hdr.configure" type="action" label="69407" help="69408">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
+            <dependency type="visible">
+              <condition on="property" name="amldisplaysupporthdrpq" />
+            </dependency>
+          </dependencies>
+          <control type="button" format="action" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.sdr.configure" type="action" label="69409" help="69410">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
+          </dependencies>
+          <control type="button" format="action" />
+        </setting>
+
+        <!-- Hidden persistent storage for Display Device profiles & legacy VSVDB keys -->
+        <setting id="coreelec.amlogic.dolbyvision.display.profiles.migrated" type="boolean">
+          <requirement>HAVE_AMCODEC</requirement>
+          <level>4</level>
+          <visible>false</visible>
+          <default>false</default>
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.vsvdb.inject" type="boolean" label="60031" help="60032">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>false</default>
+          <control type="toggle" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.vsvdb.colour.space" type="integer" label="60071" help="60072">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>1</default>
+          <constraints>
+            <options>
+              <option label="60081">0</option> <!-- DCI-P3 -->
+              <option label="60082">1</option> <!-- BT.2020 -->
+              <option label="60083">2</option> <!-- BT.709 -->
+              <option label="60563">3</option> <!-- DISPLAY (DV VSVDB or base EDID gamut) -->
+              <option label="60084">4</option> <!-- EPSON LS12000 -->
+              <option label="60085">5</option> <!-- Adobe RGB -->
+              <option label="69420">6</option> <!-- Custom CIE xy -->
+            </options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.vsvdb.max.luminance" type="integer" label="60075" help="60076">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>1000</default>
+          <constraints>
+            <minimum>96</minimum>
+            <maximum>10000</maximum>
+          </constraints>
+          <control type="edit" format="integer" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.vsvdb.min.luminance" type="integer" label="60073" help="60074">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0</default>
+          <control type="edit" format="integer" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.vsvdb.payload" type="string" label="60033" help="60034">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default></default>
+          <constraints>
+            <allowempty>true</allowempty>
+          </constraints>
+          <control type="edit" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.dv.min.luminance" type="number">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0.0</default>
+          <constraints>
+            <minimum>0.0</minimum>
+            <step>0.001</step>
+            <maximum>1.0</maximum>
+          </constraints>
+          <control type="edit" format="number" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.dv.custom.primaries" type="string">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0.6800,0.3200,0.2650,0.6900,0.1500,0.0600</default>
+          <constraints>
+            <allowempty>true</allowempty>
+          </constraints>
+          <control type="edit" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.dv.whitepoint.preset" type="integer">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0</default>
+          <constraints>
+            <minimum>0</minimum>
+            <step>1</step>
+            <maximum>4</maximum>
+          </constraints>
+          <control type="edit" format="integer" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.dv.whitepoint.x" type="number">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0.3127</default>
+          <constraints>
+            <minimum>0.2</minimum>
+            <step>0.0005</step>
+            <maximum>0.45</maximum>
+          </constraints>
+          <control type="edit" format="number" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.dv.whitepoint.y" type="number">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0.3290</default>
+          <constraints>
+            <minimum>0.2</minimum>
+            <step>0.0005</step>
+            <maximum>0.45</maximum>
+          </constraints>
+          <control type="edit" format="number" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.dv.hdmi.format" type="integer">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0</default>
+          <constraints>
+            <minimum>0</minimum>
+            <step>1</step>
+            <maximum>5</maximum>
+          </constraints>
+          <control type="edit" format="integer" />
+        </setting>
+
+        <setting id="coreelec.amlogic.dolbyvision.display.hdr.override" type="boolean">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>false</default>
+          <control type="toggle" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.hdr.colour.space" type="integer">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>1</default>
+          <constraints>
+            <minimum>0</minimum>
+            <step>1</step>
+            <maximum>6</maximum>
+          </constraints>
+          <control type="edit" format="integer" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.hdr.custom.primaries" type="string">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0.7080,0.2920,0.1700,0.7970,0.1310,0.0460</default>
+          <constraints>
+            <allowempty>true</allowempty>
+          </constraints>
+          <control type="edit" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.hdr.max.luminance" type="integer">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>1000</default>
+          <constraints>
+            <minimum>96</minimum>
+            <maximum>10000</maximum>
+          </constraints>
+          <control type="edit" format="integer" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.hdr.min.luminance" type="number">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0.0</default>
+          <constraints>
+            <minimum>0.0</minimum>
+            <step>0.001</step>
+            <maximum>1.0</maximum>
+          </constraints>
+          <control type="edit" format="number" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.hdr.whitepoint.preset" type="integer">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0</default>
+          <constraints>
+            <minimum>0</minimum>
+            <step>1</step>
+            <maximum>4</maximum>
+          </constraints>
+          <control type="edit" format="integer" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.hdr.whitepoint.x" type="number">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0.3127</default>
+          <constraints>
+            <minimum>0.2</minimum>
+            <step>0.0005</step>
+            <maximum>0.45</maximum>
+          </constraints>
+          <control type="edit" format="number" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.hdr.whitepoint.y" type="number">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0.3290</default>
+          <constraints>
+            <minimum>0.2</minimum>
+            <step>0.0005</step>
+            <maximum>0.45</maximum>
+          </constraints>
+          <control type="edit" format="number" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.hdr.hdmi.format" type="integer">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0</default>
+          <constraints>
+            <minimum>0</minimum>
+            <step>1</step>
+            <maximum>5</maximum>
+          </constraints>
+          <control type="edit" format="integer" />
+        </setting>
+
+        <setting id="coreelec.amlogic.dolbyvision.display.sdr.override" type="boolean">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>false</default>
+          <control type="toggle" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.sdr.colour.space" type="integer">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>2</default>
+          <constraints>
+            <minimum>0</minimum>
+            <step>1</step>
+            <maximum>6</maximum>
+          </constraints>
+          <control type="edit" format="integer" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.sdr.custom.primaries" type="string">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0.6400,0.3300,0.3000,0.6000,0.1500,0.0600</default>
+          <constraints>
+            <allowempty>true</allowempty>
+          </constraints>
+          <control type="edit" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.sdr.max.luminance" type="integer">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>100</default>
+          <constraints>
+            <minimum>96</minimum>
+            <maximum>500</maximum>
+          </constraints>
+          <control type="edit" format="integer" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.sdr.min.luminance" type="number">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0.005</default>
+          <constraints>
+            <minimum>0.0</minimum>
+            <step>0.001</step>
+            <maximum>0.5</maximum>
+          </constraints>
+          <control type="edit" format="number" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.sdr.whitepoint.preset" type="integer">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0</default>
+          <constraints>
+            <minimum>0</minimum>
+            <step>1</step>
+            <maximum>4</maximum>
+          </constraints>
+          <control type="edit" format="integer" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.sdr.whitepoint.x" type="number">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0.3127</default>
+          <constraints>
+            <minimum>0.2</minimum>
+            <step>0.0005</step>
+            <maximum>0.45</maximum>
+          </constraints>
+          <control type="edit" format="number" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.sdr.whitepoint.y" type="number">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0.3290</default>
+          <constraints>
+            <minimum>0.2</minimum>
+            <step>0.0005</step>
+            <maximum>0.45</maximum>
+          </constraints>
+          <control type="edit" format="number" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.sdr.osd.brightness" type="integer">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>100</default>
+          <constraints>
+            <minimum>20</minimum>
+            <step>10</step>
+            <maximum>500</maximum>
+          </constraints>
+          <control type="edit" format="integer" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.sdr.hdmi.format" type="integer">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0</default>
+          <constraints>
+            <minimum>0</minimum>
+            <step>1</step>
+            <maximum>5</maximum>
+          </constraints>
+          <control type="edit" format="integer" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.sdr.proj.size" type="integer">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>120</default>
+          <constraints>
+            <minimum>40</minimum>
+            <step>1</step>
+            <maximum>300</maximum>
+          </constraints>
+          <control type="edit" format="integer" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.sdr.proj.aspect" type="integer">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0</default>
+          <constraints>
+            <minimum>0</minimum>
+            <step>1</step>
+            <maximum>4</maximum>
+          </constraints>
+          <control type="edit" format="integer" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.sdr.proj.gain.preset" type="integer">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>2</default>
+          <constraints>
+            <minimum>0</minimum>
+            <step>1</step>
+            <maximum>6</maximum>
+          </constraints>
+          <control type="edit" format="integer" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.sdr.proj.gain.custom" type="number">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>1.0</default>
+          <constraints>
+            <minimum>0.3</minimum>
+            <step>0.05</step>
+            <maximum>3.0</maximum>
+          </constraints>
+          <control type="edit" format="number" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.display.sdr.proj.lumens" type="integer">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>1500</default>
+          <constraints>
+            <minimum>50</minimum>
+            <step>50</step>
+            <maximum>10000</maximum>
+          </constraints>
+          <control type="edit" format="integer" />
+        </setting>
+      </group>
+
+      <!-- Group 3: VS10 Conversion Engine (modal popup + hidden persistent settings) -->
+      <group id="3" label="69402">
+        <setting id="coreelec.amlogic.dolbyvision.vs10.configure" type="action" label="69411" help="69412">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+          </dependencies>
+          <control type="button" format="action" />
+        </setting>
+
+        <setting id="coreelec.amlogic.dolbyvision.vs10.sdr8" type="integer" label="60051" help="60052">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>5</default>
+          <dependencies>
+            <dependency type="update" setting="coreelec.amlogic.dolbyvision.type" />
+          </dependencies>
+          <constraints>
+            <options>DolbyVisionVS10SDR8</options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.vs10.sdr10" type="integer" label="60053" help="60054">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>5</default>
+          <dependencies>
+            <dependency type="update" setting="coreelec.amlogic.dolbyvision.type" />
+          </dependencies>
+          <constraints>
+            <options>DolbyVisionVS10SDR10</options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.vs10.hdr10" type="integer" label="60055" help="60056">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>3</default>
+          <constraints>
+            <options>DolbyVisionVS10HDR10</options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.vs10.hdr10.dynamicl1" type="boolean" label="69476" help="69477">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>false</default>
+          <control type="toggle" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.vs10.hdr10plus" type="integer" label="60057" help="60058">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>5</default>
+          <constraints>
+            <options>DolbyVisionVS10HDR10Plus</options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.vs10.hdrhlg" type="integer" label="60059" help="60060">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>3</default>
+          <dependencies>
+            <dependency type="update" setting="coreelec.amlogic.dolbyvision.type" />
+          </dependencies>
+          <constraints>
+            <options>DolbyVisionVS10HDRHLG</options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.vs10.dv" type="integer" label="60061" help="60062">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>3</default>
+          <dependencies>
+            <dependency type="update" setting="coreelec.amlogic.dolbyvision.type" />
+          </dependencies>
+          <constraints>
+            <options>DolbyVisionVS10DV</options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.vs10.preferences.migrated" type="boolean">
+          <requirement>HAVE_AMCODEC</requirement>
+          <level>4</level>
+          <visible>false</visible>
+          <default>false</default>
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.type.assigned" type="boolean" label="60650" help="60651">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>false</default>
+          <control type="toggle" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.vs10.sdr.boost" type="integer" label="60638" help="60639">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0</default>
+          <constraints>
+            <options>
+              <option label="60640">0</option>
+              <option label="60641">1</option>
+              <option label="60642">2</option>
+            </options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.vs10.sdr.source.max.nits" type="integer" label="60632" help="60633">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>1000</default>
+          <constraints>
+            <minimum>100</minimum>
+            <step>100</step>
+            <maximum>4000</maximum>
+          </constraints>
+          <control type="slider" format="integer" />
+        </setting>
+      </group>
+
+      <!-- Group 4: Dynamic Metadata & Source Compatibility -->
+      <group id="4" label="69403">
+        <setting id="coreelec.amlogic.dolbyvision.dual.priority" type="integer" label="60131" help="60132">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0</default>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+          </dependencies>
+          <constraints>
+            <options>
+              <option label="60133">0</option> <!-- DV has Priority -->
+              <option label="60134">1</option> <!-- HDR10+ has Priority -->
+            </options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.hdr10plus.convert" type="boolean" label="60101" help="60102">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>false</default>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.dual.priority" operator="is">0</dependency>
+          </dependencies>
+          <control type="toggle" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.hdr10plus.prefer.convert" type="boolean" label="60121" help="60122" parent="coreelec.amlogic.dolbyvision.hdr10plus.convert">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>false</default>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.hdr10plus.convert" operator="is">true</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.dual.priority" operator="is">0</dependency>
+          </dependencies>
+          <control type="toggle" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.hdr10plus.peak.brightness.source" type="integer" label="60103" help="60104" parent="coreelec.amlogic.dolbyvision.hdr10plus.convert">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>4</default>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.hdr10plus.convert" operator="is">true</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.dual.priority" operator="is">0</dependency>
+          </dependencies>
+          <constraints>
+            <options>
+              <option label="60105">0</option> <!-- histogram -->
+              <option label="60106">1</option> <!-- histogram99 -->
+              <option label="60107">2</option> <!-- max-scl -->
+              <option label="60108">3</option> <!-- max-scl-Luminance -->
+              <option label="60109">4</option> <!-- histogram-plus -->
+            </options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.hdrvivid.convert" type="boolean" label="60135" help="60136">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>false</default>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+          </dependencies>
+          <control type="toggle" />
+        </setting>
+        <!-- Move Convert Dolby Vision to here so with other settings - keep underlying name for now -->
+        <setting id="videoplayer.convertdovi" type="integer" label="69196" help="69197">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0</default>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+          </dependencies>
+          <constraints>
+            <options>
+              <option label="69300">0</option>  <!-- None (off) -->
+              <option label="69301">1</option>  <!-- ToMel -->
+              <option label="69302">2</option>  <!-- To81 -->
+            </options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.cmv40.append" type="integer" label="60320" help="60321">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0</default>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
+          </dependencies>
+          <constraints>
+            <options>
+              <option label="60322">0</option> <!-- None (off) -->
+              <option label="60323">1</option> <!-- No L2 -->
+              <option label="60324">2</option> <!-- Always -->
+              <option label="60325">3</option> <!-- Auto -->
+              <option label="60337">4</option> <!-- Auto 2 -->
+            </options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.cmv40.auto.trigger" type="integer" label="60330" help="60331" parent="coreelec.amlogic.dolbyvision.cmv40.append">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>0</default>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.cmv40.append" operator="is">3</dependency>
+          </dependencies>
+          <constraints>
+            <options>
+              <option label="60332">0</option> <!-- Source -->
+              <option label="60333">1</option> <!-- 1000 nits -->
+              <option label="60334">2</option> <!-- 2000 nits -->
+              <option label="60335">3</option> <!-- 4000 nits -->
+              <option label="60336">4</option> <!-- 10000 nits -->
+            </options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.cmv40.auto2.threshold" type="integer" label="60338" help="60339" parent="coreelec.amlogic.dolbyvision.cmv40.append">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>20</default>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.cmv40.append" operator="is">4</dependency>
+          </dependencies>
+          <constraints>
+            <minimum>0</minimum>
+            <maximum>50</maximum>
+          </constraints>
+          <control type="edit" format="integer" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.video.type.vp.auto" type="boolean" label="60602" help="60603">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>false</default>
+          <dependencies>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
+            <dependency type="visible">
+              <or>
+                <and>
+                  <condition on="property" name="amldisplaysupportdvll" />
+                  <condition setting="coreelec.amlogic.dolbyvision.type" operator="is">1</condition>
+                </and>
+                <condition on="property" name="amldisplaysupporthdrpq" />
+              </or>
+            </dependency>
+          </dependencies>
+          <control type="toggle" />
+        </setting>
+      </group>
+
+      <!-- Group 5: External Video Processor -->
+      <group id="5" label="69404">
         <setting id="coreelec.amlogic.dolbyvision.video.processor" type="integer" label="60501" help="60502">
           <requirement>HAVE_AMCODEC</requirement>
           <visible>false</visible>
           <level>2</level>
           <default>0</default>
           <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
+            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
           </dependencies>
           <constraints>
             <options>DolbyVisionProcessor</options>
           </constraints>
-          <control type="spinner" format="string" />
+          <control type="list" format="string" />
         </setting>
         <setting id="coreelec.amlogic.dolbyvision.video.processor.tm" type="integer" label="60538" help="60539" parent="coreelec.amlogic.dolbyvision.video.processor">
           <requirement>HAVE_AMCODEC</requirement>
@@ -4557,449 +5458,7 @@
               <!-- <option label="60562">9</option> -->
             </options>
           </constraints>
-          <control type="spinner" format="string" />
-        </setting>
-          <setting id="coreelec.amlogic.dolbyvision.type" type="integer" label="60021" help="60022">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>3</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
-          </dependencies>
-          <constraints>
-            <options>DolbyVisionType</options>
-          </constraints>
-          <control type="spinner" format="string" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.std.output" type="integer" label="69260" help="69261" parent="coreelec.amlogic.dolbyvision.type">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>0</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
-            <dependency type="enable" setting="coreelec.amlogic.dolbyvision.type" operator="is">0</dependency>
-          </dependencies>
-          <constraints>
-            <options>
-              <option label="69262">0</option>
-              <option label="69263">1</option>
-              <option label="69264">2</option>
-            </options>
-          </constraints>
-          <control type="spinner" format="string" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.video.type.vp.auto" type="boolean" label="60602" help="60603" parent="coreelec.amlogic.dolbyvision.type">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>false</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="!is">0</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="!is">3</dependency>
-          </dependencies>
-          <control type="toggle" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vsvdb.inject" type="boolean" label="60031" help="60032" parent="coreelec.amlogic.dolbyvision.type">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>false</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="!is">0</dependency>
-            <!-- <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="!is">1</dependency> -->
-          </dependencies>
-          <control type="toggle" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vsvdb.colour.space" type="integer" label="60071" help="60072" parent="coreelec.amlogic.dolbyvision.vsvdb.inject">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>1</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="!is">0</dependency>
-            <dependency type="enable">
-              <or>
-                <condition setting="coreelec.amlogic.dolbyvision.vsvdb.inject" operator="is">true</condition>
-                <condition on="property" name="amldisplaynodv" />
-              </or>
-            </dependency>
-          </dependencies>
-          <constraints>
-            <options>
-              <option label="60081">0</option> <!-- DCI-P3 -->
-              <option label="60082">1</option> <!-- BT.2020 -->
-              <option label="60083">2</option> <!-- BT.709 -->
-              <option label="60563">3</option> <!-- DISPLAY (DV VSVDB or base EDID gamut) -->
-              <option label="60084">4</option> <!-- EPSON LS12000 -->
-              <option label="60085">5</option> <!-- Adobe RGB -->
-            </options>
-          </constraints>
-          <control type="spinner" format="string" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vsvdb.max.luminance" type="integer" label="60075" help="60076" parent="coreelec.amlogic.dolbyvision.vsvdb.inject">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>1000</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="!is">0</dependency>
-            <dependency type="enable">
-              <or>
-                <condition setting="coreelec.amlogic.dolbyvision.vsvdb.inject" operator="is">true</condition>
-                <condition on="property" name="amldisplaynodv" />
-              </or>
-            </dependency>
-          </dependencies>
-          <constraints>
-            <minimum>96</minimum>
-            <maximum>10000</maximum>
-          </constraints>
-          <control type="edit" format="integer" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vsvdb.min.luminance" type="integer" label="60073" help="60074" parent="coreelec.amlogic.dolbyvision.vsvdb.inject">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>0</default>
-          <!-- <constraints>
-            <options>DolbyVisionVSVDBMinLum</options>
-          </constraints>
-          <control type="list" format="string" />  -->
-          <control type="edit" format="integer" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vsvdb.payload" type="string" label="60033" help="60034" parent="coreelec.amlogic.dolbyvision.vsvdb.inject">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default></default>
-          <constraints>
-            <allowempty>true</allowempty>
-          </constraints>
-          <control type="edit" format="string" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.dual.priority" type="integer" label="60131" help="60132" parent="coreelec.amlogic.dolbyvision.type">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>0</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <!-- <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency> -->
-          </dependencies>
-          <constraints>
-            <options>
-              <option label="60133">0</option> <!-- DV has Priroty -->
-              <option label="60134">1</option> <!-- HDR10+ has Priority -->
-            </options>
-          </constraints>
-          <control type="spinner" format="string" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.hdr10plus.convert" type="boolean" label="60101" help="60102" parent="coreelec.amlogic.dolbyvision.type">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>false</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <!-- <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency> -->
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.dual.priority" operator="is">0</dependency>
-          </dependencies>
-          <control type="toggle" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.hdr10plus.prefer.convert" type="boolean" label="60121" help="60122" parent="coreelec.amlogic.dolbyvision.hdr10plus.convert">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>false</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <!-- <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency> -->
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.hdr10plus.convert" operator="is">true</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.dual.priority" operator="is">0</dependency>
-          </dependencies>
-          <control type="toggle" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.hdr10plus.peak.brightness.source" type="integer" label="60103" help="60104" parent="coreelec.amlogic.dolbyvision.hdr10plus.convert">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>4</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.hdr10plus.convert" operator="is">true</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.dual.priority" operator="is">0</dependency>
-          </dependencies>
-          <constraints>
-            <options>
-              <option label="60105">0</option> <!-- histogram -->
-              <option label="60106">1</option> <!-- histogram99 -->
-              <option label="60107">2</option> <!-- max-scl -->
-              <option label="60108">3</option> <!-- max-scl-Luminance -->
-              <option label="60109">4</option> <!-- histogram-plus -->
-            </options>
-          </constraints>
-          <control type="spinner" format="string" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.hdrvivid.convert" type="boolean" label="60135" help="60136" parent="coreelec.amlogic.dolbyvision.type">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>false</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-          </dependencies>
-          <control type="toggle" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vs10.sdr8" type="integer" label="60051" help="60052" parent="coreelec.amlogic.dolbyvision.type">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>5</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="update" setting="coreelec.amlogic.dolbyvision.type" />
-          </dependencies>
-          <constraints>
-            <options>DolbyVisionVS10SDR8</options>
-          </constraints>
-          <control type="spinner" format="string" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vs10.sdr10" type="integer" label="60053" help="60054" parent="coreelec.amlogic.dolbyvision.type">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>5</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="update" setting="coreelec.amlogic.dolbyvision.type" />
-          </dependencies>
-          <constraints>
-            <options>DolbyVisionVS10SDR10</options>
-          </constraints>
-          <control type="spinner" format="string" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vs10.hdr10" type="integer" label="60055" help="60056" parent="coreelec.amlogic.dolbyvision.type">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>3</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="!is">3</dependency>
-          </dependencies>
-          <constraints>
-            <options>DolbyVisionVS10HDR10</options>
-          </constraints>
-          <control type="spinner" format="string" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vs10.hdr10plus" type="integer" label="60057" help="60058" parent="coreelec.amlogic.dolbyvision.type">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>5</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="!is">3</dependency>
-            <dependency type="enable">
-              <or>
-                <condition setting="coreelec.amlogic.dolbyvision.hdr10plus.convert" operator="is">false</condition>
-                <condition setting="coreelec.amlogic.dolbyvision.dual.priority" operator="is">1</condition>
-              </or>
-            </dependency>
-          </dependencies>
-          <constraints>
-            <options>DolbyVisionVS10HDR10Plus</options>
-          </constraints>
-          <control type="spinner" format="string" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vs10.hdrhlg" type="integer" label="60059" help="60060" parent="coreelec.amlogic.dolbyvision.type">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>3</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="!is">3</dependency>
-            <dependency type="update" setting="coreelec.amlogic.dolbyvision.type" />
-          </dependencies>
-          <constraints>
-            <options>DolbyVisionVS10HDRHLG</options>
-          </constraints>
-          <control type="spinner" format="string" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vs10.dv" type="integer" label="60061" help="60062" parent="coreelec.amlogic.dolbyvision.type">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>3</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="!is">3</dependency>
-            <dependency type="update" setting="coreelec.amlogic.dolbyvision.type" />
-          </dependencies>
-          <constraints>
-            <options>DolbyVisionVS10DV</options>
-          </constraints>
-          <control type="spinner" format="string" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vs10.preferences.migrated" type="boolean">
-          <requirement>HAVE_AMCODEC</requirement>
-          <level>4</level>
-          <visible>false</visible>
-          <default>false</default>
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.type.assigned" type="boolean" label="60650" help="60651">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>false</default>
-          <control type="toggle" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vs10.sdr.boost" type="integer" label="60638" help="60639" parent="coreelec.amlogic.dolbyvision.type">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>0</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-          </dependencies>
-          <constraints>
-            <options>
-              <option label="60640">0</option>
-              <option label="60641">1</option>
-              <option label="60642">2</option>
-            </options>
-          </constraints>
-          <control type="spinner" format="string" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vs10.sdr.source.max.nits" type="integer" label="60632" help="60633" parent="coreelec.amlogic.dolbyvision.vs10.sdr.boost">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>1000</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.vs10.sdr.boost" operator="is">2</dependency>
-          </dependencies>
-          <constraints>
-            <minimum>100</minimum>
-            <step>100</step>
-            <maximum>4000</maximum>
-          </constraints>
-          <control type="slider" format="integer" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.std.source.metadata.level5" type="boolean" label="60150" help="60151" parent="coreelec.amlogic.dolbyvision.type">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>true</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="is">0</dependency>
-          </dependencies>
-          <control type="toggle" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.std.source.metadata.level5.osdst" type="boolean" label="60152" help="60153" parent="coreelec.amlogic.dolbyvision.std.source.metadata.level5">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>true</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="is">0</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.std.source.metadata.level5" operator="is">true</dependency>
-          </dependencies>
-          <control type="toggle" />
-        </setting>
-        <!-- Move Convert Dolby Vision to here so with other settings - keep underlying name for now -->
-        <setting id="videoplayer.convertdovi" type="integer" label="69196" help="69197" parent="coreelec.amlogic.dolbyvision.type">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>0</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-          </dependencies>
-          <constraints>
-            <options>
-              <option label="69300">0</option>  <!-- None (off) -->
-              <option label="69301">1</option>  <!-- ToMel -->
-              <option label="69302">2</option>  <!-- To81 -->
-            </options>
-          </constraints>
-          <control type="spinner" format="string" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.cmv40.append" type="integer" label="60320" help="60321" parent="coreelec.amlogic.dolbyvision.type">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>0</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="!is">3</dependency>
-          </dependencies>
-          <constraints>
-            <options>
-              <option label="60322">0</option> <!-- None (off) -->
-              <option label="60323">1</option> <!-- No L2 -->
-              <option label="60324">2</option> <!-- Always -->
-              <option label="60325">3</option> <!-- Auto -->
-              <option label="60337">4</option> <!-- Auto 2 -->
-            </options>
-          </constraints>
-          <control type="spinner" format="string" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.cmv40.auto.trigger" type="integer" label="60330" help="60331" parent="coreelec.amlogic.dolbyvision.cmv40.append">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>0</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="!is">3</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.cmv40.append" operator="is">3</dependency>
-          </dependencies>
-          <constraints>
-            <options>
-              <option label="60332">0</option> <!-- Source -->
-              <option label="60333">1</option> <!-- 1000 nits -->
-              <option label="60334">2</option> <!-- 2000 nits -->
-              <option label="60335">3</option> <!-- 4000 nits -->
-              <option label="60336">4</option> <!-- 10000 nits -->
-            </options>
-          </constraints>
-          <control type="spinner" format="string" />
-        </setting>
-        <setting id="coreelec.amlogic.dolbyvision.cmv40.auto2.threshold" type="integer" label="60338" help="60339" parent="coreelec.amlogic.dolbyvision.cmv40.append">
-          <requirement>HAVE_AMCODEC</requirement>
-          <visible>false</visible>
-          <level>2</level>
-          <default>20</default>
-          <dependencies>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.mode" operator="!is">2</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.video.processor" operator="is">0</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="!is">3</dependency>
-            <dependency type="visible" setting="coreelec.amlogic.dolbyvision.cmv40.append" operator="is">4</dependency>
-          </dependencies>
-          <constraints>
-            <minimum>0</minimum>
-            <maximum>50</maximum>
-          </constraints>
-          <control type="edit" format="integer" />
+          <control type="list" format="string" />
         </setting>
       </group>
     </category>

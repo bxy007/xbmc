@@ -1286,9 +1286,11 @@ CGUIControlEditSetting::CGUIControlEditSetting(CGUIEditControl* pEdit,
   }
   else if (controlFormat == "integer" || controlFormat == "number")
   {
+    // The numeric keypad only enters digits. Fractional settings need the
+    // full keyboard for the decimal point; CSettingNumber validates the value.
     if (control->VerifyNewValue())
       inputType = CGUIEditControl::INPUT_TYPE_PASSWORD_NUMBER_VERIFY_NEW;
-    else
+    else if (controlFormat == "integer")
       inputType = CGUIEditControl::INPUT_TYPE_NUMBER;
   }
   else if (controlFormat == "ip")

@@ -121,7 +121,10 @@ bool CWinSystemAmlogic::InitWindowSystem()
 bool CWinSystemAmlogic::MessagePump()
 {
   if (m_dolbyVisionAML)
+  {
+    aml_dv_process_profile_refresh();
     m_dolbyVisionAML->ProcessStdOutputCheck();
+  }
   return CWinSystemBase::MessagePump();
 }
 
@@ -210,25 +213,17 @@ bool CWinSystemAmlogic::CreateNewWindow(const std::string& name,
     }
   }
 
-  aml_set_native_resolution(res, m_framebuffer_name, m_stereo_mode, m_force_mode_switch);
+  const bool nativeOk =
+      aml_set_native_resolution(res, m_framebuffer_name, m_stereo_mode, m_force_mode_switch);
   // reset force mode switch
   m_force_mode_switch = false;
 
-  if (!m_delayDispReset)
-  {
-    std::lock_guard lock(m_resourceSection);
-
-    // tell any shared resources
-    for (auto i = m_resources.begin(); i != m_resources.end(); ++i)
-    {
-      (*i)->OnResetDisplay();
-    }
-  }
+  if (!nativeOk)
+    return false;
 
   // Make sure DV Display activates if enabled - TODO: Why needed?
   aml_dv_display_trigger();
 
-  m_bWindowCreated = true;
   return true;
 }
 
@@ -544,55 +539,42 @@ float CWinSystemAmlogic::GetGuiSdrPeakLuminance() const
   const StreamHdrType hdrType =
       aml_get_output_hdr_type(CServiceBroker::GetWinSystem()->GetGfxContext().GetHDRType());
 
-  if (hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION &&
-      (!aml_dv_playback_active() || aml_dv_bdj_overlay_visible()))
-  {
-    const float osdMaxNits = static_cast<float>(std::clamp(aml_dv_osd_max_nits(), 50, 2000));
-    return osdMaxNits / 100.0f;
-  }
-
-  std::string settingId;
-  if (hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
-    settingId = CSettings::SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_DOLBYVISION;
-  else if (hdrType == StreamHdrType::HDR_TYPE_HLG)
-    settingId = CSettings::SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_HLG;
-  else
-    settingId = CSettings::SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_HDR10;
-  const int guiSdrPeak = std::clamp(settings->GetInt(settingId), 0, 100);
-
   if (hdrType == StreamHdrType::HDR_TYPE_HLG)
   {
+    const int guiSdrPeak =
+        std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_HLG), 0, 100);
     const float t = static_cast<float>(guiSdrPeak) / 100.0f;
     return std::clamp(0.02f + t * t * t * 1.18f, 0.02f, 1.20f);
   }
 
-  // Map the 0-100 setting to a usable SDR white level in HDR mode.
-  // The shader expects this value as "nits / 100".
-  // Use an exponential curve but anchor the endpoints to a sensible range:
-  //   0   -> 30 nits
-  //   100 -> 500 nits
-  constexpr float kMinNits = 30.0f;
-  constexpr float kMaxNits = 1000.0f;
-  const float exponent = std::log(kMaxNits / kMinNits) * (static_cast<float>(guiSdrPeak) / 100.0f);
-  float sdrWhiteNits = std::clamp(kMinNits * std::exp(exponent), kMinNits, kMaxNits);
+  if (hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION && aml_dv_bdj_overlay_visible())
+    return 20.0f;
+
+  const char* settingId =
+      (hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
+          ? CSettings::SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_DOLBYVISION_NITS
+          : CSettings::SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_HDR10_NITS;
+  const float sdrWhiteNits = static_cast<float>(std::clamp(settings->GetInt(settingId), 30, 1000));
 
   // Shader expects "nits / 100".
-  // Keep within the PQ domain (10,000 nits max) after any boost.
-  sdrWhiteNits = std::clamp(sdrWhiteNits, 0.0f, 10000.0f);
   return sdrWhiteNits / 100.0f;
 }
 
 float CWinSystemAmlogic::GetGuiSdrSaturation() const
 {
-  // Native SDR keeps its original appearance. With Core2 SDR input only the
-  // optional saturation adjustment runs on the GPU; transfer remains hardware.
+  // Native SDR keeps its original appearance. On an idle HDR10 desktop,
+  // Core2 maps SDR BT.709 -> HDR10 BT.2020 in hardware; keep saturation neutral
+  // instead of inheriting the playback HDR10 boost (default 65% = 1.3x).
   if (GetGfxContext().GetGuiHdr() == GuiHdr::SDR && !aml_gui_uses_hardware_sdr())
     return 1.0f;
 
-  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
-
   const StreamHdrType hdrType =
       aml_get_output_hdr_type(CServiceBroker::GetWinSystem()->GetGfxContext().GetHDRType());
+  if (aml_gui_uses_hardware_sdr() && !aml_dv_playback_active() &&
+      hdrType != StreamHdrType::HDR_TYPE_DOLBYVISION)
+    return 1.0f;
+
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
   std::string settingId;
   if (hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
     settingId = CSettings::SETTING_VIDEOSCREEN_GUISATURATION_DOLBYVISION;
@@ -616,9 +598,6 @@ bool CWinSystemAmlogic::GuiPqIsFinalStage() const
 
 float CWinSystemAmlogic::GetGuiSrgbDecode() const
 {
-  if (!GuiPqIsFinalStage())
-    return 0.0f;
-
   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
 
   return settings->GetBool(CSettings::SETTING_VIDEOSCREEN_GUISRGBTRANSFER) ? 1.0f : 0.0f;

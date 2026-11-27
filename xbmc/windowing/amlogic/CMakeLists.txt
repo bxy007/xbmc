@@ -1,10 +1,16 @@
 set(SOURCES WinSystemAmlogic.cpp
             VideoSyncAML.cpp
-            DolbyVisionAML.cpp)
+            DolbyVisionAML.cpp
+            GUIDialogAmlDisplayDeviceSettings.cpp
+            GUIDialogAmlVS10Settings.cpp
+            GUIDialogAmlProjectorCalc.cpp)
 
 set(HEADERS WinSystemAmlogic.h
             VideoSyncAML.h
-            DolbyVisionAML.h)
+            DolbyVisionAML.h
+            GUIDialogAmlDisplayDeviceSettings.h
+            GUIDialogAmlVS10Settings.h
+            GUIDialogAmlProjectorCalc.h)
 
 if(OPENGLES_FOUND)
   list(APPEND SOURCES WinSystemAmlogicGLESContext.cpp)

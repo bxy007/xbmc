@@ -20,6 +20,7 @@
 #include "utils/logtypes.h"
 
 #include <memory>
+#include <mutex>
 #include <set>
 #include <shared_mutex>
 #include <string>
@@ -69,6 +70,15 @@ public:
   bool GetEnabled() const { return m_enabled; }
   void SetEnabled(bool enabled);
   bool IsDefault() const { return !m_changed; }
+  bool GetCommittedSnapshot(std::string& outValue, bool& outIsDefault) const
+  {
+    std::lock_guard<std::mutex> lk(m_committedMutex);
+    if (!m_hasCommittedSnapshot)
+      return false;
+    outValue = m_committedValue;
+    outIsDefault = m_committedIsDefault;
+    return true;
+  }
   const std::string& GetParent() const { return m_parentSetting; }
   void SetParent(const std::string& parentSetting) { m_parentSetting = parentSetting; }
   SettingLevel GetLevel() const { return m_level; }
@@ -118,6 +128,7 @@ protected:
                                 const char* propertyName) override;
 
   void Copy(const CSetting &setting);
+  void UpdateCommittedSnapshot(std::string value, bool isDefault);
 
   template<class TSetting>
   std::shared_ptr<TSetting> shared_from_base()
@@ -134,6 +145,10 @@ protected:
   std::set<CSettingUpdate> m_updates;
   bool m_changed = false;
   mutable CSharedSection m_critical;
+  mutable std::mutex m_committedMutex;
+  std::string m_committedValue;
+  bool m_committedIsDefault = true;
+  bool m_hasCommittedSnapshot = false;
 
   std::string m_referencedId;
 
@@ -434,8 +449,16 @@ public:
   bool Deserialize(const TiXmlNode *node, bool update = false) override;
 
   bool FromString(const std::string &value) override { return SetValue(value); }
-  std::string ToString() const override { return m_value; }
-  bool Equals(const std::string &value) const override { return m_value == value; }
+  std::string ToString() const override
+  {
+    std::shared_lock<CSharedSection> lock(m_critical);
+    return m_value;
+  }
+  bool Equals(const std::string &value) const override
+  {
+    std::shared_lock<CSharedSection> lock(m_critical);
+    return m_value == value;
+  }
   bool CheckValidity(const std::string &value) const override;
   void Reset() override { SetValue(m_default); }
 

@@ -139,7 +139,7 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
   if (aml_has_frac_rate_policy())
   {
     CSysfsPath amhdmitx0_frac_rate_policy{"/sys/class/amhdmitx/amhdmitx0/frac_rate_policy"};
-    cur_fractional_rate = amhdmitx0_frac_rate_policy.Get<int>().value();
+    cur_fractional_rate = amhdmitx0_frac_rate_policy.Get<int>().value_or(fractional_rate);
   }
 
   // Content HDR can change while global DV keeps the same HDMI output. Only
@@ -198,10 +198,9 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
     return true;
   }
 
-  // destroy old window, then create a new one
-  DestroyWindow();
-
-  // check if a forced mode switch is required
+  // Determine forced mode switch and pre-validate WirePlan BEFORE destroying old EGL surface
+  // so a rejected resolution/framerate switch never leaves a black screen.
+  bool willForceModeSwitch = m_force_mode_switch;
   if (((current_resolution.iWidth == res.iWidth && current_resolution.iHeight == res.iHeight &&
         current_resolution.iScreenWidth == res.iScreenWidth && current_resolution.iScreenHeight == res.iScreenHeight &&
         current_resolution.fRefreshRate == res.fRefreshRate) &&
@@ -209,34 +208,90 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
        (fractional_rate != cur_fractional_rate))) ||
        (m_stereo_mode != stereo_mode))
   {
-    m_force_mode_switch = true;
-    CLog::Log(LOGDEBUG, "CWinSystemAmlogicGLESContext::{}: force mode switch", __FUNCTION__);
+    willForceModeSwitch = true;
   }
 
   if ((current_resolution.dwFlags & D3DPRESENTFLAG_MODE3DFP) !=
       (res.dwFlags & D3DPRESENTFLAG_MODE3DFP))
+    willForceModeSwitch = true;
+
+  if (!aml_can_set_display_resolution(res, willForceModeSwitch))
+  {
+    CLog::Log(LOGWARNING,
+              "CWinSystemAmlogicGLESContext::{}: precheck rejected target mode {}, keeping existing EGL surface",
+              __FUNCTION__, res.strId);
+    return false;
+  }
+
+  const RENDER_STEREO_MODE prevStereoMode = m_stereo_mode;
+  const bool prevFullScreen = m_bFullScreen;
+  const bool hadWindow = m_bWindowCreated;
+  RESOLUTION_INFO previousResolution = current_resolution;
+  if (hadWindow)
+  {
+    previousResolution.iWidth = m_nWidth;
+    previousResolution.iHeight = m_nHeight;
+  }
+
+  // destroy old window, then create a new one
+  DestroyWindow();
+
+  if (willForceModeSwitch)
+  {
     m_force_mode_switch = true;
+    CLog::Log(LOGDEBUG, "CWinSystemAmlogicGLESContext::{}: force mode switch", __FUNCTION__);
+  }
 
   // refresh backup data
   m_stereo_mode = stereo_mode;
   m_bFullScreen = fullScreen;
 
+  auto restorePreviousSurface = [&]()
+  {
+    // BindContext can fail with the new EGL surface still allocated.
+    DestroyWindow();
+    m_stereo_mode = prevStereoMode;
+    m_bFullScreen = prevFullScreen;
+    m_delayDispReset = false;
+    if (hadWindow)
+    {
+      if (!aml_set_native_resolution(previousResolution, m_framebuffer_name, prevStereoMode,
+                                     false, false))
+        CLog::Log(LOGERROR, "Failed to restore native display mode {}", previousResolution.strId);
+
+      m_nWidth = previousResolution.iWidth;
+      m_nHeight = previousResolution.iHeight;
+      m_fRefreshRate = previousResolution.fRefreshRate;
+      m_nativeWindow = new fbdev_window;
+      m_nativeWindow->width = m_nWidth;
+      m_nativeWindow->height = m_nHeight;
+      m_bWindowCreated = m_pGLContext.CreateSurface(static_cast<EGLNativeWindowType>(m_nativeWindow)) &&
+                         m_pGLContext.BindContext();
+      if (m_bWindowCreated)
+      {
+        std::lock_guard lock(m_resourceSection);
+        for (auto* resource : m_resources)
+          resource->OnResetDisplay();
+      }
+      else
+        DestroyWindow();
+    }
+    EndModeSwitch();
+  };
+
   if (!CWinSystemAmlogic::CreateNewWindow(name, fullScreen, res))
   {
+    restorePreviousSurface();
     return false;
   }
 
-  if (!m_pGLContext.CreateSurface(static_cast<EGLNativeWindowType>(m_nativeWindow)))
+  if (!m_pGLContext.CreateSurface(static_cast<EGLNativeWindowType>(m_nativeWindow)) ||
+      !m_pGLContext.BindContext())
   {
-    EndModeSwitch();
+    restorePreviousSurface();
     return false;
   }
-
-  if (!m_pGLContext.BindContext())
-  {
-    EndModeSwitch();
-    return false;
-  }
+  m_bWindowCreated = true;
 
   if (m_framebuffer_name == "fb0" && !m_singleLayerPremult)
   {
@@ -286,7 +341,8 @@ bool CWinSystemAmlogicGLESContext::ResizeWindow(int newWidth, int newHeight, int
 
 bool CWinSystemAmlogicGLESContext::SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool blankOtherDisplays)
 {
-  CreateNewWindow("", fullScreen, res);
+  if (!CreateNewWindow("", fullScreen, res))
+    return false;
   CRenderSystemGLES::ResetRenderSystem(res.iWidth, res.iHeight);
   return true;
 }

@@ -16,6 +16,7 @@
 #include "utils/XMLUtils.h"
 #include "utils/log.h"
 
+#include <cmath>
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
@@ -81,6 +82,20 @@ CSetting::CSetting(const std::string& id, const CSetting& setting)
   : CSetting(id, setting.m_settingsManager)
 {
   Copy(setting);
+}
+
+void CSetting::UpdateCommittedSnapshot(std::string value, bool isDefault)
+{
+  std::lock_guard<std::mutex> lock(m_committedMutex);
+  if (m_hasCommittedSnapshot && m_committedValue == value && m_committedIsDefault == isDefault)
+    return;
+
+  m_committedValue = std::move(value);
+  m_committedIsDefault = isDefault;
+  // A serializer must see the new version whenever it can see the new value.
+  if (m_hasCommittedSnapshot && m_settingsManager)
+    m_settingsManager->BumpStateVersion();
+  m_hasCommittedSnapshot = true;
 }
 
 void CSetting::MergeBasics(const CSetting& other)
@@ -347,6 +362,7 @@ CSettingList::CSettingList(const std::string& id,
                            CSettingsManager* settingsManager /* = nullptr */)
   : CSetting(id, settingsManager), m_definition(std::move(settingDefinition))
 {
+  UpdateCommittedSnapshot("", !m_changed);
   if (s_logger == nullptr)
     s_logger = CServiceBroker::GetLogging().GetLogger("CSettingList");
 }
@@ -392,6 +408,7 @@ void CSettingList::MergeDetails(const CSetting& other)
     m_minimumItems = listSetting.m_minimumItems;
   if (m_maximumItems == -1 && listSetting.m_maximumItems != -1)
     m_maximumItems = listSetting.m_maximumItems;
+  UpdateCommittedSnapshot(toString(m_values), !m_changed);
 }
 
 bool CSettingList::Deserialize(const TiXmlNode *node, bool update /* = false */)
@@ -450,6 +467,7 @@ bool CSettingList::Deserialize(const TiXmlNode *node, bool update /* = false */)
     Reset();
   }
 
+  UpdateCommittedSnapshot(toString(m_values), !m_changed);
   return true;
 }
 
@@ -560,7 +578,9 @@ bool CSettingList::SetValue(const SettingList &values)
     return false;
   }
 
-  m_changed = toString(m_values) != toString(m_defaults);
+  const std::string committedStr = toString(m_values);
+  m_changed = committedStr != toString(m_defaults);
+  UpdateCommittedSnapshot(committedStr, !m_changed);
   OnSettingChanged(shared_from_base<CSettingList>());
   return true;
 }
@@ -578,6 +598,7 @@ void CSettingList::SetDefault(const SettingList &values)
     for (const auto& it : m_defaults)
       m_values.push_back(it->Clone(it->GetId()));
   }
+  UpdateCommittedSnapshot(toString(m_values), !m_changed);
 }
 
 void CSettingList::copy(const CSettingList &setting)
@@ -597,6 +618,7 @@ void CSettingList::copy(const CSettingList &setting)
   m_delimiter = setting.m_delimiter;
   m_minimumItems = setting.m_minimumItems;
   m_maximumItems = setting.m_maximumItems;
+  UpdateCommittedSnapshot(toString(m_values), !m_changed);
 }
 
 void CSettingList::copy(const SettingList &srcValues, SettingList &dstValues)
@@ -680,6 +702,7 @@ CSettingBool::CSettingBool(const std::string& id,
   : CTraitedSetting(id, settingsManager), m_value(value), m_default(value)
 {
   SetLabel(label);
+  UpdateCommittedSnapshot(m_value ? "true" : "false", !m_changed);
 
   if (s_logger == nullptr)
     s_logger = CServiceBroker::GetLogging().GetLogger("CSettingBool");
@@ -700,6 +723,7 @@ void CSettingBool::MergeDetails(const CSetting& other)
     m_default = boolSetting.m_default;
   if (m_value == m_default && boolSetting.m_value != m_default)
     m_value = boolSetting.m_value;
+  UpdateCommittedSnapshot(m_value ? "true" : "false", !m_changed);
 }
 
 bool CSettingBool::Deserialize(const TiXmlNode *node, bool update /* = false */)
@@ -719,6 +743,7 @@ bool CSettingBool::Deserialize(const TiXmlNode *node, bool update /* = false */)
     return false;
   }
 
+  UpdateCommittedSnapshot(m_value ? "true" : "false", !m_changed);
   return true;
 }
 
@@ -771,6 +796,7 @@ bool CSettingBool::SetValue(bool value)
   }
 
   m_changed = m_value != m_default;
+  UpdateCommittedSnapshot(m_value ? "true" : "false", !m_changed);
   OnSettingChanged(shared_from_base<CSettingBool>());
   return true;
 }
@@ -782,6 +808,7 @@ void CSettingBool::SetDefault(bool value)
   m_default = value;
   if (!m_changed)
     m_value = m_default;
+  UpdateCommittedSnapshot(m_value ? "true" : "false", !m_changed);
 }
 
 void CSettingBool::copy(const CSettingBool &setting)
@@ -790,6 +817,7 @@ void CSettingBool::copy(const CSettingBool &setting)
 
   m_value = setting.m_value;
   m_default = setting.m_default;
+  UpdateCommittedSnapshot(m_value ? "true" : "false", !m_changed);
 }
 
 bool CSettingBool::fromString(const std::string &strValue, bool &value) const
@@ -844,6 +872,7 @@ CSettingInt::CSettingInt(const std::string& id,
     m_max(maximum)
 {
   SetLabel(label);
+  UpdateCommittedSnapshot(std::to_string(m_value), !m_changed);
 
   if (s_logger == nullptr)
     s_logger = CServiceBroker::GetLogging().GetLogger("CSettingInt");
@@ -895,6 +924,7 @@ void CSettingInt::MergeDetails(const CSetting& other)
   if (m_optionsSort == SettingOptionsSort::NoSorting &&
       intSetting.m_optionsSort != SettingOptionsSort::NoSorting)
     m_optionsSort = intSetting.m_optionsSort;
+  UpdateCommittedSnapshot(std::to_string(m_value), !m_changed);
 }
 
 bool CSettingInt::Deserialize(const TiXmlNode *node, bool update /* = false */)
@@ -971,6 +1001,7 @@ bool CSettingInt::Deserialize(const TiXmlNode *node, bool update /* = false */)
     XMLUtils::GetInt(constraints, SETTING_XML_ELM_MAXIMUM, m_max);
   }
 
+  UpdateCommittedSnapshot(std::to_string(m_value), !m_changed);
   return true;
 }
 
@@ -1051,6 +1082,7 @@ bool CSettingInt::SetValue(int value)
   }
 
   m_changed = m_value != m_default;
+  UpdateCommittedSnapshot(std::to_string(m_value), !m_changed);
   OnSettingChanged(shared_from_base<CSettingInt>());
   return true;
 }
@@ -1062,6 +1094,7 @@ void CSettingInt::SetDefault(int value)
   m_default = value;
   if (!m_changed)
     m_value = m_default;
+  UpdateCommittedSnapshot(std::to_string(m_value), !m_changed);
 }
 
 SettingOptionsType CSettingInt::GetOptionsType() const
@@ -1142,6 +1175,7 @@ void CSettingInt::copy(const CSettingInt &setting)
   m_optionsFiller = setting.m_optionsFiller;
   m_optionsFillerData = setting.m_optionsFillerData;
   m_dynamicOptions = setting.m_dynamicOptions;
+  UpdateCommittedSnapshot(std::to_string(m_value), !m_changed);
 }
 
 bool CSettingInt::fromString(const std::string &strValue, int &value)
@@ -1193,6 +1227,7 @@ CSettingNumber::CSettingNumber(const std::string& id,
     m_max(static_cast<double>(maximum))
 {
   SetLabel(label);
+  UpdateCommittedSnapshot(ToString(), !m_changed);
 
   if (s_logger == nullptr)
     s_logger = CServiceBroker::GetLogging().GetLogger("CSettingNumber");
@@ -1219,6 +1254,7 @@ void CSettingNumber::MergeDetails(const CSetting& other)
     m_step = numberSetting.m_step;
   if (m_max == 0.0 && numberSetting.m_max != 0.0)
     m_max = numberSetting.m_max;
+  UpdateCommittedSnapshot(ToString(), !m_changed);
 }
 
 bool CSettingNumber::Deserialize(const TiXmlNode *node, bool update /* = false */)
@@ -1249,6 +1285,7 @@ bool CSettingNumber::Deserialize(const TiXmlNode *node, bool update /* = false *
     XMLUtils::GetDouble(constraints, SETTING_XML_ELM_MAXIMUM, m_max);
   }
 
+  UpdateCommittedSnapshot(ToString(), !m_changed);
   return true;
 }
 
@@ -1288,11 +1325,7 @@ bool CSettingNumber::CheckValidity(const std::string &value) const
 bool CSettingNumber::CheckValidity(double value) const
 {
   std::shared_lock<CSharedSection> lock(m_critical);
-  if (m_min != m_max &&
-     (value < m_min || value > m_max))
-    return false;
-
-  return true;
+  return std::isfinite(value) && (m_min == m_max || (value >= m_min && value <= m_max));
 }
 
 bool CSettingNumber::SetValue(double value)
@@ -1321,6 +1354,7 @@ bool CSettingNumber::SetValue(double value)
   }
 
   m_changed = m_value != m_default;
+  UpdateCommittedSnapshot(ToString(), !m_changed);
   OnSettingChanged(shared_from_base<CSettingNumber>());
   return true;
 }
@@ -1332,6 +1366,7 @@ void CSettingNumber::SetDefault(double value)
   m_default = value;
   if (!m_changed)
     m_value = m_default;
+  UpdateCommittedSnapshot(ToString(), !m_changed);
 }
 
 void CSettingNumber::copy(const CSettingNumber &setting)
@@ -1345,6 +1380,7 @@ void CSettingNumber::copy(const CSettingNumber &setting)
   m_min = setting.m_min;
   m_step = setting.m_step;
   m_max = setting.m_max;
+  UpdateCommittedSnapshot(ToString(), !m_changed);
 }
 
 bool CSettingNumber::fromString(const std::string &strValue, double &value)
@@ -1381,6 +1417,7 @@ CSettingString::CSettingString(const std::string& id,
   : CTraitedSetting(id, settingsManager), m_value(value), m_default(value)
 {
   SetLabel(label);
+  UpdateCommittedSnapshot(m_value, !m_changed);
 
   if (s_logger == nullptr)
     s_logger = CServiceBroker::GetLogging().GetLogger("CSettingString");
@@ -1420,6 +1457,7 @@ void CSettingString::MergeDetails(const CSetting& other)
   if (m_optionsSort == SettingOptionsSort::NoSorting &&
       stringSetting.m_optionsSort != SettingOptionsSort::NoSorting)
     m_optionsSort = stringSetting.m_optionsSort;
+  UpdateCommittedSnapshot(m_value, !m_changed);
 }
 
 bool CSettingString::Deserialize(const TiXmlNode *node, bool update /* = false */)
@@ -1493,6 +1531,7 @@ bool CSettingString::Deserialize(const TiXmlNode *node, bool update /* = false *
     return false;
   }
 
+  UpdateCommittedSnapshot(m_value, !m_changed);
   return true;
 }
 
@@ -1542,17 +1581,19 @@ bool CSettingString::SetValue(const std::string &value)
   }
 
   m_changed = m_value != m_default;
+  UpdateCommittedSnapshot(m_value, !m_changed);
   OnSettingChanged(shared_from_base<CSettingString>());
   return true;
 }
 
 void CSettingString::SetDefault(const std::string &value)
 {
-  std::shared_lock<CSharedSection> lock(m_critical);
+  std::lock_guard lock(m_critical);
 
   m_default = value;
   if (!m_changed)
     m_value = m_default;
+  UpdateCommittedSnapshot(m_value, !m_changed);
 }
 
 SettingOptionsType CSettingString::GetOptionsType() const
@@ -1633,6 +1674,7 @@ void CSettingString::copy(const CSettingString &setting)
   m_optionsFiller = setting.m_optionsFiller;
   m_optionsFillerData = setting.m_optionsFillerData;
   m_dynamicOptions = setting.m_dynamicOptions;
+  UpdateCommittedSnapshot(m_value, !m_changed);
 }
 
 Logger CSettingAction::s_logger;

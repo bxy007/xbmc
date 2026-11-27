@@ -20,6 +20,8 @@
 #include "threads/SharedSection.h"
 #include "utils/logtypes.h"
 
+#include <atomic>
+#include <cstdint>
 #include <map>
 #include <set>
 #include <unordered_set>
@@ -149,11 +151,23 @@ public:
    This manual trigger is necessary to enable the ISettingCallback methods
    being executed.
    */
-  void SetLoaded() { m_loaded = true; }
+  void SetLoaded() { m_loaded.store(true, std::memory_order_release); }
   /*!
    \brief Returns whether the settings system has been loaded or not.
   */
-  bool IsLoaded() const { return m_loaded; }
+  bool IsLoaded() const { return m_loaded.load(std::memory_order_acquire); }
+
+  uint64_t GetStateVersion() const { return m_stateVersion.load(std::memory_order_acquire); }
+  void BumpStateVersion() { m_stateVersion.fetch_add(1, std::memory_order_acq_rel); }
+  uint64_t GetLoadGeneration() const { return m_loadGeneration.load(std::memory_order_acquire); }
+  void BumpLoadGeneration() { m_loadGeneration.fetch_add(1, std::memory_order_acq_rel); }
+  int GetTransactionDepth() const { return m_transactionDepth.load(std::memory_order_acquire); }
+  void BeginTransaction() { m_transactionDepth.fetch_add(1, std::memory_order_acq_rel); }
+  void EndTransaction()
+  {
+    BumpStateVersion();
+    m_transactionDepth.fetch_sub(1, std::memory_order_acq_rel);
+  }
 
   /*!
    \brief Adds the given section, its categories, groups and settings.
@@ -523,7 +537,10 @@ private:
   std::pair<SettingMap::iterator, bool> InsertSetting(std::string settingId, const Setting& setting);
 
   bool m_initialized = false;
-  bool m_loaded = false;
+  std::atomic<bool> m_loaded{false};
+  std::atomic<uint64_t> m_stateVersion{0};
+  std::atomic<uint64_t> m_loadGeneration{0};
+  std::atomic<int> m_transactionDepth{0};
 
   SettingMap m_settings;
   using SettingSectionMap = std::map<std::string, std::shared_ptr<CSettingSection>>;

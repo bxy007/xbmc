@@ -123,6 +123,11 @@
 #include "video/dialogs/GUIDialogSubtitleSettings.h"
 #include "video/dialogs/GUIDialogVideoBookmarks.h"
 #include "video/dialogs/GUIDialogVideoSettings.h"
+#if defined(HAS_LIBAMCODEC)
+#include "windowing/amlogic/GUIDialogAmlDisplayDeviceSettings.h"
+#include "windowing/amlogic/GUIDialogAmlProjectorCalc.h"
+#include "windowing/amlogic/GUIDialogAmlVS10Settings.h"
+#endif
 
 /* PVR related include Files */
 #include "pvr/dialogs/GUIDialogPVRChannelGuide.h"
@@ -257,6 +262,12 @@ void CGUIWindowManager::CreateWindows()
 
   Add(new CGUIDialogInfoProviderSettings);
 
+#if defined(HAS_LIBAMCODEC)
+  Add(new CGUIDialogAmlDisplayDeviceSettings);
+  Add(new CGUIDialogAmlVS10Settings);
+  Add(new CGUIDialogAmlProjectorCalc);
+#endif
+
 #ifdef HAS_OPTICAL_DRIVE
   Add(new CGUIDialogPlayEject);
 #endif
@@ -386,6 +397,11 @@ bool CGUIWindowManager::DestroyWindows()
     DestroyWindow(WINDOW_DIALOG_CONTENT_SETTINGS);
     DestroyWindow(WINDOW_DIALOG_INFOPROVIDER_SETTINGS);
     DestroyWindow(WINDOW_DIALOG_LIBEXPORT_SETTINGS);
+#if defined(HAS_LIBAMCODEC)
+    DestroyWindow(WINDOW_DIALOG_AML_DISPLAY_DEVICE);
+    DestroyWindow(WINDOW_DIALOG_AML_VS10);
+    DestroyWindow(WINDOW_DIALOG_AML_PROJ_CALC);
+#endif
     DestroyWindow(WINDOW_DIALOG_SONG_INFO);
     DestroyWindow(WINDOW_DIALOG_SMART_PLAYLIST_EDITOR);
     DestroyWindow(WINDOW_DIALOG_SMART_PLAYLIST_RULE);

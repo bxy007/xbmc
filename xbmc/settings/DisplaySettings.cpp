@@ -36,7 +36,9 @@
 #include "windowing/WinSystem.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <float.h>
 #include <fstream>
@@ -124,9 +126,9 @@ bool kernel_display_is_4k_50_60()
   return is_4k_50_60_mode(CSysfsPath("/sys/class/display/mode").GetOrDefault<std::string>());
 }
 
-static bool kernel_supports_444(const std::string& mode, const std::string& depth)
+bool kernel_supports_hdmi_fmt(const std::string& mode, const std::string& cs, const std::string& depth)
 {
-  const std::string attr = "444," + depth;
+  const std::string attr = cs + "," + depth;
   const std::string dcCap =
       CSysfsPath("/sys/class/amhdmitx/amhdmitx0/dc_cap").GetOrDefault<std::string>();
   if (mode.empty() || dcCap.find(attr) == std::string::npos)
@@ -148,8 +150,14 @@ static bool kernel_supports_444(const std::string& mode, const std::string& dept
   return CSysfsPath(validMode).Get<int>().value_or(0) == 1;
 }
 
+static bool kernel_supports_444(const std::string& mode, const std::string& depth)
+{
+  return kernel_supports_hdmi_fmt(mode, "444", depth);
+}
+
 static std::string compute_fmt_attr(const RESOLUTION_INFO& res, const std::string& wireMode,
-                                    bool force422)
+                                    bool force422,
+                                    std::optional<AmlHdmiFormat> dvHdmiFormat = std::nullopt)
 {
   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
   std::string force_cs_arr[] = { "rgb", "420", "422", "444" };
@@ -170,11 +178,71 @@ static std::string compute_fmt_attr(const RESOLUTION_INFO& res, const std::strin
     return fp_attr;
   }
 
+  const bool target_is_4k_50_60 = (res.iScreenWidth >= 3840 &&
+                                   res.iScreenHeight >= 2160 &&
+                                   res.fRefreshRate >= 49.9f);
+  const bool is_4k_50_60 = target_is_4k_50_60 || is_4k_50_60_mode(wireMode);
+
   if (force422)
   {
+    const std::string attr =
+        kernel_supports_hdmi_fmt(wireMode, "422", "12bit")
+            ? ",422,12bit"
+            : (kernel_supports_hdmi_fmt(wireMode, "422", "10bit") ? ",422,10bit" : ",422,12bit");
     logComponentM(LOGDEBUG, LOGVIDEO,
-                  "aml_is_force_422_override_active()=1 return=,422,12bit");
-    return ",422,12bit";
+                  "aml_is_force_422_override_active()=1 wireMode={} return={}", wireMode, attr);
+    return attr;
+  }
+
+  // Per-mode DV/VS10 display device HDMI format override (independent of System -> Display).
+  if (dvHdmiFormat && *dvHdmiFormat != AML_HDMI_FMT_AUTO)
+  {
+    auto tryPick = [&](std::initializer_list<std::pair<const char*, const char*>> candidates,
+                       const char* fallback) -> std::string
+    {
+      for (const auto& c : candidates)
+      {
+        if (kernel_supports_hdmi_fmt(wireMode, c.first, c.second))
+          return std::string(",") + c.first + "," + c.second;
+      }
+      return fallback;
+    };
+
+    std::string fmt_attr;
+    switch (*dvHdmiFormat)
+    {
+      case AML_HDMI_FMT_422_12BIT:
+        fmt_attr = tryPick({{"422", "12bit"}, {"422", "10bit"}, {"420", "10bit"}}, ",422,12bit");
+        break;
+      case AML_HDMI_FMT_422_10BIT:
+        fmt_attr = tryPick({{"422", "10bit"}, {"422", "12bit"}, {"420", "10bit"}}, ",422,10bit");
+        break;
+      case AML_HDMI_FMT_444_12BIT:
+        if (is_4k_50_60)
+          fmt_attr = tryPick({{"422", "12bit"}, {"422", "10bit"}, {"420", "10bit"}}, ",422,12bit");
+        else
+          fmt_attr = tryPick({{"444", "12bit"}, {"444", "10bit"}, {"422", "12bit"}, {"422", "10bit"}},
+                             ",422,12bit");
+        break;
+      case AML_HDMI_FMT_444_10BIT:
+        if (is_4k_50_60)
+          fmt_attr = tryPick({{"422", "10bit"}, {"422", "12bit"}, {"420", "10bit"}}, ",422,10bit");
+        else
+          fmt_attr = tryPick({{"444", "10bit"}, {"422", "10bit"}, {"422", "12bit"}}, ",422,10bit");
+        break;
+      case AML_HDMI_FMT_444_8BIT:
+        fmt_attr = tryPick({{"444", "8bit"}, {"rgb", "8bit"}, {"420", "8bit"}}, ",444,8bit");
+        break;
+      default:
+        break;
+    }
+    if (!fmt_attr.empty())
+    {
+      logComponentM(LOGDEBUG, LOGVIDEO,
+                    "compute_bandwidth_safe_fmt_attr dv_hdmi_fmt={} 4k_50_60={} wireMode={} -> fmt_attr={}",
+                    static_cast<int>(*dvHdmiFormat), is_4k_50_60, wireMode, fmt_attr);
+      return fmt_attr;
+    }
   }
 
   const bool dv_engine_on = aml_is_dv_enable();
@@ -190,10 +258,6 @@ static std::string compute_fmt_attr(const RESOLUTION_INFO& res, const std::strin
 
   const bool cs_forced = (cur_force_cs > 0);
   const bool cd_forced = (cur_limit_cd > 0) || prefer_12bit;
-  const bool target_is_4k_50_60 = (res.iScreenWidth >= 3840 &&
-                                   res.iScreenHeight >= 2160 &&
-                                   res.fRefreshRate >= 49.9f);
-  const bool is_4k_50_60 = target_is_4k_50_60 || is_4k_50_60_mode(wireMode);
   const bool unsafe_cs = (cur_force_cs == 0 || cur_force_cs == 1 || cur_force_cs == 4);
   const bool unsafe_cd = (target_cd == 2 || target_cd == 3);
   const bool guard_active = is_4k_50_60 && unsafe_cs && unsafe_cd;
@@ -249,15 +313,121 @@ std::string compute_bandwidth_safe_fmt_attr(const RESOLUTION_INFO& res, const st
 {
   const std::string mode = targetMode.empty()
       ? CSysfsPath("/sys/class/display/mode").GetOrDefault<std::string>() : targetMode;
-  return compute_fmt_attr(res, mode, aml_is_force_422_override_active());
+  return compute_fmt_attr(res, mode, aml_is_force_422_override_active(),
+                          aml_dv_active_hdmi_format());
+}
+
+std::string compute_sdr_target_fmt_attr(const RESOLUTION_INFO& res, const std::string& targetMode)
+{
+  const std::string mode = targetMode.empty()
+      ? CSysfsPath("/sys/class/display/mode").GetOrDefault<std::string>() : targetMode;
+  return compute_fmt_attr(res, mode, false, AML_HDMI_FMT_AUTO);
 }
 
 namespace
 {
 CCriticalSection g_resIniLock;
-std::string g_resIniDesired;
+struct PendingResolutionIniPersist
+{
+  std::string content;
+  AmlVerifiedBootHint hint;
+  uint64_t confirmGen{0};
+  uint64_t requestId{0};
+};
+PendingResolutionIniPersist g_resIniDesired;
 std::string g_resIniOnDisk;
+uint64_t g_resIniLastHandledReqId = 0;
 bool g_resIniWriterActive = false;
+std::atomic<int> s_resolutionConfirmDepth{0};
+std::atomic<uint64_t> s_resolutionConfirmGen{0};
+std::atomic<uint64_t> s_resIniRequestSeq{0};
+thread_local const CSetting* s_resolutionRollback = nullptr;
+thread_local uint64_t s_resolutionRollbackGen = 0;
+thread_local const CSetting* s_ignoredResolutionRollback = nullptr;
+thread_local bool s_skipMonitorConfirm = false;
+
+void ResetResolutionConfirmation()
+{
+  std::lock_guard lock(g_resIniLock);
+  s_resolutionConfirmGen.fetch_add(1, std::memory_order_acq_rel);
+  s_resolutionConfirmDepth.store(0, std::memory_order_release);
+}
+
+class ResolutionConfirmGuard
+{
+public:
+  explicit ResolutionConfirmGuard(const CSetting* setting) : m_setting(setting)
+  {
+    if (s_ignoredResolutionRollback == setting)
+    {
+      s_ignoredResolutionRollback = nullptr;
+      m_ignored = true;
+      return;
+    }
+
+    std::lock_guard lock(g_resIniLock);
+    if (s_resolutionRollback == setting)
+    {
+      s_resolutionRollback = nullptr;
+      if (s_resolutionRollbackGen != s_resolutionConfirmGen.load(std::memory_order_acquire))
+      {
+        m_ignored = true;
+        return;
+      }
+      m_rollback = true;
+    }
+    else if (s_resolutionConfirmDepth.load(std::memory_order_acquire) != 0)
+    {
+      // Do not wait while the setter holds its own lock or while a modal is running.
+      s_ignoredResolutionRollback = setting;
+      return;
+    }
+    else
+    {
+      s_resolutionConfirmDepth.fetch_add(1, std::memory_order_acq_rel);
+      s_resolutionConfirmGen.fetch_add(1, std::memory_order_acq_rel);
+    }
+    m_generation = s_resolutionConfirmGen.load(std::memory_order_acquire);
+    m_held = true;
+  }
+
+  ~ResolutionConfirmGuard() { Finish(); }
+
+  bool Owns() const { return m_held; }
+  bool IsRollback() const { return m_rollback; }
+  bool IgnoreRollback() const { return m_ignored; }
+
+  bool Finish()
+  {
+    if (!m_held)
+      return false;
+    std::lock_guard lock(g_resIniLock);
+    m_held = false;
+    if (s_resolutionConfirmGen.load(std::memory_order_acquire) != m_generation)
+      return false;
+    s_resolutionConfirmGen.fetch_add(1, std::memory_order_acq_rel);
+    s_resolutionConfirmDepth.fetch_sub(1, std::memory_order_acq_rel);
+    return true;
+  }
+
+  bool Reject()
+  {
+    // CSettingString restores its old value and immediately invokes this callback again.
+    // Transfer the guard to that rollback on this thread and for this setting only.
+    std::lock_guard lock(g_resIniLock);
+    s_resolutionRollback = m_setting;
+    s_resolutionRollbackGen = m_generation;
+    m_held = false;
+    return false;
+  }
+
+private:
+  const CSetting* m_setting;
+  uint64_t m_generation{0};
+  bool m_held{false};
+  bool m_rollback{false};
+  bool m_ignored{false};
+};
 
 std::string read_text_file(const std::string& path)
 {
@@ -267,14 +437,15 @@ std::string read_text_file(const std::string& path)
   return std::string(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
 }
 
-bool flash_write_resolution_ini(const std::string& content)
+bool flash_write_resolution_ini(const PendingResolutionIniPersist& target)
 {
   const std::string dir = "/flash";
   const std::string full = dir + "/resolution.ini";
+  const std::string tmp = full + ".tmp";
   struct statfs fsInfo;
   if (statfs(dir.c_str(), &fsInfo))
     return false;
-  if (read_text_file(full) == content)
+  if (read_text_file(full) == target.content)
     return true;
   const bool wasRO = (fsInfo.f_flags & MS_RDONLY);
   struct stat flashStat{};
@@ -290,9 +461,31 @@ bool flash_write_resolution_ini(const std::string& content)
     result = mount(nullptr, dir.c_str(), nullptr, MS_NOATIME | MS_REMOUNT, nullptr);
   if (!result)
   {
-    std::ofstream ofs(full, std::ofstream::out | std::ofstream::trunc);
-    ofs << content;
+    std::ofstream ofs(tmp, std::ofstream::out | std::ofstream::trunc);
+    ofs << target.content;
     ofs.close();
+    CAmlHdmiWireGuard wire(__FUNCTION__);
+    // Read the current transmitter after staging. An HPD/EDID change can still
+    // be unobserved by Kodi's generation counter when no other path sampled it.
+    const bool wireMatches =
+        wire.Serialised() &&
+        aml_tx_matches_wire_plan(aml_read_hdmi_tx_wire_state(), target.hint.expectedDvMode,
+                                 target.hint.plan, target.hint.edidGen, target.hint.modeName,
+                                 target.hint.fracRatePolicy);
+    {
+      // A confirmation can start or the desired slot can change while the file is staged.
+      std::lock_guard lock(g_resIniLock);
+      if (!ofs || !wireMatches || g_resIniDesired.requestId != target.requestId ||
+          s_resolutionConfirmDepth.load(std::memory_order_acquire) != 0 ||
+          s_resolutionConfirmGen.load(std::memory_order_acquire) != target.confirmGen ||
+          aml_dv_edid_generation() != target.hint.edidGen ||
+          aml_dv_is_desktop_preview_active() || aml_dv_playback_active())
+        result = -1;
+      else
+        result = std::rename(tmp.c_str(), full.c_str());
+    }
+    if (result)
+      std::remove(tmp.c_str());
   }
   if (wasRO && sharedFs)
     logM(LOGDEBUG,
@@ -318,15 +511,60 @@ void run_resolution_ini_writer()
 {
   for (;;)
   {
-    std::string target;
+    PendingResolutionIniPersist target;
     {
       std::lock_guard<CCriticalSection> lock(g_resIniLock);
-      if (g_resIniDesired == g_resIniOnDisk)
+      if (g_resIniDesired.requestId == 0 ||
+          g_resIniDesired.requestId == g_resIniLastHandledReqId ||
+          g_resIniDesired.content.empty())
       {
         g_resIniWriterActive = false;
         return;
       }
       target = g_resIniDesired;
+    }
+    // Re-verify live HDMI TX, WirePlan, EDID, normal resolution confirm state, and idle desktop
+    // right before flashing /flash/resolution.ini.
+    const AmlHdmiTxWireState liveTx = aml_read_hdmi_tx_wire_state();
+    const bool stillMatches =
+        s_resolutionConfirmDepth.load(std::memory_order_acquire) == 0 &&
+        s_resolutionConfirmGen.load(std::memory_order_acquire) == target.confirmGen &&
+        !aml_dv_is_desktop_preview_active() &&
+        !aml_dv_playback_active() &&
+        target.hint.plan.verified &&
+        !target.hint.modeName.empty() &&
+        !target.hint.plan.fmtAttr.empty() &&
+        aml_dv_edid_generation() == target.hint.edidGen &&
+        aml_tx_matches_wire_plan(liveTx, target.hint.expectedDvMode, target.hint.plan,
+                                 target.hint.edidGen, target.hint.modeName,
+                                 target.hint.fracRatePolicy);
+    if (!stillMatches)
+    {
+      logComponentM(LOGWARNING, LOGVIDEO,
+                    "resolution.ini async writer skipped stale boot hint "
+                    "(req={} confirmDepth={} confirmGen={} wantConfirmGen={} valid={} vic={} mode={} wantMode={} frac={} wantFrac={} dv={} dvMode={} wantDvMode={} eotf={} cs={} cd={} wantAttr={} edid={} wantEdid={})",
+                    target.requestId, s_resolutionConfirmDepth.load(std::memory_order_acquire),
+                    s_resolutionConfirmGen.load(std::memory_order_acquire), target.confirmGen,
+                    liveTx.valid, liveTx.curVic, liveTx.modeName, target.hint.modeName,
+                    liveTx.fracRatePolicy, target.hint.fracRatePolicy, liveTx.dvEnabled,
+                    liveTx.dvMode, target.hint.expectedDvMode, liveTx.eotf, liveTx.colourSpace,
+                    liveTx.colourDepth, target.hint.plan.fmtAttr, liveTx.edidGen,
+                    target.hint.edidGen);
+      std::lock_guard<CCriticalSection> lock(g_resIniLock);
+      g_resIniLastHandledReqId = target.requestId;
+      if (g_resIniDesired.requestId == target.requestId)
+        g_resIniDesired = PendingResolutionIniPersist{};
+      continue;
+    }
+    {
+      std::lock_guard<CCriticalSection> lock(g_resIniLock);
+      if (target.content == g_resIniOnDisk)
+      {
+        g_resIniLastHandledReqId = target.requestId;
+        if (g_resIniDesired.requestId == target.requestId)
+          g_resIniDesired = PendingResolutionIniPersist{};
+        continue;
+      }
     }
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = flash_write_resolution_ini(target);
@@ -334,22 +572,42 @@ void run_resolution_ini_writer()
         std::chrono::steady_clock::now() - t0).count();
     logM(LOGDEBUG, "resolution.ini deferred persist {} in {}ms", ok ? "ok" : "failed", ms);
     std::lock_guard<CCriticalSection> lock(g_resIniLock);
+    g_resIniLastHandledReqId = target.requestId;
     if (!ok)
     {
+      if (g_resIniDesired.requestId == target.requestId)
+        g_resIniDesired = PendingResolutionIniPersist{};
+      if (g_resIniDesired.requestId != 0 && g_resIniDesired.requestId != g_resIniLastHandledReqId)
+        continue;
       g_resIniWriterActive = false;
       return;
     }
-    g_resIniOnDisk = target;
+    g_resIniOnDisk = target.content;
+    if (g_resIniDesired.requestId == target.requestId)
+      g_resIniDesired = PendingResolutionIniPersist{};
   }
 }
 
-void queue_resolution_ini_persist(const std::string& content)
+void queue_resolution_ini_persist(const std::string& content,
+                                  const AmlVerifiedBootHint& hint,
+                                  uint64_t confirmGen)
 {
   bool startWriter = false;
   {
     std::lock_guard<CCriticalSection> lock(g_resIniLock);
-    g_resIniDesired = content;
-    if (g_resIniWriterActive || content == g_resIniOnDisk)
+    // Re-validate confirmDepth and confirmGen inside g_resIniLock, and never let a stale
+    // producer overwrite a pending slot with a newer confirmGen or edidGen.
+    if (s_resolutionConfirmDepth.load(std::memory_order_acquire) > 0 ||
+        s_resolutionConfirmGen.load(std::memory_order_acquire) != confirmGen)
+      return;
+    if (g_resIniDesired.requestId != 0 &&
+        (confirmGen < g_resIniDesired.confirmGen ||
+         (confirmGen == g_resIniDesired.confirmGen &&
+          hint.edidGen < g_resIniDesired.hint.edidGen)))
+      return;
+    const uint64_t reqId = s_resIniRequestSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+    g_resIniDesired = PendingResolutionIniPersist{content, hint, confirmGen, reqId};
+    if (g_resIniWriterActive)
       return;
     g_resIniWriterActive = true;
     startWriter = true;
@@ -363,7 +621,7 @@ void queue_resolution_ini_persist(const std::string& content)
     run_resolution_ini_writer();
 }
 
-std::string build_resolution_ini_content(bool nativeGui)
+std::string build_resolution_ini_content(bool nativeGui, const AmlVerifiedBootHint& hint)
 {
   std::string allfmt_names;
   CSysfsPath amhdmitx0_allfmt_names{"/sys/class/amhdmitx/amhdmitx0/allfmt_names"};
@@ -371,13 +629,18 @@ std::string build_resolution_ini_content(bool nativeGui)
     allfmt_names = amhdmitx0_allfmt_names.Get<std::string>().value();
   const RESOLUTION_INFO desktop_info =
       CDisplaySettings::GetInstance().GetResolutionInfo(RES_DESKTOP);
-  const int frac = (desktop_info.fRefreshRate == floor(desktop_info.fRefreshRate)) ? 0 : 1;
+  const std::string kernelMode = !hint.modeName.empty() ? hint.modeName : desktop_info.strId;
+  const int frac = (hint.fracRatePolicy >= 0)
+                       ? hint.fracRatePolicy
+                       : ((desktop_info.fRefreshRate == floor(desktop_info.fRefreshRate)) ? 0 : 1);
+  const std::string hdmitxAttr =
+      !hint.plan.fmtAttr.empty() ? hint.plan.fmtAttr : compute_fmt_attr(desktop_info, kernelMode, false);
   std::string content;
   content += "# WARNING DO NOT MODIFY THIS FILE! ALL CHANGES WILL BE LOST!\n";
-  content += "kernel_hdmimode=" + desktop_info.strId + "\n";
+  content += "kernel_hdmimode=" + kernelMode + "\n";
   content += "frac_rate_policy=" + std::to_string(frac) + "\n";
   content += "native_4k_gui=" + std::to_string(nativeGui) + "\n";
-  content += "hdmitx=" + compute_fmt_attr(desktop_info, desktop_info.strId, false) + "\n";
+  content += "hdmitx=" + hdmitxAttr + "\n";
   content += "allfmt_names=" + allfmt_names + "\n";
   return content;
 }
@@ -386,6 +649,8 @@ std::string build_resolution_ini_content(bool nativeGui)
 bool write_resolution_ini(RESOLUTION_INFO res)
 {
   const auto t_wri_start = std::chrono::steady_clock::now();
+  const uint64_t confirmGenBefore = s_resolutionConfirmGen.load(std::memory_order_acquire);
+  const bool confirmActiveBefore = (s_resolutionConfirmDepth.load(std::memory_order_acquire) > 0);
   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
   const bool nativeGui = settings->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DISABLEGUISCALING);
 
@@ -405,40 +670,129 @@ bool write_resolution_ini(RESOLUTION_INFO res)
     return true;
   }
 
+  bool wireWriteOk = true;
+  std::string appliedFmtAttr;
+  std::string appliedMode;
+  int appliedFrac = -1;
   {
     CAmlHdmiWireGuard wire(__FUNCTION__);
-    const std::string fmt_attr = compute_bandwidth_safe_fmt_attr(res);
+    appliedFmtAttr = compute_bandwidth_safe_fmt_attr(res);
 
     CSysfsPath attr_path{"/sys/class/amhdmitx/amhdmitx0/attr"};
-    const std::string prev_attr = attr_path.Exists() ? attr_path.Get<std::string>().value() : "";
+    const std::string prev_attr = attr_path.Exists() ? attr_path.Get<std::string>().value_or("") : "";
     {
       CAmlDvWireStep step("res_ini_attr");
-      attr_path.Set(fmt_attr);
+      std::ofstream attrFs("/sys/class/amhdmitx/amhdmitx0/attr");
+      if (!attrFs || !(attrFs << appliedFmtAttr) || !attrFs.flush())
+        wireWriteOk = false;
     }
-    const bool attr_changed = (prev_attr != fmt_attr);
+    const bool attr_changed = (prev_attr != appliedFmtAttr);
     CSysfsPath display_mode{"/sys/class/display/mode"};
     const auto t_dm_start = std::chrono::steady_clock::now();
     if (display_mode.Exists())
     {
+      appliedMode = display_mode.Get<std::string>().value_or("");
+      StringUtils::Trim(appliedMode);
       CAmlDvWireStep step("res_ini_mode");
-      display_mode.Set(display_mode.Get<std::string>().value());
+      std::ofstream modeFs("/sys/class/display/mode");
+      if (appliedMode.empty() || !modeFs || !(modeFs << appliedMode) || !modeFs.flush())
+        wireWriteOk = false;
+    }
+    if (aml_has_frac_rate_policy())
+    {
+      CSysfsPath fracPath{"/sys/class/amhdmitx/amhdmitx0/frac_rate_policy"};
+      if (fracPath.Exists())
+        appliedFrac = fracPath.Get<int>().value_or(-1);
     }
     const auto dm_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t_dm_start).count();
-    logM(LOGDEBUG, "write_resolution_ini - attr_was=[{}] attr_new=[{}] {} display_mode_set={}ms",
-         prev_attr, fmt_attr, attr_changed ? "CHANGED" : "unchanged", dm_ms);
+    logM(LOGDEBUG, "write_resolution_ini - attr_was=[{}] attr_new=[{}] {} display_mode_set={}ms ok={}",
+         prev_attr, appliedFmtAttr, attr_changed ? "CHANGED" : "unchanged", dm_ms, wireWriteOk);
   }
 
-  if (winSystem && winSystem->GetGfxContext().IsFullScreenVideo())
+  bool txVerified = false;
+  AmlVerifiedBootHint bootHint;
+  if (wireWriteOk)
+  {
+    const AmlHdmiTxWireState tx = aml_read_hdmi_tx_wire_state();
+    AmlHdmiWirePlan verifyPlan;
+    verifyPlan.fmtAttr = appliedFmtAttr;
+    verifyPlan.verified = true;
+    const unsigned int expectedMode =
+        tx.dvEnabled ? tx.dvMode : DOLBY_VISION_OUTPUT_MODE_BYPASS;
+    const int targetResFrac =
+        aml_has_frac_rate_policy()
+            ? ((res.fRefreshRate == floor(res.fRefreshRate)) ? 0 : 1)
+            : -1;
+    // Require live TX timing + frac policy to match the target resolution (never persist stale timing).
+    const bool targetTimingMatches = aml_tx_matches_timing(tx, res.strId, targetResFrac);
+    txVerified = targetTimingMatches &&
+                 aml_tx_matches_wire_plan(tx, expectedMode, verifyPlan, tx.edidGen, appliedMode,
+                                          appliedFrac);
+    if (txVerified)
+    {
+      bootHint.modeName = appliedMode;
+      bootHint.fracRatePolicy = (tx.fracRatePolicy >= 0) ? tx.fracRatePolicy : appliedFrac;
+      bootHint.expectedDvMode = expectedMode;
+      bootHint.plan = verifyPlan;
+      bootHint.edidGen = tx.edidGen;
+    }
+    else
+    {
+      logComponentM(LOGWARNING, LOGVIDEO,
+                    "write_resolution_ini - TX readback mismatch after write (valid={} vic={} mode={} wantMode={} targetRes={} frac={} wantFrac={} cs={} cd={} wantAttr={}), /flash persist skipped",
+                    tx.valid, tx.curVic, tx.modeName, appliedMode, res.strId, tx.fracRatePolicy, appliedFrac,
+                    tx.colourSpace, tx.colourDepth, appliedFmtAttr);
+    }
+  }
+
+  const uint64_t confirmGenAfter = s_resolutionConfirmGen.load(std::memory_order_acquire);
+  if (!wireWriteOk || !txVerified)
+    logComponentM(LOGWARNING, LOGVIDEO, "write_resolution_ini - wire attr/mode not verified, /flash persist skipped");
+  else if (confirmActiveBefore ||
+           s_resolutionConfirmDepth.load(std::memory_order_acquire) > 0 ||
+           confirmGenAfter != confirmGenBefore)
+    logComponentM(LOGDEBUG, LOGVIDEO, "write_resolution_ini - normal resolution confirm active or transitioned, /flash persist skipped");
+  else if (aml_dv_is_desktop_preview_active())
+    logComponentM(LOGDEBUG, LOGVIDEO, "write_resolution_ini - desktop preview active, /flash persist skipped");
+  else if (winSystem && winSystem->GetGfxContext().IsFullScreenVideo())
     logComponentM(LOGDEBUG, LOGVIDEO, "write_resolution_ini - fullscreen video active, /flash persist skipped (boot hint stays at desktop)");
   else
-    queue_resolution_ini_persist(build_resolution_ini_content(nativeGui));
+    queue_resolution_ini_persist(build_resolution_ini_content(nativeGui, bootHint), bootHint,
+                                 confirmGenBefore);
 
   const auto wri_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now() - t_wri_start).count();
-  logComponentM(LOGDEBUG, LOGVIDEO, "write_resolution_ini TIMING: elapsed={}ms strId={}", wri_ms, res.strId);
+  logComponentM(LOGDEBUG, LOGVIDEO, "write_resolution_ini TIMING: elapsed={}ms strId={} ok={}", wri_ms, res.strId, wireWriteOk);
 
-  return true;
+  return wireWriteOk;
+}
+
+void persist_current_resolution_ini_boot_hint(const AmlVerifiedBootHint& hint)
+{
+  const uint64_t confirmGen = s_resolutionConfirmGen.load(std::memory_order_acquire);
+  if (s_resolutionConfirmDepth.load(std::memory_order_acquire) > 0 ||
+      aml_dv_is_desktop_preview_active() || aml_dv_playback_active() ||
+      hint.modeName.empty() || hint.plan.fmtAttr.empty())
+    return;
+  const AmlHdmiTxWireState tx = aml_read_hdmi_tx_wire_state();
+  if (aml_dv_edid_generation() != hint.edidGen ||
+      !aml_tx_matches_wire_plan(tx, hint.expectedDvMode, hint.plan, hint.edidGen, hint.modeName,
+                                hint.fracRatePolicy))
+  {
+    logComponentM(LOGWARNING, LOGVIDEO,
+                  "persist_current_resolution_ini_boot_hint - skipped, TX/WirePlan/EDID state drifted "
+                  "(valid={} vic={} mode={} wantMode={} frac={} wantFrac={} dv={} dvMode={} wantDvMode={} eotf={} cs={} cd={} wantAttr={} edid={} wantEdid={})",
+                  tx.valid, tx.curVic, tx.modeName, hint.modeName, tx.fracRatePolicy,
+                  hint.fracRatePolicy, tx.dvEnabled, tx.dvMode, hint.expectedDvMode, tx.eotf,
+                  tx.colourSpace, tx.colourDepth, hint.plan.fmtAttr, tx.edidGen, hint.edidGen);
+    return;
+  }
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  if (!settings)
+    return;
+  const bool nativeGui = settings->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DISABLEGUISCALING);
+  queue_resolution_ini_persist(build_resolution_ini_content(nativeGui, hint), hint, confirmGen);
 }
 
 bool write_current_resolution_ini()
@@ -455,7 +809,6 @@ CDisplaySettings::CDisplaySettings()
   m_pixelRatio = 1.0f;
   m_verticalShift = 0.0f;
   m_nonLinearStretched = false;
-  m_resolutionChangeAborted = false;
 }
 
 CDisplaySettings::~CDisplaySettings() = default;
@@ -468,6 +821,8 @@ CDisplaySettings& CDisplaySettings::GetInstance()
 
 bool CDisplaySettings::Load(const TiXmlNode *settings)
 {
+  // Switching profiles can suppress the old setter's rollback callback.
+  ResetResolutionConfirmation();
   std::lock_guard lock(m_critical);
 
   m_calibrations.clear();
@@ -579,6 +934,7 @@ bool CDisplaySettings::Save(TiXmlNode *settings) const
 
 void CDisplaySettings::Clear()
 {
+  ResetResolutionConfirmation();
   std::lock_guard lock(m_critical);
 
   m_calibrations.clear();
@@ -652,41 +1008,80 @@ bool CDisplaySettings::OnSettingChanging(const std::shared_ptr<const CSetting>& 
 
   if (settingId == CSettings::SETTING_VIDEOSCREEN_SCREENMODE)
   {
+    ResolutionConfirmGuard confirm(setting.get());
+    if (!confirm.Owns())
+      return confirm.IgnoreRollback();
+
     RESOLUTION oldRes = GetCurrentResolution();
     RESOLUTION newRes = GetResolutionFromString(std::static_pointer_cast<const CSettingString>(setting)->GetValue());
+    const bool wasRollback = confirm.IsRollback();
 
     logM(LOGDEBUG,
          "screenmodetrace: handler oldRes={} newRes={} value={} aborted={} fullscreenVideo={} "
          "willPrompt={}",
          static_cast<int>(oldRes), static_cast<int>(newRes),
          std::static_pointer_cast<const CSettingString>(setting)->GetValue(),
-         m_resolutionChangeAborted,
+         wasRollback,
          CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenVideo(),
          (oldRes != RES_WINDOW && newRes != RES_WINDOW && oldRes != newRes &&
-          !m_resolutionChangeAborted));
-
+          !wasRollback));
     SetCurrentResolution(newRes, false);
-    CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(newRes, false);
+    auto& gfxContext = CServiceBroker::GetWinSystem()->GetGfxContext();
+    gfxContext.SetVideoResolution(newRes, false);
+
+    // Reject immediately (without confirm modal) if hardware/WirePlan refused the switch.
+    bool switchFailed = false;
+    bool hwUntouched = false;
+    if (!wasRollback && oldRes != newRes && newRes >= RES_DESKTOP)
+    {
+      if (gfxContext.GetVideoResolution() != newRes)
+      {
+        switchFailed = true;
+        hwUntouched = (gfxContext.GetVideoResolution() == oldRes);
+      }
+      else if (oldRes != RES_WINDOW && newRes != RES_WINDOW)
+      {
+        const RESOLUTION_INFO& newInfo = GetResolutionInfo(newRes);
+        const int targetFrac =
+            aml_has_frac_rate_policy()
+                ? ((newInfo.fRefreshRate == floor(newInfo.fRefreshRate)) ? 0 : 1)
+                : -1;
+        const AmlHdmiTxWireState tx = aml_read_hdmi_tx_wire_state();
+        if (tx.valid && !aml_tx_matches_timing(tx, newInfo.strId, targetFrac))
+          switchFailed = true;
+      }
+    }
+
+    if (switchFailed)
+    {
+      logM(LOGWARNING,
+           "OnSettingChanging(screenmode): target resolution {} failed to apply on hardware, rejecting without confirm",
+           static_cast<int>(newRes));
+      if (hwUntouched)
+        SetCurrentResolution(oldRes, false);
+      return confirm.Reject();
+    }
 
     // check if the old or the new resolution was/is windowed
     // in which case we don't show any prompt to the user
-    if (oldRes != RES_WINDOW && newRes != RES_WINDOW && oldRes != newRes)
+    if (!wasRollback && oldRes != RES_WINDOW && newRes != RES_WINDOW && oldRes != newRes)
     {
-      if (!m_resolutionChangeAborted)
-      {
-        if (HELPERS::ShowYesNoDialogText(CVariant{13110}, CVariant{13111}, CVariant{""},
-                                         CVariant{""}, 15000) != DialogResponse::CHOICE_YES)
-        {
-          m_resolutionChangeAborted = true;
-          return false;
-        }
-      }
-      else
-        m_resolutionChangeAborted = false;
+      if (HELPERS::ShowYesNoDialogText(CVariant{13110}, CVariant{13111}, CVariant{""},
+                                       CVariant{""}, 15000) != DialogResponse::CHOICE_YES)
+        return confirm.Reject();
     }
+
+    if (!confirm.Finish())
+      return confirm.Reject();
+    if (!wasRollback && newRes != oldRes)
+      write_current_resolution_ini();
   }
   else if (settingId == CSettings::SETTING_VIDEOSCREEN_MONITOR)
   {
+    ResolutionConfirmGuard confirm(setting.get());
+    if (!confirm.Owns())
+      return confirm.IgnoreRollback();
+
     auto winSystem = CServiceBroker::GetWinSystem();
     if (winSystem->SupportsScreenMove())
     {
@@ -698,20 +1093,50 @@ bool CDisplaySettings::OnSettingChanging(const std::shared_ptr<const CSetting>& 
     winSystem->UpdateResolutions();
     RESOLUTION newRes = GetResolutionForScreen();
 
+    const bool wasRollback = confirm.IsRollback();
     SetCurrentResolution(newRes, false);
-    winSystem->GetGfxContext().SetVideoResolution(newRes, true);
+    auto& gfxContext = winSystem->GetGfxContext();
+    gfxContext.SetVideoResolution(newRes, true);
 
-    if (!m_resolutionChangeAborted)
+    bool switchFailed = false;
+    if (!wasRollback && newRes >= RES_DESKTOP)
+    {
+      if (gfxContext.GetVideoResolution() != newRes)
+      {
+        switchFailed = true;
+      }
+      else if (newRes != RES_WINDOW)
+      {
+        const RESOLUTION_INFO& newInfo = GetResolutionInfo(newRes);
+        const int targetFrac =
+            aml_has_frac_rate_policy()
+                ? ((newInfo.fRefreshRate == floor(newInfo.fRefreshRate)) ? 0 : 1)
+                : -1;
+        const AmlHdmiTxWireState tx = aml_read_hdmi_tx_wire_state();
+        if (tx.valid && !aml_tx_matches_timing(tx, newInfo.strId, targetFrac))
+          switchFailed = true;
+      }
+    }
+
+    if (switchFailed)
+    {
+      logM(LOGWARNING,
+           "OnSettingChanging(monitor): target resolution {} failed to apply on hardware, rejecting without confirm",
+           static_cast<int>(newRes));
+      return confirm.Reject();
+    }
+
+    if (!wasRollback && !s_skipMonitorConfirm)
     {
       if (HELPERS::ShowYesNoDialogText(CVariant{13110}, CVariant{13111}, CVariant{""}, CVariant{""},
                                        10000) != DialogResponse::CHOICE_YES)
-      {
-        m_resolutionChangeAborted = true;
-        return false;
-      }
+        return confirm.Reject();
     }
-    else
-      m_resolutionChangeAborted = false;
+
+    if (!confirm.Finish())
+      return confirm.Reject();
+    if (!wasRollback)
+      write_current_resolution_ini();
 
     return true;
   }
@@ -802,8 +1227,9 @@ void CDisplaySettings::SetMonitor(const std::string& monitor)
   const std::string curMonitor = settings->GetString(CSettings::SETTING_VIDEOSCREEN_MONITOR);
   if (curMonitor != monitor)
   {
-    m_resolutionChangeAborted = true;
+    const bool wasSkipping = std::exchange(s_skipMonitorConfirm, true);
     settings->SetString(CSettings::SETTING_VIDEOSCREEN_MONITOR, monitor);
+    s_skipMonitorConfirm = wasSkipping;
   }
 }
 
@@ -835,7 +1261,8 @@ void CDisplaySettings::SetCurrentResolution(RESOLUTION resolution, bool save /* 
 
     m_currentResolution = resolution;
     SetChanged();
-    write_current_resolution_ini();
+    if (s_resolutionConfirmDepth.load(std::memory_order_acquire) == 0)
+      write_current_resolution_ini();
   }
 }
 

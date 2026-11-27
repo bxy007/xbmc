@@ -24,6 +24,7 @@
 #include <sstream>
 #include <mutex>
 #include <atomic>
+#include <unordered_map>
 #include <limits>
 #include <cerrno>
 #include <cstdint>
@@ -32,6 +33,8 @@
 #include <sys/syscall.h>
 
 #include "AMLUtils.h"
+
+#include "utils/XBMCTinyXML.h"
 
 #include "application/Application.h"
 #include "messaging/ApplicationMessenger.h"
@@ -70,13 +73,21 @@
 static std::atomic<bool> vs10_conversion{false};
 static std::atomic<unsigned int> s_activeDvVpMode{0};
 static std::atomic<unsigned int> s_dvDisplayCapsGen{0};
+static std::atomic<unsigned int> s_displayEdidGen{0};
+static std::mutex s_edidSigMutex;
+static bool s_edidSigInitialized{false};
+static std::string s_lastEdidSignature;
+static std::atomic<unsigned int> s_dirtyDisplayProfiles{0};
 static std::atomic<bool> aml_linux_force_422{false};
 static std::atomic<bool> aml_hdr10plus_attr_override{false};
+static std::atomic<int> s_activeDvHdmiFormat{AML_HDMI_FMT_AUTO};
 bool aml_linux_osd_sdr8 = true;
 static std::atomic<bool> s_guiPqIsFinalStage{false};
 static std::atomic<bool> aml_bdj_overlay_active{false};
 static std::atomic<bool> s_dvDiscSession{false};
 static std::atomic<bool> s_dvPlaybackActive{false};
+static std::atomic<uint64_t> s_dvPlaybackSessionGen{0};
+static std::atomic<uint64_t> s_pendingDeferredCloseGen{0};
 struct PendingDvOutput
 {
   StreamHdrType hdrType;
@@ -99,6 +110,7 @@ static std::atomic<bool> s_dvTriggerPending{false};
 
 static std::recursive_timed_mutex s_hdmiWireMutex;
 static std::mutex s_cdCsStateMutex;
+static std::string s_lastAppliedWireAttr;
 static std::atomic<const char*> s_hdmiWireHolder{nullptr};
 static std::atomic<int> s_hdmiWireHolderTid{0};
 
@@ -290,117 +302,97 @@ bool aml_get_time_until_vsync_phase_us(int afterVsyncUs, int& timeUntilPhaseUs)
   return true;
 }
 
-class CDVCoreGuard
-{
-public:
-  enum class Acquire
-  {
-    Wait,
-    Abortable,
-    TryOnce,
-  };
-
-  explicit CDVCoreGuard(const char* tag, Acquire mode = Acquire::Wait) : m_tag(tag)
-  {
-    if (mode == Acquire::Wait && CServiceBroker::GetAppMessenger()->IsProcessThread())
-      mode = Acquire::Abortable;
-
-    const auto t0 = std::chrono::steady_clock::now();
-    int64_t nextLogMs = 5000;
-    for (;;)
-    {
-      const auto budget = (mode == Acquire::Wait) ? std::chrono::milliseconds(5000)
-                                                  : std::chrono::milliseconds(500);
-      if (mode == Acquire::TryOnce)
-      {
-        if (s_dvCoreMutex.try_lock())
-          break;
-        return;
-      }
-      if (s_dvCoreMutex.try_lock_for(budget))
-        break;
-
-      const int64_t waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                   std::chrono::steady_clock::now() - t0)
-                                   .count();
-      const char* holder = s_dvCoreHolder.load(std::memory_order_relaxed);
-      const char* step = s_dvWireStep.load(std::memory_order_relaxed);
-      const int holderTid = s_dvCoreHolderTid.load(std::memory_order_relaxed);
-      int64_t stepMs = 0;
-      int64_t heldMs = 0;
-      const bool stalled = aml_dv_core_holder_stalled(stepMs, heldMs);
-
-      if (mode == Acquire::Abortable && stalled)
-      {
-        logM(LOGERROR,
-             "DV-core lock: {} ABANDONED after {}ms - holder {} tid={} stalled in wire step {} for "
-             "{}ms (held {}ms); continuing without the lock to keep the UI alive",
-             m_tag, waitedMs, holder ? holder : "<unknown>", holderTid, step ? step : "<none>",
-             stepMs, heldMs);
-        return;
-      }
-
-      if (waitedMs >= nextLogMs)
-      {
-        logM(LOGERROR,
-             "DV-core lock: {} blocked {}ms (held by {} tid={} for {}ms, wire step {} for {}ms)",
-             m_tag, waitedMs, holder ? holder : "<unknown>", holderTid, heldMs,
-             step ? step : "<none>", stepMs);
-        nextLogMs = waitedMs + (waitedMs >= 30000 ? 60000 : 5000);
-      }
-    }
-    m_owns = true;
-    m_diag = CServiceBroker::GetLogging().CanLogComponent(LOGVIDEO);
-    if (m_diag)
-    {
-      const auto waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::steady_clock::now() - t0).count();
-      if (waitMs > 50)
-        logComponentM(LOGDEBUG, LOGVIDEO, "DV-core lock convoy: {} waited {}ms", m_tag, waitMs);
-    }
-    m_prevHolder = s_dvCoreHolder.exchange(m_tag, std::memory_order_relaxed);
-    m_outermost = (s_lockDepth++ == 0);
-    if (m_outermost)
-    {
-      s_dvCoreHeldSinceMs.store(aml_steady_ms(), std::memory_order_relaxed);
-      s_dvCoreHolderTid.store(aml_current_tid(), std::memory_order_relaxed);
-    }
-    if (m_diag && m_outermost)
-      m_acquired = std::chrono::steady_clock::now();
-  }
-  ~CDVCoreGuard()
-  {
-    if (!m_owns)
-      return;
-    --s_lockDepth;
-    if (m_diag && m_outermost)
-    {
-      const auto heldMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::steady_clock::now() - m_acquired).count();
-      if (heldMs > 100)
-        logComponentM(LOGDEBUG, LOGVIDEO, "DV-core lock: {} held {}ms", m_tag, heldMs);
-    }
-    if (m_outermost)
-    {
-      s_dvCoreHeldSinceMs.store(0, std::memory_order_relaxed);
-      s_dvCoreHolderTid.store(0, std::memory_order_relaxed);
-    }
-    s_dvCoreHolder.store(m_prevHolder, std::memory_order_relaxed);
-    s_dvCoreMutex.unlock();
-  }
-  bool Owns() const { return m_owns; }
-  CDVCoreGuard(const CDVCoreGuard&) = delete;
-  CDVCoreGuard& operator=(const CDVCoreGuard&) = delete;
-private:
-  static thread_local int s_lockDepth;
-  const char* m_tag;
-  const char* m_prevHolder{nullptr};
-  bool m_owns{false};
-  bool m_diag{false};
-  bool m_outermost{false};
-  std::chrono::steady_clock::time_point m_acquired{};
-};
 thread_local int CDVCoreGuard::s_lockDepth = 0;
+
+CDVCoreGuard::CDVCoreGuard(const char* tag, Acquire mode) : m_tag(tag)
+{
+  if (mode == Acquire::Wait && CServiceBroker::GetAppMessenger()->IsProcessThread())
+    mode = Acquire::Abortable;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  int64_t nextLogMs = 5000;
+  for (;;)
+  {
+    const auto budget = (mode == Acquire::Wait) ? std::chrono::milliseconds(5000)
+                                                : std::chrono::milliseconds(500);
+    if (mode == Acquire::TryOnce)
+    {
+      if (s_dvCoreMutex.try_lock())
+        break;
+      return;
+    }
+    if (s_dvCoreMutex.try_lock_for(budget))
+      break;
+
+    const int64_t waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - t0)
+                                 .count();
+    const char* holder = s_dvCoreHolder.load(std::memory_order_relaxed);
+    const char* step = s_dvWireStep.load(std::memory_order_relaxed);
+    const int holderTid = s_dvCoreHolderTid.load(std::memory_order_relaxed);
+    int64_t stepMs = 0;
+    int64_t heldMs = 0;
+    const bool stalled = aml_dv_core_holder_stalled(stepMs, heldMs);
+
+    if (mode == Acquire::Abortable && stalled)
+    {
+      logM(LOGERROR,
+           "DV-core lock: {} ABANDONED after {}ms - holder {} tid={} stalled in wire step {} for "
+           "{}ms (held {}ms); continuing without the lock to keep the UI alive",
+           m_tag, waitedMs, holder ? holder : "<unknown>", holderTid, step ? step : "<none>",
+           stepMs, heldMs);
+      return;
+    }
+
+    if (waitedMs >= nextLogMs)
+    {
+      logM(LOGERROR,
+           "DV-core lock: {} blocked {}ms (held by {} tid={} for {}ms, wire step {} for {}ms)",
+           m_tag, waitedMs, holder ? holder : "<unknown>", holderTid, heldMs,
+           step ? step : "<none>", stepMs);
+      nextLogMs = waitedMs + (waitedMs >= 30000 ? 60000 : 5000);
+    }
+  }
+  m_owns = true;
+  m_diag = CServiceBroker::GetLogging().CanLogComponent(LOGVIDEO);
+  if (m_diag)
+  {
+    const auto waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    if (waitMs > 50)
+      logComponentM(LOGDEBUG, LOGVIDEO, "DV-core lock convoy: {} waited {}ms", m_tag, waitMs);
+  }
+  m_prevHolder = s_dvCoreHolder.exchange(m_tag, std::memory_order_relaxed);
+  m_outermost = (s_lockDepth++ == 0);
+  if (m_outermost)
+  {
+    s_dvCoreHeldSinceMs.store(aml_steady_ms(), std::memory_order_relaxed);
+    s_dvCoreHolderTid.store(aml_current_tid(), std::memory_order_relaxed);
+  }
+  if (m_diag && m_outermost)
+    m_acquired = std::chrono::steady_clock::now();
+}
+
+CDVCoreGuard::~CDVCoreGuard()
+{
+  if (!m_owns)
+    return;
+  --s_lockDepth;
+  if (m_diag && m_outermost)
+  {
+    const auto heldMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - m_acquired).count();
+    if (heldMs > 100)
+      logComponentM(LOGDEBUG, LOGVIDEO, "DV-core lock: {} held {}ms", m_tag, heldMs);
+  }
+  if (m_outermost)
+  {
+    s_dvCoreHeldSinceMs.store(0, std::memory_order_relaxed);
+    s_dvCoreHolderTid.store(0, std::memory_order_relaxed);
+  }
+  s_dvCoreHolder.store(m_prevHolder, std::memory_order_relaxed);
+  s_dvCoreMutex.unlock();
+}
 
 CAmlHdmiWireGuard::CAmlHdmiWireGuard(const char* tag)
 {
@@ -463,11 +455,703 @@ static std::shared_ptr<CSettings> settings()
   return CServiceBroker::GetSettingsComponent()->GetSettings();
 }
 
-int aml_dv_osd_max_nits()
+namespace
 {
-  if (aml_bdj_overlay_active)
+std::mutex s_rawGuiSettingsMutex;
+std::unordered_map<std::string, AmlRawGuiSettingEntry> s_rawGuiSettings;
+
+std::mutex s_desktopPreviewMutex;
+AmlDesktopPreviewOverride s_desktopPreview;
+
+bool aml_mode_is_4k_50_60(const RESOLUTION_INFO& res, const std::string& mode)
+{
+  const bool resIs4k5060 = (res.iScreenWidth >= 3840 && res.iScreenHeight >= 2160 &&
+                            res.fRefreshRate >= 49.9f);
+  if (!mode.empty())
+  {
+    const bool modeIs4k = (mode.find("2160p") != std::string::npos ||
+                           mode.find("smpte") != std::string::npos);
+    const bool modeIs5060 = (mode.find("60hz") != std::string::npos ||
+                             mode.find("50hz") != std::string::npos);
+    return resIs4k5060 || (modeIs4k && modeIs5060);
+  }
+  return resIs4k5060 || kernel_display_is_4k_50_60();
+}
+
+void aml_apply_lldv_policy_regs(DV_TYPE dvType, unsigned int dvVp, bool useLldvRgb444)
+{
+  CSysfsPath dolby_vision_flags{"/sys/module/amdolby_vision/parameters/dolby_vision_flags"};
+  CSysfsPath dolby_vision_ll_policy{"/sys/module/amdolby_vision/parameters/dolby_vision_ll_policy"};
+  if (!dolby_vision_flags.Exists() || !dolby_vision_ll_policy.Exists())
+    return;
+
+  unsigned int flags = dolby_vision_flags.Get<unsigned int>().value_or(0);
+  if (dvType == DV_TYPE_DISPLAY_LED)
+  {
+    flags &= ~(FLAG_FORCE_RGB_OUTPUT | FLAG_FORCE_DOVI_LL);
+    dolby_vision_flags.Set(flags);
+    dolby_vision_ll_policy.Set(DOLBY_VISION_LL_DISABLE);
+  }
+  else if ((dvVp == 5) || (dvVp == 7) || useLldvRgb444)
+  {
+    flags |= (FLAG_FORCE_DOVI_LL | FLAG_FORCE_RGB_OUTPUT);
+    dolby_vision_flags.Set(flags);
+    dolby_vision_ll_policy.Set(DOLBY_VISION_LL_RGB444);
+  }
+  else
+  {
+    flags &= ~FLAG_FORCE_RGB_OUTPUT;
+    flags |= FLAG_FORCE_DOVI_LL;
+    dolby_vision_flags.Set(flags);
+    dolby_vision_ll_policy.Set(DOLBY_VISION_LL_YUV422);
+  }
+}
+} // namespace
+
+void aml_capture_raw_guisettings_xml(const TiXmlElement* root)
+{
+  std::lock_guard<std::mutex> lk(s_rawGuiSettingsMutex);
+  s_rawGuiSettings.clear();
+  if (!root)
+    return;
+  for (const TiXmlElement* el = root->FirstChildElement("setting"); el != nullptr;
+       el = el->NextSiblingElement("setting"))
+  {
+    const char* id = el->Attribute("id");
+    if (!id || !*id)
+      continue;
+    AmlRawGuiSettingEntry entry;
+    entry.present = true;
+    const char* defAttr = el->Attribute("default");
+    entry.isDefault = (defAttr && StringUtils::EqualsNoCase(defAttr, "true"));
+    if (const char* txt = el->GetText())
+      entry.value = txt;
+    s_rawGuiSettings[id] = std::move(entry);
+  }
+}
+
+bool aml_get_raw_guisetting(const std::string& id, AmlRawGuiSettingEntry& out)
+{
+  std::lock_guard<std::mutex> lk(s_rawGuiSettingsMutex);
+  const auto it = s_rawGuiSettings.find(id);
+  if (it == s_rawGuiSettings.end())
+    return false;
+  out = it->second;
+  return true;
+}
+
+void aml_dv_set_desktop_preview(const AmlDesktopPreviewOverride& preview)
+{
+  std::lock_guard<std::mutex> lk(s_desktopPreviewMutex);
+  s_desktopPreview = preview;
+  s_desktopPreview.active = true;
+}
+
+void aml_dv_clear_desktop_preview()
+{
+  std::lock_guard<std::mutex> lk(s_desktopPreviewMutex);
+  s_desktopPreview = {};
+}
+
+bool aml_dv_is_desktop_preview_active()
+{
+  std::lock_guard<std::mutex> lk(s_desktopPreviewMutex);
+  return s_desktopPreview.active;
+}
+
+std::optional<AmlDesktopPreviewOverride> aml_dv_get_desktop_preview()
+{
+  if (aml_dv_playback_active())
+    return std::nullopt;
+  std::lock_guard<std::mutex> lk(s_desktopPreviewMutex);
+  if (!s_desktopPreview.active)
+    return std::nullopt;
+  return s_desktopPreview;
+}
+
+AmlHdmiWirePlan aml_resolve_hdmi_wire_plan(const RESOLUTION_INFO& res,
+                                           const std::string& targetMode,
+                                           unsigned int outputMode,
+                                           DV_TYPE dvType,
+                                           unsigned int dvVp,
+                                           int profileHdmiFormat,
+                                           bool hdr10PlusOverride)
+{
+  AmlHdmiWirePlan plan;
+  const std::string wireMode = targetMode.empty()
+      ? CSysfsPath("/sys/class/display/mode").GetOrDefault<std::string>()
+      : targetMode;
+  const bool is4k5060 = aml_mode_is_4k_50_60(res, wireMode);
+  const bool dvModeIsIpt = (outputMode == DOLBY_VISION_OUTPUT_MODE_IPT ||
+                            outputMode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL);
+
+  const int dvLlRgbBits = aml_display_dv_ll_rgb_max_bits();
+  const bool rgb12Supported = !wireMode.empty() && kernel_supports_hdmi_fmt(wireMode, "rgb", "12bit");
+  const bool rgb10Supported = !wireMode.empty() && kernel_supports_hdmi_fmt(wireMode, "rgb", "10bit");
+  const bool allowLldvRgb12 = (dvLlRgbBits == 12) && (wireMode.empty() || rgb12Supported);
+  const bool allowLldvRgb10 = (dvLlRgbBits == 10) && (wireMode.empty() || rgb10Supported);
+  plan.useLldvRgb444 = dvModeIsIpt && (dvVp == 0) &&
+                       (dvType == DV_TYPE_PLAYER_LED_LLDV) &&
+                       (profileHdmiFormat == AML_HDMI_FMT_444_12BIT) &&
+                       !is4k5060 && (allowLldvRgb12 || allowLldvRgb10);
+
+  const bool modeForces422 = (!dvModeIsIpt && dvVp == 0 &&
+                              profileHdmiFormat == AML_HDMI_FMT_422_12BIT);
+  plan.force422 = hdr10PlusOverride || modeForces422 ||
+                  (dvModeIsIpt &&
+                   ((dvVp == 2) || (dvVp == 3) ||
+                    ((dvVp == 0) && (dvType == DV_TYPE_PLAYER_LED_HDR2)) ||
+                    ((dvVp == 0) && (dvType == DV_TYPE_PLAYER_LED_LLDV) && !plan.useLldvRgb444)));
+
+  plan.activeHdmiFormat = (!dvModeIsIpt && dvVp == 0)
+                              ? std::clamp(profileHdmiFormat, 0, static_cast<int>(AML_HDMI_FMT_444_8BIT))
+                              : static_cast<int>(AML_HDMI_FMT_AUTO);
+
+  if (dvModeIsIpt && dvVp == 0 && dvType == DV_TYPE_DISPLAY_LED)
+  {
+    plan.fmtAttr = ",rgb,8bit";
+    plan.coreDeepColor12 = true;
+    plan.verified = wireMode.empty() || kernel_supports_hdmi_fmt(wireMode, "rgb", "8bit");
+    return plan;
+  }
+
+  if (plan.useLldvRgb444)
+  {
+    if (allowLldvRgb12)
+    {
+      plan.fmtAttr = ",rgb,12bit";
+      plan.coreDeepColor12 = true;
+      plan.verified = true;
+    }
+    else if (allowLldvRgb10)
+    {
+      plan.fmtAttr = ",rgb,10bit";
+      plan.coreDeepColor12 = false;
+      plan.verified = true;
+    }
+    return plan;
+  }
+
+  auto tryPick = [&](std::initializer_list<std::pair<const char*, const char*>> cands,
+                     const char* unverifiedFallback) -> std::string
+  {
+    if (wireMode.empty() && cands.size() > 0)
+    {
+      const auto first = *cands.begin();
+      plan.verified = true;
+      return std::string(",") + first.first + "," + first.second;
+    }
+    for (const auto& c : cands)
+    {
+      if (kernel_supports_hdmi_fmt(wireMode, c.first, c.second))
+      {
+        plan.verified = true;
+        return std::string(",") + c.first + "," + c.second;
+      }
+    }
+    constexpr std::pair<const char*, const char*> kUniversalFallback[] = {
+        {"422", "12bit"}, {"422", "10bit"}, {"420", "10bit"},
+        {"444", "8bit"},  {"rgb", "8bit"},  {"420", "8bit"},
+    };
+    for (const auto& fb : kUniversalFallback)
+    {
+      if (kernel_supports_hdmi_fmt(wireMode, fb.first, fb.second))
+      {
+        plan.verified = true;
+        return std::string(",") + fb.first + "," + fb.second;
+      }
+    }
+    plan.verified = false;
+    return unverifiedFallback;
+  };
+
+  if (plan.force422)
+  {
+    // Kernel hdmitx forces YUV422 + 12-bit whenever force_422 is active (hdmi_tx_main.c:720,752).
+    // Never mark 422/10 or 420/10 as verified while force422 remains true.
+    const bool sup422_12 =
+        wireMode.empty() || kernel_supports_hdmi_fmt(wireMode, "422", "12bit");
+    if (sup422_12)
+    {
+      plan.fmtAttr = ",422,12bit";
+      plan.verified = true;
+    }
+    else if (modeForces422 && !hdr10PlusOverride && !dvModeIsIpt)
+    {
+      // Non-DV HDR10/SDR requested 422 12-bit on a timing that does not support it:
+      // disable kernel force_422 and replan an actually supported non-forced transport.
+      plan.force422 = false;
+    }
+    else
+    {
+      // Hardware-required force_422 (LLDV / HDR10+ / VP2 / VP3) cannot be satisfied on this timing.
+      plan.fmtAttr = ",422,12bit";
+      plan.verified = false;
+    }
+  }
+  if (dvModeIsIpt && (dvVp >= 4 && dvVp <= 7))
+  {
+    // Kernel send_hdmi_pkt() + hdmi_tx_main.c force 4:4:4 tunneling under VP4-7:
+    //   VP4: YUV444_10_12BIT + forced 12-bit (36b)
+    //   VP5: RGB_10_12BIT    + forced 12-bit (36b)
+    //   VP6: YUV444_10_12BIT (4:4:4 depth from fmt_attr; never 4:2:0/4:2:2)
+    //   VP7: RGB_10_12BIT    (RGB/4:4:4 depth from fmt_attr; never 4:2:0/4:2:2)
+    auto tryPickTunnel = [&](std::initializer_list<std::pair<const char*, const char*>> cands,
+                             const char* unverifiedFallback) -> std::string
+    {
+      if (wireMode.empty() && cands.size() > 0)
+      {
+        const auto first = *cands.begin();
+        plan.verified = true;
+        return std::string(",") + first.first + "," + first.second;
+      }
+      for (const auto& c : cands)
+      {
+        if (kernel_supports_hdmi_fmt(wireMode, c.first, c.second))
+        {
+          plan.verified = true;
+          return std::string(",") + c.first + "," + c.second;
+        }
+      }
+      plan.verified = false;
+      return unverifiedFallback;
+    };
+
+    if (dvVp == 4)
+      plan.fmtAttr = tryPickTunnel({{"444", "12bit"}}, ",444,12bit");
+    else if (dvVp == 5)
+      plan.fmtAttr = tryPickTunnel({{"rgb", "12bit"}, {"444", "12bit"}}, ",rgb,12bit");
+    else if (dvVp == 6)
+      plan.fmtAttr = tryPickTunnel({{"444", "12bit"}, {"444", "10bit"}, {"444", "8bit"}},
+                                   ",444,10bit");
+    else // dvVp == 7
+      plan.fmtAttr = tryPickTunnel(
+          {{"rgb", "12bit"}, {"rgb", "10bit"}, {"rgb", "8bit"},
+           {"444", "12bit"}, {"444", "10bit"}, {"444", "8bit"}},
+          ",rgb,10bit");
+
+    plan.coreDeepColor12 = (plan.fmtAttr.find("12bit") != std::string::npos);
+    return plan;
+  }
+
+  if (!plan.force422 && !dvModeIsIpt && dvVp == 0 && plan.activeHdmiFormat != AML_HDMI_FMT_AUTO)
+  {
+    switch (plan.activeHdmiFormat)
+    {
+      case AML_HDMI_FMT_422_12BIT:
+        plan.fmtAttr = tryPick({{"422", "12bit"}, {"422", "10bit"}, {"420", "10bit"}}, ",422,12bit");
+        break;
+      case AML_HDMI_FMT_422_10BIT:
+        plan.fmtAttr = tryPick({{"422", "10bit"}, {"422", "12bit"}, {"420", "10bit"}}, ",422,10bit");
+        break;
+      case AML_HDMI_FMT_444_12BIT:
+        if (is4k5060)
+          plan.fmtAttr = tryPick({{"422", "12bit"}, {"422", "10bit"}, {"420", "10bit"}}, ",422,12bit");
+        else
+          plan.fmtAttr = tryPick({{"444", "12bit"}, {"444", "10bit"}, {"422", "12bit"}, {"422", "10bit"}},
+                                 ",422,12bit");
+        break;
+      case AML_HDMI_FMT_444_10BIT:
+        if (is4k5060)
+          plan.fmtAttr = tryPick({{"422", "10bit"}, {"422", "12bit"}, {"420", "10bit"}}, ",422,10bit");
+        else
+          plan.fmtAttr = tryPick({{"444", "10bit"}, {"422", "10bit"}, {"422", "12bit"}}, ",422,10bit");
+        break;
+      case AML_HDMI_FMT_444_8BIT:
+        plan.fmtAttr = tryPick({{"444", "8bit"}, {"rgb", "8bit"}, {"420", "8bit"}}, ",444,8bit");
+        break;
+      default:
+        break;
+    }
+  }
+  else if (!plan.force422)
+  {
+    // Compute the target automatic format without inheriting the old DV profile or force422.
+    const std::string preferred = compute_sdr_target_fmt_attr(res, wireMode);
+    if (wireMode.empty() || (res.dwFlags & D3DPRESENTFLAG_MODE3DFP) ||
+        wireMode == "panel" || StringUtils::EndsWith(wireMode, "cvbs") ||
+        StringUtils::StartsWith(wireMode, "pal_"))
+    {
+      plan.fmtAttr = preferred;
+      plan.verified = !preferred.empty();
+    }
+    else
+    {
+      // The HDMI driver defaults to 4:4:4 if the attribute only specifies bit depth.
+      const auto parts = StringUtils::Split(preferred, ',');
+      const bool only420 = StringUtils::EndsWith(wireMode, "420");
+      const std::string cs =
+          only420 ? "420" : (parts.size() == 3 && !parts[1].empty() ? parts[1] : "444");
+      const std::string depth = parts.size() > 1 && !parts.back().empty() ? parts.back() : "8bit";
+      plan.fmtAttr = tryPick({{cs.c_str(), depth.c_str()}}, preferred.c_str());
+    }
+  }
+
+  const bool fmtHas12Bit = (plan.fmtAttr.find("12bit") != std::string::npos);
+  const bool fmtHas10Or8 = (plan.fmtAttr.find("10bit") != std::string::npos ||
+                            plan.fmtAttr.find("8bit") != std::string::npos);
+  if (!dvModeIsIpt && dvVp == 0 && plan.activeHdmiFormat != AML_HDMI_FMT_AUTO)
+  {
+    plan.coreDeepColor12 = fmtHas12Bit;
+  }
+  else if (dvModeIsIpt)
+  {
+    plan.coreDeepColor12 = settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_PREFER_12BIT) &&
+                           !fmtHas10Or8;
+  }
+  else
+  {
+    plan.coreDeepColor12 = settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_PREFER_12BIT) &&
+                           fmtHas12Bit;
+  }
+  return plan;
+}
+
+AmlHdmiTxWireState aml_read_hdmi_tx_wire_state()
+{
+  aml_dv_refresh_edid_generation();
+  AmlHdmiTxWireState st;
+  st.capsGen = aml_dv_display_caps_generation();
+  st.edidGen = aml_dv_edid_generation();
+  CSysfsPath cfg{"/sys/class/amhdmitx/amhdmitx0/config"};
+  if (!cfg.Exists())
+    return st;
+  const auto text = cfg.Get<std::string>();
+  if (!text || text->empty())
+    return st;
+
+  st.valid = true;
+  st.dvEnabled = aml_is_dv_enable();
+  st.dvMode = st.dvEnabled ? aml_dv_dolby_vision_mode() : DOLBY_VISION_OUTPUT_MODE_BYPASS;
+
+  std::istringstream iss(*text);
+  std::string line;
+  while (std::getline(iss, line))
+  {
+    StringUtils::Trim(line);
+    if (StringUtils::StartsWith(line, "cur_VIC:"))
+    {
+      std::string v = line.substr(8);
+      StringUtils::Trim(v);
+      st.curVic = std::atoi(v.c_str());
+    }
+    else if (StringUtils::StartsWith(line, "VIC:"))
+    {
+      st.vicMode = line;
+      std::istringstream vss(line);
+      std::string tag, vicNum, modeTok;
+      if (vss >> tag >> vicNum >> modeTok)
+        st.modeName = modeTok;
+    }
+    else if (StringUtils::StartsWith(line, "Frac rate policy:"))
+    {
+      std::string v = line.substr(17);
+      StringUtils::Trim(v);
+      if (!v.empty())
+        st.fracRatePolicy = std::atoi(v.c_str());
+    }
+    else if (StringUtils::StartsWith(line, "Colour depth:"))
+    {
+      st.colourDepth = line.substr(13);
+      StringUtils::Trim(st.colourDepth);
+    }
+    else if (StringUtils::StartsWith(line, "Colourspace:"))
+    {
+      st.colourSpace = line.substr(12);
+      StringUtils::Trim(st.colourSpace);
+    }
+    else if (StringUtils::StartsWith(line, "EOTF:"))
+    {
+      st.eotf = line.substr(5);
+      StringUtils::Trim(st.eotf);
+    }
+  }
+  if (st.fracRatePolicy < 0 && aml_has_frac_rate_policy())
+  {
+    CSysfsPath fracPath{"/sys/class/amhdmitx/amhdmitx0/frac_rate_policy"};
+    if (fracPath.Exists())
+      st.fracRatePolicy = fracPath.Get<int>().value_or(-1);
+  }
+  return st;
+}
+
+static std::string normalize_hdmi_mode_name(std::string mode)
+{
+  StringUtils::Trim(mode);
+  if (StringUtils::EndsWith(mode, "*"))
+    mode.erase(mode.size() - 1);
+  if (StringUtils::EqualsNoCase(mode, "custombuilt"))
+  {
+    CSysfsPath customMode{"/sys/class/amhdmitx/amhdmitx0/custom_mode"};
+    if (customMode.Exists())
+    {
+      mode = customMode.Get<std::string>().value_or("");
+      StringUtils::Trim(mode);
+    }
+  }
+  if (mode.size() > 3 && mode.compare(mode.size() - 3, 3, "420") == 0)
+    mode.erase(mode.size() - 3);
+  return mode;
+}
+
+static bool parse_canonical_hdmi_timing(const std::string& rawMode,
+                                        int& outW,
+                                        int& outH,
+                                        bool& outInterlaced,
+                                        int& outHz)
+{
+  std::string m = normalize_hdmi_mode_name(rawMode);
+  StringUtils::ToLower(m);
+  if (m.empty() || m == "null" || m == "custombuilt")
+    return false;
+
+  int w = 0, h = 0, hz = 0;
+  char scan = 'p';
+  if (m == "4k2ksmpte")
+  {
+    w = 4096; h = 2160; scan = 'p'; hz = 24;
+  }
+  else if (std::sscanf(m.c_str(), "smpte%dhz", &hz) == 1)
+  {
+    w = 4096; h = 2160; scan = 'p';
+  }
+  else if (std::sscanf(m.c_str(), "%dx%d%c%dhz", &w, &h, &scan, &hz) == 4 &&
+           (scan == 'p' || scan == 'i'))
+  {
+    // Long name (e.g. "3840x2160p24hz", "4096x2160p24hz", "1920x1080i60hz")
+  }
+  else if (std::sscanf(m.c_str(), "%d%c%dhz", &h, &scan, &hz) == 3 &&
+           (scan == 'p' || scan == 'i'))
+  {
+    // Short name (e.g. "2160p24hz", "1080p60hz", "720p60hz", "480p60hz")
+    switch (h)
+    {
+      case 480:
+      case 576: w = 720; break;
+      case 720: w = 1280; break;
+      case 1080: w = 1920; break;
+      case 2160: w = 3840; break;
+      default: return false;
+    }
+  }
+  else if (std::sscanf(m.c_str(), "4k2k%d", &hz) == 1)
+  {
+    w = 3840; h = 2160; scan = 'p';
+  }
+  else
+  {
+    return false;
+  }
+
+  if (hz == 23) hz = 24;
+  else if (hz == 29) hz = 30;
+  else if (hz == 59) hz = 60;
+
+  if (w <= 0 || h <= 0 || hz <= 0)
+    return false;
+  outW = w;
+  outH = h;
+  outInterlaced = (scan == 'i');
+  outHz = hz;
+  return true;
+}
+
+bool aml_tx_matches_timing(const AmlHdmiTxWireState& tx,
+                           const std::string& expectedMode,
+                           int expectedFracRate)
+{
+  if (!tx.valid || tx.curVic <= 0)
+    return false;
+
+  if (!expectedMode.empty())
+  {
+    const std::string wantNorm = normalize_hdmi_mode_name(expectedMode);
+    const std::string actualNorm = normalize_hdmi_mode_name(tx.modeName);
+    if (!wantNorm.empty() && !StringUtils::EqualsNoCase(wantNorm, "null") &&
+        !StringUtils::EqualsNoCase(wantNorm, "custombuilt"))
+    {
+      if (actualNorm.empty())
+        return false;
+      int wantW = 0, wantH = 0, wantHz = 0;
+      int actW = 0, actH = 0, actHz = 0;
+      bool wantI = false, actI = false;
+      if (parse_canonical_hdmi_timing(wantNorm, wantW, wantH, wantI, wantHz) &&
+          parse_canonical_hdmi_timing(actualNorm, actW, actH, actI, actHz))
+      {
+        if (wantW != actW || wantH != actH || wantI != actI || wantHz != actHz)
+          return false;
+      }
+      else if (!StringUtils::EqualsNoCase(actualNorm, wantNorm))
+      {
+        return false;
+      }
+    }
+  }
+
+  if (expectedFracRate >= 0 && aml_has_frac_rate_policy())
+  {
+    if (tx.fracRatePolicy < 0 || tx.fracRatePolicy != expectedFracRate)
+      return false;
+  }
+  return true;
+}
+
+bool aml_tx_matches_wire_plan(const AmlHdmiTxWireState& tx,
+                              unsigned int expectedDvMode,
+                              const AmlHdmiWirePlan& plan,
+                              unsigned int expectedEdidGen,
+                              const std::string& expectedMode,
+                              int expectedFracRate)
+{
+  if (!tx.valid || tx.curVic <= 0 || tx.edidGen != expectedEdidGen)
+    return false;
+
+  if (!aml_tx_matches_timing(tx, expectedMode, expectedFracRate))
+    return false;
+
+  const bool wantEngine = (expectedDvMode != DOLBY_VISION_OUTPUT_MODE_BYPASS);
+  if (tx.dvEnabled != wantEngine)
+    return false;
+  if (wantEngine && tx.dvMode != expectedDvMode)
+    return false;
+
+  std::string wantEotf;
+  if (expectedDvMode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)
+    wantEotf = "DV-Std";
+  else if (expectedDvMode == DOLBY_VISION_OUTPUT_MODE_IPT)
+    wantEotf = "DV-LL";
+  else if (expectedDvMode == DOLBY_VISION_OUTPUT_MODE_HDR10)
+    wantEotf = "HDR10";
+  else
+    wantEotf = "SDR";
+  if (tx.eotf != wantEotf)
+    return false;
+
+  if (!plan.fmtAttr.empty())
+  {
+    std::string wantCs;
+    if (plan.fmtAttr.find(",422,") != std::string::npos)
+      wantCs = "YUV422";
+    else if (plan.fmtAttr.find(",444,") != std::string::npos)
+      wantCs = "YUV444";
+    else if (plan.fmtAttr.find(",420,") != std::string::npos)
+      wantCs = "YUV420";
+    else if (plan.fmtAttr.find(",rgb,") != std::string::npos)
+      wantCs = "RGB";
+
+    std::string wantCd;
+    if (plan.fmtAttr.find("12bit") != std::string::npos)
+      wantCd = "12-bit";
+    else if (plan.fmtAttr.find("10bit") != std::string::npos)
+      wantCd = "10-bit";
+    else if (plan.fmtAttr.find("8bit") != std::string::npos)
+      wantCd = "8-bit";
+
+    if (!wantCs.empty())
+    {
+      const bool dvRgbTunnel =
+          (wantCs == "RGB" &&
+           (expectedDvMode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL ||
+            (expectedDvMode == DOLBY_VISION_OUTPUT_MODE_IPT && plan.useLldvRgb444)));
+      if (dvRgbTunnel)
+      {
+        if (tx.colourSpace != "RGB" && tx.colourSpace != "YUV444")
+          return false;
+      }
+      else if (tx.colourSpace != wantCs)
+      {
+        return false;
+      }
+    }
+
+    if (!wantCd.empty() && tx.colourDepth != wantCd)
+      return false;
+  }
+
+  return true;
+}
+
+bool aml_validate_display_profile(AmlDisplayProfileMode mode,
+                                  const AmlDisplayProfileConfig& cfg,
+                                  int* errStringId)
+{
+  const int maxFmt = (mode == AmlDisplayProfileMode::DV)
+                         ? static_cast<int>(AML_HDMI_FMT_444_12BIT)
+                         : (mode == AmlDisplayProfileMode::HDR
+                                ? static_cast<int>(AML_HDMI_FMT_422_10BIT)
+                                : static_cast<int>(AML_HDMI_FMT_444_8BIT));
+  if (cfg.hdmiFormat < 0 || cfg.hdmiFormat > maxFmt)
+  {
+    if (errStringId) *errStringId = 69454;
+    return false;
+  }
+  if (!cfg.overrideEnabled)
+    return true;
+
+  const int maxLumUpper = (mode == AmlDisplayProfileMode::SDR) ? 500 : 10000;
+  const double minLumUpper = (mode == AmlDisplayProfileMode::SDR) ? 0.50 : 1.00;
+  if (cfg.gamut < 0 || cfg.gamut > AML_GAMUT_CUSTOM ||
+      cfg.wpPreset < 0 || cfg.wpPreset > AML_WP_CUSTOM ||
+      cfg.maxLumNits < 96 || cfg.maxLumNits > maxLumUpper ||
+      !std::isfinite(cfg.minLumNits) || cfg.minLumNits < 0.0 || cfg.minLumNits > minLumUpper)
+  {
+    if (errStringId) *errStringId = 69454;
+    return false;
+  }
+  if (mode == AmlDisplayProfileMode::SDR &&
+      (cfg.sdrOsdNits < 20 || cfg.sdrOsdNits > cfg.maxLumNits))
+  {
+    if (errStringId) *errStringId = 69454;
+    return false;
+  }
+
+  AmlDisplayEdidInfo edid;
+  if (cfg.gamut == AML_GAMUT_DISPLAY)
+    aml_read_display_edid_info(edid);
+
+  std::array<double, 6> prim;
+  aml_resolve_gamut_primaries(cfg.gamut, cfg.customPrimaries, edid, mode, prim);
+  double wx = 0.3127, wy = 0.3290;
+  aml_resolve_whitepoint_xy(cfg.wpPreset, cfg.wpX, cfg.wpY, wx, wy);
+  if (!aml_validate_cie_primaries_and_wp(prim, wx, wy))
+  {
+    if (errStringId) *errStringId = 69454;
+    return false;
+  }
+  if (mode != AmlDisplayProfileMode::SDR && cfg.gamut == AML_GAMUT_CUSTOM &&
+      !aml_validate_vsvdb_primaries(prim))
+  {
+    if (errStringId) *errStringId = 69478;
+    return false;
+  }
+  return true;
+}
+
+int aml_dv_osd_max_nits(std::optional<unsigned int> targetMode)
+{
+  const unsigned int effectiveMode =
+      targetMode.has_value()
+          ? *targetMode
+          : (aml_is_dv_enable() ? aml_dv_dolby_vision_mode() : aml_dv_gui_output_mode());
+
+  if (aml_bdj_overlay_active &&
+      (effectiveMode == DOLBY_VISION_OUTPUT_MODE_IPT ||
+       effectiveMode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL))
     return 2000;
-  return settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_MODE_ON_LUMINANCE);
+
+  if (effectiveMode == DOLBY_VISION_OUTPUT_MODE_SDR10)
+  {
+    AmlDisplayProfileConfig sdrProf = aml_load_display_profile(AmlDisplayProfileMode::SDR);
+    if (!sdrProf.overrideEnabled)
+      sdrProf = aml_default_display_profile(AmlDisplayProfileMode::SDR);
+    return std::clamp(sdrProf.sdrOsdNits, 20, sdrProf.maxLumNits);
+  }
+
+  const char* settingId =
+      (effectiveMode == DOLBY_VISION_OUTPUT_MODE_HDR10)
+          ? CSettings::SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_HDR10_NITS
+          : CSettings::SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_DOLBYVISION_NITS;
+  return std::clamp(settings()->GetInt(settingId), 30, 1000);
 }
 
 bool aml_dv_bdj_overlay_visible()
@@ -509,14 +1193,16 @@ std::string aml_get_plane_state_diag()
   return os.str();
 }
 
-static void aml_dv_toggle_frame(unsigned int mode)
+static void aml_dv_toggle_frame(unsigned int mode, bool forceHdmiPkt = false)
 {
   CAmlDvWireStep step("toggle_frame");
   CSysfsPath dolby_vision_flags{"/sys/module/amdolby_vision/parameters/dolby_vision_flags"};
   if (dolby_vision_flags.Exists())
   {
-    dolby_vision_flags.Set(dolby_vision_flags.Get<unsigned int>().value() | FLAG_TOGGLE_FRAME);
-    CLog::Log(LOGDEBUG, "AMLUtils::{} - Toggle Frame - start - for mode [{}]", __FUNCTION__, aml_dv_output_mode_to_string(mode));
+    const unsigned int mask = FLAG_TOGGLE_FRAME | (forceHdmiPkt ? FLAG_FORCE_HDMI_PKT : 0u);
+    dolby_vision_flags.Set(dolby_vision_flags.Get<unsigned int>().value() | mask);
+    CLog::Log(LOGDEBUG, "AMLUtils::{} - Toggle Frame - start - for mode [{}] force_pkt=[{}]",
+              __FUNCTION__, aml_dv_output_mode_to_string(mode), forceHdmiPkt);
     std::chrono::time_point<std::chrono::system_clock> now(std::chrono::system_clock::now());
     while(true) {
       if ((dolby_vision_flags.Get<unsigned int>().value() & FLAG_TOGGLE_FRAME) == 0) {
@@ -576,16 +1262,49 @@ void aml_set_audio_ddr_urgent(bool enable)
   urgent.Set(std::string(enable ? "80 4" : "80 0"));
 }
 
+static bool aml_apply_wire_attr_and_roundtrip(const std::string& fmtAttr, const char* caller)
+{
+  if (fmtAttr.empty())
+    return false;
+  CAmlHdmiWireGuard wire(caller);
+  bool ok = true;
+  {
+    CAmlDvWireStep step("wire_plan_attr");
+    std::ofstream attrFs("/sys/class/amhdmitx/amhdmitx0/attr");
+    if (!attrFs || !(attrFs << fmtAttr) || !attrFs.flush())
+      ok = false;
+  }
+  if (!ok)
+    return false;
+
+  CSysfsPath display_mode{"/sys/class/display/mode"};
+  if (display_mode.Exists())
+  {
+    const std::string curMode = display_mode.Get<std::string>().value_or("");
+    CAmlDvWireStep step("wire_plan_mode");
+    std::ofstream modeFs("/sys/class/display/mode");
+    if (curMode.empty() || !modeFs || !(modeFs << curMode) || !modeFs.flush())
+      ok = false;
+  }
+  logM(LOGINFO, "{} - applied wire fmt_attr=[{}] ok={}", caller, fmtAttr, ok);
+  return ok;
+}
+
 static bool aml_kodi_restore_cd_cs()
 {
   bool was_active;
   bool clear_linux_flag;
+  int prev_hdmi_fmt;
   {
     std::lock_guard<std::mutex> cdcs(s_cdCsStateMutex);
-    was_active = aml_linux_force_422 || aml_hdr10plus_attr_override;
+    prev_hdmi_fmt = s_activeDvHdmiFormat.load(std::memory_order_relaxed);
+    was_active = aml_linux_force_422 || aml_hdr10plus_attr_override ||
+                 (prev_hdmi_fmt != AML_HDMI_FMT_AUTO) || !s_lastAppliedWireAttr.empty();
     clear_linux_flag = aml_linux_force_422;
     aml_linux_force_422 = false;
     aml_hdr10plus_attr_override = false;
+    s_activeDvHdmiFormat.store(AML_HDMI_FMT_AUTO, std::memory_order_release);
+    s_lastAppliedWireAttr.clear();
   }
 
   if (clear_linux_flag)
@@ -595,7 +1314,7 @@ static bool aml_kodi_restore_cd_cs()
   }
 
   if (was_active)
-    logM(LOGINFO, "clear_linux_flag={:d}", clear_linux_flag);
+    logM(LOGINFO, "clear_linux_flag={:d} prev_hdmi_fmt={}", clear_linux_flag, prev_hdmi_fmt);
 
   return was_active;
 }
@@ -603,7 +1322,9 @@ static bool aml_kodi_restore_cd_cs()
 static bool aml_kodi_set_cd_cs_impl(int cd_cs_type,
                                     std::optional<DV_TYPE> effective_dv_type = std::nullopt,
                                     std::optional<unsigned int> effective_dv_vp = std::nullopt,
-                                    bool dv_mode_is_ipt = true)
+                                    unsigned int output_mode = DOLBY_VISION_OUTPUT_MODE_IPT,
+                                    int profile_hdmi_format = AML_HDMI_FMT_AUTO,
+                                    const AmlHdmiWirePlan* explicit_plan = nullptr)
 {
   if (cd_cs_type == 2 && aml_hdr10plus_attr_override.load(std::memory_order_relaxed))
     return false;
@@ -614,8 +1335,12 @@ static bool aml_kodi_set_cd_cs_impl(int cd_cs_type,
   bool linux_flag_value;
   bool hdr10plus_value;
   bool hdr10plus_changed;
+  int prev_hdmi_fmt;
+  int new_hdmi_fmt;
   int dv_type_value = -1;
   int dv_vp_value = -1;
+  std::string prev_wire_attr;
+  std::string target_wire_attr;
   {
     std::unique_lock<std::mutex> cdcs(s_cdCsStateMutex, std::defer_lock);
     if (cd_cs_type == 2)
@@ -628,29 +1353,42 @@ static bool aml_kodi_set_cd_cs_impl(int cd_cs_type,
     prev_override = aml_linux_force_422 || aml_hdr10plus_attr_override;
     const bool prev_linux_flag = aml_linux_force_422;
     const bool prev_hdr10plus = aml_hdr10plus_attr_override;
+    prev_hdmi_fmt = s_activeDvHdmiFormat.load(std::memory_order_relaxed);
+    new_hdmi_fmt = prev_hdmi_fmt;
+    prev_wire_attr = s_lastAppliedWireAttr;
 
     switch (cd_cs_type)
     {
       case 1:
       {
-        enum DV_TYPE dv_type = effective_dv_type.value_or(
-            static_cast<DV_TYPE>(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE)));
+        enum DV_TYPE dv_type = effective_dv_type.value_or(aml_dv_type());
         unsigned int dv_vp = effective_dv_vp.value_or(
             static_cast<unsigned int>(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR)));
+        AmlHdmiWirePlan resolvedPlan;
+        const AmlHdmiWirePlan* planPtr = explicit_plan;
+        if (!planPtr)
+        {
+          const RESOLUTION_INFO curRes = CDisplaySettings::GetInstance().GetResolutionInfo(
+              CDisplaySettings::GetInstance().GetCurrentResolution());
+          resolvedPlan = aml_resolve_hdmi_wire_plan(
+              curRes, {}, output_mode, dv_type, dv_vp, profile_hdmi_format, false);
+          planPtr = &resolvedPlan;
+        }
         dv_type_value = static_cast<int>(dv_type);
         dv_vp_value = static_cast<int>(dv_vp);
-        // Only force YUV422 12-bit when the final output mode actually carries IPT/LLDV.
-        // Non-IPT VS10 targets (SDR10 / ordinary HDR10) keep regular color subsampling.
-        aml_linux_force_422 = dv_mode_is_ipt &&
-            ((dv_vp == 2) || (dv_vp == 3) ||
-             ((dv_vp == 0) && (dv_type == DV_TYPE_PLAYER_LED_HDR2)) ||
-             ((dv_vp == 0) && (dv_type == DV_TYPE_PLAYER_LED_LLDV)));
+        aml_linux_force_422 = planPtr->force422;
+        new_hdmi_fmt = planPtr->activeHdmiFormat;
+        target_wire_attr = planPtr->fmtAttr;
+        s_activeDvHdmiFormat.store(new_hdmi_fmt, std::memory_order_release);
         break;
       }
       case 2:
       {
         if (CServiceBroker::GetDataCacheCore().GetVideoHdrType() == StreamHdrType::HDR_TYPE_HDR10PLUS)
+        {
           aml_hdr10plus_attr_override = true;
+          target_wire_attr = ",422,12bit";
+        }
         break;
       }
       default:
@@ -673,37 +1411,35 @@ static bool aml_kodi_set_cd_cs_impl(int cd_cs_type,
   if (hdr10plus_changed)
     logM(LOGINFO, "aml_hdr10plus_attr_override={:d}", hdr10plus_value);
 
-  if (cd_cs_type == 1 && (linux_flag_changed || new_override != prev_override))
-    logM(LOGINFO, "dv_type={} dv_vp={} linux_flag_value={}", dv_type_value, dv_vp_value,
-         linux_flag_value);
+  const bool attr_changed = !target_wire_attr.empty() && (target_wire_attr != prev_wire_attr);
+  if (cd_cs_type == 1 && (linux_flag_changed || new_override != prev_override || new_hdmi_fmt != prev_hdmi_fmt || attr_changed))
+    logM(LOGINFO, "dv_type={} dv_vp={} linux_flag_value={} hdmi_fmt={}->{} wire_attr=[{}]->[{}]",
+         dv_type_value, dv_vp_value, linux_flag_value, prev_hdmi_fmt, new_hdmi_fmt,
+         prev_wire_attr, target_wire_attr);
 
-  if (new_override != prev_override)
+  if (new_override != prev_override || new_hdmi_fmt != prev_hdmi_fmt || attr_changed)
   {
     const auto t_wire = std::chrono::steady_clock::now();
+    bool did_wire_work = false;
     logM(LOGINFO,
          "cd_cs_type={} prev_override={} new_override={} linux_flag_value={} "
-         "hdr10plus_value={}",
-         cd_cs_type, prev_override, new_override, linux_flag_value, hdr10plus_value);
-    if (new_override)
+         "hdr10plus_value={} hdmi_fmt={}->{} target_attr=[{}]",
+         cd_cs_type, prev_override, new_override, linux_flag_value, hdr10plus_value,
+         prev_hdmi_fmt, new_hdmi_fmt, target_wire_attr);
+    if (!target_wire_attr.empty())
     {
-      CAmlHdmiWireGuard wire(__FUNCTION__);
-      if (aml_is_force_422_override_active())
+      did_wire_work = aml_apply_wire_attr_and_roundtrip(target_wire_attr, __FUNCTION__);
+      if (did_wire_work)
       {
-        CSysfsPath("/sys/class/amhdmitx/amhdmitx0/attr", ",422,12bit");
-        logM(LOGINFO, "CSysfsPath(amhdmitx0/attr, ,422,12bit)");
-        aml_display_mode_round_trip(__FUNCTION__);
+        std::lock_guard<std::mutex> cdcs(s_cdCsStateMutex);
+        s_lastAppliedWireAttr = target_wire_attr;
       }
-    }
-    else
-    {
-      write_current_resolution_ini();
-      logM(LOGINFO, "write_current_resolution_ini()");
     }
     const auto wire_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t_wire).count();
-    logM(LOGDEBUG, "aml_kodi_set_cd_cs TIMING: type={} new_override={} prev_override={} wire_work={}ms",
-         cd_cs_type, new_override, prev_override, wire_ms);
-    return true;
+    logM(LOGDEBUG, "aml_kodi_set_cd_cs TIMING: type={} new_override={} prev_override={} did_wire_work={} wire_work={}ms",
+         cd_cs_type, new_override, prev_override, did_wire_work, wire_ms);
+    return did_wire_work;
   }
 
   return false;
@@ -719,26 +1455,33 @@ bool aml_is_force_422_override_active()
   return aml_linux_force_422 || aml_hdr10plus_attr_override;
 }
 
-static unsigned int aml_vs10_by_hdrtype(StreamHdrType hdrType, unsigned int bitDepth);
+std::optional<AmlHdmiFormat> aml_dv_active_hdmi_format()
+{
+  const int fmt = s_activeDvHdmiFormat.load(std::memory_order_acquire);
+  if (fmt == AML_HDMI_FMT_AUTO)
+    return std::nullopt;
+  return static_cast<AmlHdmiFormat>(fmt);
+}
+
 
 bool aml_dv_player_led_output_active(StreamHdrType hdrType, unsigned int bitDepth)
 {
-  if (aml_dv_mode() == DV_MODE_OFF)
+  if (!aml_dv_enabled())
     return false;
   const enum DV_TYPE type = aml_dv_type();
-  if ((type != DV_TYPE_PLAYER_LED_LLDV) && (type != DV_TYPE_PLAYER_LED_HDR) &&
-      (type != DV_TYPE_PLAYER_LED_HDR2))
-    return false;
-  const bool hdr10_output =
-      ((type == DV_TYPE_PLAYER_LED_HDR) || (type == DV_TYPE_PLAYER_LED_HDR2));
   const unsigned int mode = aml_vs10_by_hdrtype(hdrType, bitDepth);
-  if (mode == DOLBY_VISION_OUTPUT_MODE_IPT || mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)
+  if (mode == DOLBY_VISION_OUTPUT_MODE_HDR10)
+    return true;
+  if ((mode == DOLBY_VISION_OUTPUT_MODE_IPT || mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL) &&
+      type == DV_TYPE_PLAYER_LED_LLDV)
     return true;
   if (!aml_is_dv_enable())
     return false;
   const unsigned int live = aml_dv_dolby_vision_mode();
-  return (live == DOLBY_VISION_OUTPUT_MODE_IPT || live == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL ||
-          (hdr10_output && (live == DOLBY_VISION_OUTPUT_MODE_HDR10)));
+  if (live == DOLBY_VISION_OUTPUT_MODE_HDR10)
+    return true;
+  return (type == DV_TYPE_PLAYER_LED_LLDV) &&
+         (live == DOLBY_VISION_OUTPUT_MODE_IPT || live == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL);
 }
 
 bool aml_dv_eotf_override_active()
@@ -785,9 +1528,7 @@ static void aml_apply_pq_output_state(StreamHdrType hdrType, unsigned int bitDep
 
 void aml_dv_set_vs10_mode(unsigned int mode, StreamHdrType hdrType, bool force)
 {
-  enum DV_TYPE dv_type(static_cast<DV_TYPE>(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE)));
-  if ((dv_type == DV_TYPE_VS10_ONLY) ||
-      (hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS))
+  if (!aml_dv_enabled() || hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS)
     return;
 
   if (mode != DOLBY_VISION_OUTPUT_MODE_BYPASS &&
@@ -960,7 +1701,7 @@ static bool aml_hdrvivid_is_pq(StreamHdrType hdrType)
          CServiceBroker::GetDataCacheCore().GetVideoColorTransferCharacteristic() == AVCOL_TRC_SMPTE2084;
 }
 
-static unsigned int aml_vs10_by_hdrtype(StreamHdrType hdrType, unsigned int bitDepth)
+unsigned int aml_vs10_by_hdrtype(StreamHdrType hdrType, unsigned int bitDepth)
 {
   unsigned int vs10_mode = DOLBY_VISION_OUTPUT_MODE_BYPASS;
   switch (hdrType)
@@ -1153,6 +1894,24 @@ bool aml_display_support_dv_ll()
   }
 
   return support_ll;
+}
+
+int aml_display_dv_ll_rgb_max_bits()
+{
+  CSysfsPath dv_cap{"/sys/devices/virtual/amhdmitx/amhdmitx0/dv_cap"};
+  if (!dv_cap.Exists())
+    return 0;
+  const std::string valstr = dv_cap.Get<std::string>().value_or("");
+  if (valstr.find("LL_RGB_444_12BIT") != std::string::npos)
+    return 12;
+  if (valstr.find("LL_RGB_444_10BIT") != std::string::npos)
+    return 10;
+  return 0;
+}
+
+bool aml_display_support_dv_ll_rgb444()
+{
+  return aml_display_dv_ll_rgb_max_bits() > 0;
 }
 
 bool aml_display_support_dv_std()
@@ -1385,6 +2144,21 @@ std::string aml_dv_mode_to_string(enum DV_MODE mode)
   return mode_string;
 }
 
+std::string aml_dv_gui_mode_to_string(enum DV_GUI_MODE mode)
+{
+  switch (mode)
+  {
+    case DV_GUI_SDR:
+      return "0-SDR";
+    case DV_GUI_HDR10:
+      return "1-HDR10";
+    case DV_GUI_DV:
+      return "2-DV";
+    default:
+      return "Unknown";
+  }
+}
+
 std::string aml_dv_type_to_string(enum DV_TYPE type)
 {
   std::string type_string = "Unknown";
@@ -1426,14 +2200,17 @@ bool aml_dv_vs10_converting()
   return vs10_conversion.load(std::memory_order_relaxed);
 }
 
+static bool aml_vs10_output_converts_stream(StreamHdrType hdrType, unsigned int outputMode)
+{
+  return (outputMode != DOLBY_VISION_OUTPUT_MODE_BYPASS) &&
+         ((hdrType != StreamHdrType::HDR_TYPE_DOLBYVISION) ||
+          (outputMode == DOLBY_VISION_OUTPUT_MODE_SDR10) ||
+          (outputMode == DOLBY_VISION_OUTPUT_MODE_HDR10));
+}
+
 bool aml_dv_refresh_vs10_converting(StreamHdrType hdrType, unsigned int bitDepth)
 {
-  const unsigned int stream_vs10_mode = aml_vs10_by_hdrtype(hdrType, bitDepth);
-  const bool converting =
-      (stream_vs10_mode != DOLBY_VISION_OUTPUT_MODE_BYPASS) &&
-      ((hdrType != StreamHdrType::HDR_TYPE_DOLBYVISION) ||
-       (stream_vs10_mode == DOLBY_VISION_OUTPUT_MODE_SDR10) ||
-       (stream_vs10_mode == DOLBY_VISION_OUTPUT_MODE_HDR10));
+  const bool converting = aml_vs10_output_converts_stream(hdrType, aml_vs10_by_hdrtype(hdrType, bitDepth));
   vs10_conversion = converting;
   return converting;
 }
@@ -1452,35 +2229,188 @@ void aml_dv_write_vsvdb_policy()
     logM(LOGERROR, "aml_dv_write_vsvdb_policy: xbmc_dv_vsvdb_v1 is missing, the kernel VSVDB policy is unmanaged");
 }
 
-std::string aml_compute_vsvdb_payload(enum DV_TYPE dv_type, int max_lum_nits_value, int source_max_pq)
+static void aml_dv_write_vsvdb(const std::string& payload, bool inject)
 {
-  if (!aml_dv_vsvdb_v1_enabled() ||
-      (dv_type == DV_TYPE_DISPLAY_LED) ||
-      (max_lum_nits_value < 400) ||
-      ((max_lum_nits_value > 6450) && (source_max_pq == 4095)))
-    return aml_build_vsvdb_payload_v2(dv_type, false);
-  return aml_build_vsvdb_payload_v1(false);
+  CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vsvdb_payload", payload);
+  CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vsvdb_inject", inject);
+  CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vsvdb_inject_num", 0);
 }
 
-void set_vsvdb_payload_ver(enum DV_TYPE dv_type, int max_lum_nits_value, int source_max_pq)
+static void aml_apply_display_profile(const AmlDisplayProfileConfig& profile,
+                                      const std::array<double, 6>& prim,
+                                      unsigned int outputMode, DV_TYPE type, int sourceMaxPq)
 {
-  static thread_local bool inRecompute = false;
-  if (inRecompute)
-    return;
-  inRecompute = true;
-
-  if (!aml_dv_vsvdb_v1_enabled() ||
-      (dv_type == DV_TYPE_DISPLAY_LED) ||
-      (max_lum_nits_value < 400) ||
-      ((max_lum_nits_value > 6450) && (source_max_pq == 4095)))
-    CalculateVSVDBPayload_2(dv_type);
+  const auto mode = aml_display_profile_mode(outputMode, type);
+  const bool inject = mode != AmlDisplayProfileMode::DV || profile.overrideEnabled;
+  aml_dv_write_vsvdb(aml_build_vsvdb_payload_for_profile(profile, prim, mode, type, sourceMaxPq), inject);
+  if (mode != AmlDisplayProfileMode::DV || (type == DV_TYPE_PLAYER_LED_LLDV && profile.overrideEnabled))
+    aml_dv_push_color_profile(mode, profile, prim, outputMode == DOLBY_VISION_OUTPUT_MODE_HDR10);
   else
-    CalculateVSVDBPayload();
+    aml_dv_clear_color_profile();
 
-  inRecompute = false;
+  if (mode == AmlDisplayProfileMode::SDR && !aml_dv_bdj_overlay_visible())
+    aml_dv_set_osd_max(std::clamp(profile.sdrOsdNits, 20, profile.maxLumNits));
 }
 
-unsigned int aml_dv_on(unsigned int mode, bool force)
+void aml_dv_queue_profile_refresh(AmlDisplayProfileMode mode)
+{
+  s_dirtyDisplayProfiles.fetch_or(1u << static_cast<unsigned int>(mode));
+}
+
+void aml_dv_process_profile_refresh()
+{
+  if (!s_dirtyDisplayProfiles.load())
+    return;
+  // A setting callback may still hold its settings lock, or a stream may be
+  // switching. Apply on the GUI tick once the active output is stable.
+  CDVCoreGuard lock(__FUNCTION__, CDVCoreGuard::Acquire::TryOnce);
+  if (!lock.Owns())
+    return;
+  const unsigned int dirty = s_dirtyDisplayProfiles.exchange(0);
+  if (!aml_is_dv_enable() || aml_dv_active_video_processor_mode() != 0)
+    return;
+  const auto output = aml_dv_dolby_vision_mode();
+  const auto liveType = CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_type").Get<int>();
+  if (output == DOLBY_VISION_OUTPUT_MODE_BYPASS || !liveType)
+    return;
+  const auto type = static_cast<DV_TYPE>(*liveType);
+  const auto mode = aml_display_profile_mode(output, type);
+  if (!(dirty & (1u << static_cast<unsigned int>(mode))) ||
+      (mode == AmlDisplayProfileMode::DV && type == DV_TYPE_DISPLAY_LED))
+    return;
+
+  std::array<double, 6> prim;
+  const auto profile = aml_dv_playback_active()
+                           ? aml_current_display_profile(mode, type, &prim)
+                           : aml_current_desktop_display_profile(mode, type, &prim);
+  const int sourceMaxPq = CServiceBroker::GetDataCacheCore().GetVideoDoViStreamMetadata().source_max_pq;
+  aml_apply_display_profile(profile, prim, output, type, sourceMaxPq);
+
+  // Apply WirePlan in strict order: LLDV policy/VSIF tunnel first, then HDMI attr+modeset, then re-emit InfoFrame.
+  const RESOLUTION_INFO curRes = CDisplaySettings::GetInstance().GetResolutionInfo(
+      CDisplaySettings::GetInstance().GetCurrentResolution());
+  const AmlHdmiWirePlan plan = aml_resolve_hdmi_wire_plan(
+      curRes, {}, output, type, 0, profile.hdmiFormat, false);
+  aml_apply_lldv_policy_regs(type, 0, plan.useLldvRgb444);
+  CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_deep_color", plan.coreDeepColor12);
+  if (output == DOLBY_VISION_OUTPUT_MODE_IPT || output == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)
+    aml_dv_toggle_frame(output, true);
+  if (aml_kodi_set_cd_cs_impl(1, type, 0, output, profile.hdmiFormat, &plan))
+    aml_dv_toggle_frame(output, true);
+}
+
+struct AmlDvRuntimePlan
+{
+  unsigned int sourceOutputMode{DOLBY_VISION_OUTPUT_MODE_BYPASS};
+  unsigned int dvVp{0};
+  DV_TYPE dvType{DV_TYPE_DISPLAY_LED};
+  unsigned int requestedMode{DOLBY_VISION_OUTPUT_MODE_BYPASS};
+  unsigned int effectiveMode{DOLBY_VISION_OUTPUT_MODE_BYPASS};
+  bool vpAutoEngaged{false};
+  AmlDisplayProfileMode profileMode{AmlDisplayProfileMode::DV};
+  AmlDisplayProfileConfig profile;
+  std::array<double, 6> primaries{};
+  AmlHdmiWirePlan wirePlan;
+};
+
+static AmlDvRuntimePlan aml_resolve_dv_runtime_plan(unsigned int mode,
+                                                    bool isDvSource,
+                                                    bool isVs10Conversion,
+                                                    int sourceMaxPq,
+                                                    const RESOLUTION_INFO& targetRes,
+                                                    const std::string& targetMode,
+                                                    bool forPlayback)
+{
+  AmlDvRuntimePlan out;
+  out.sourceOutputMode = mode;
+  out.dvType = aml_dv_type();
+  out.profileMode = aml_display_profile_mode(mode, out.dvType);
+  out.profile = forPlayback
+                    ? aml_current_display_profile(out.profileMode, out.dvType, &out.primaries)
+                    : aml_current_desktop_display_profile(out.profileMode, out.dvType, &out.primaries);
+
+  bool dvTypeVpAuto = settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE_VP_AUTO);
+  const auto desktopPreview = aml_dv_get_desktop_preview();
+  out.dvVp = desktopPreview
+                 ? static_cast<unsigned int>(desktopPreview->vp)
+                 : static_cast<unsigned int>(
+                       settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR));
+  out.vpAutoEngaged = false;
+
+  const bool canVpAutoLldv =
+      (mode == DOLBY_VISION_OUTPUT_MODE_IPT) && !isVs10Conversion &&
+      (out.dvType == DV_TYPE_PLAYER_LED_LLDV);
+  const bool canVpAutoDvHdr10 =
+      (mode == DOLBY_VISION_OUTPUT_MODE_HDR10) && isDvSource;
+
+  if ((out.dvVp != 0) || (!canVpAutoLldv && !canVpAutoDvHdr10) ||
+      (sourceMaxPq <= 0) || (out.profile.maxLumNits < max_pq_to_nits(sourceMaxPq)))
+    dvTypeVpAuto = false;
+
+  if (dvTypeVpAuto)
+  {
+    out.vpAutoEngaged = true;
+    if (canVpAutoDvHdr10)
+    {
+      out.dvVp = (out.profile.hdmiFormat == AML_HDMI_FMT_422_12BIT) ? 2 : 1;
+      mode = DOLBY_VISION_OUTPUT_MODE_IPT;
+    }
+    else
+    {
+      out.dvVp = 3;
+    }
+  }
+
+  const bool isTarget4k5060 =
+      !targetMode.empty() ? aml_mode_is_4k_50_60(targetRes, targetMode) : kernel_display_is_4k_50_60();
+  if (isTarget4k5060 && ((out.dvVp == 4) || (out.dvVp == 5)))
+    out.dvVp = (out.dvVp == 4) ? 6 : 7;
+
+  if (isVs10Conversion && (out.dvVp != 0) && !out.vpAutoEngaged)
+  {
+    switch (out.dvVp)
+    {
+      case 1: out.dvType = DV_TYPE_PLAYER_LED_HDR; break;
+      case 2: out.dvType = DV_TYPE_PLAYER_LED_HDR2; break;
+      case 3:
+      case 4:
+      case 6: out.dvType = DV_TYPE_PLAYER_LED_LLDV; break;
+      default: break;
+    }
+    out.dvVp = 0;
+  }
+
+  if (out.dvVp > 2)
+    out.dvType = DV_TYPE_PLAYER_LED_LLDV;
+  else if (out.dvVp == 1)
+    out.dvType = DV_TYPE_PLAYER_LED_HDR;
+  else if (out.dvVp == 2)
+    out.dvType = DV_TYPE_PLAYER_LED_HDR2;
+
+  const auto finalProfileMode = aml_display_profile_mode(mode, out.dvType);
+  if (finalProfileMode != out.profileMode)
+  {
+    out.profileMode = finalProfileMode;
+    out.profile = forPlayback
+                      ? aml_current_display_profile(out.profileMode, out.dvType, &out.primaries)
+                      : aml_current_desktop_display_profile(out.profileMode, out.dvType, &out.primaries);
+  }
+
+  out.requestedMode = mode;
+  out.effectiveMode =
+      (mode == DOLBY_VISION_OUTPUT_MODE_IPT && out.dvType == DV_TYPE_DISPLAY_LED)
+          ? DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL
+          : mode;
+  out.wirePlan = aml_resolve_hdmi_wire_plan(
+      targetRes, targetMode, out.effectiveMode, out.dvType, out.dvVp, out.profile.hdmiFormat, false);
+  return out;
+}
+
+static unsigned int aml_dv_on_impl(unsigned int mode,
+                                   bool force,
+                                   const RESOLUTION_INFO* targetRes,
+                                   const std::string* targetMode,
+                                   const AmlDvRuntimePlan* precomputedPlan)
 {
   CDVCoreGuard dvlock(__FUNCTION__);
   if (!dvlock.Owns())
@@ -1489,6 +2419,28 @@ unsigned int aml_dv_on(unsigned int mode, bool force)
     return mode;
   }
   const auto t_on_start = std::chrono::steady_clock::now();
+
+  const auto dovi_stream_metadata = CServiceBroker::GetDataCacheCore().GetVideoDoViStreamMetadata();
+  const int source_max_pq = static_cast<int>(dovi_stream_metadata.source_max_pq);
+  const bool is_vs10_conversion = vs10_conversion.load(std::memory_order_relaxed);
+  const bool is_dv_source =
+      (CServiceBroker::GetDataCacheCore().GetVideoHdrType() == StreamHdrType::HDR_TYPE_DOLBYVISION);
+  const RESOLUTION_INFO effectiveRes =
+      targetRes ? *targetRes
+                : CDisplaySettings::GetInstance().GetResolutionInfo(
+                      CDisplaySettings::GetInstance().GetCurrentResolution());
+  const std::string effectiveMode = targetMode ? *targetMode : std::string();
+  const AmlDvRuntimePlan runtimePlan =
+      precomputedPlan ? *precomputedPlan
+                      : aml_resolve_dv_runtime_plan(mode, is_dv_source, is_vs10_conversion,
+                                                    source_max_pq, effectiveRes, effectiveMode,
+                                                    aml_dv_playback_active());
+  if (!runtimePlan.wirePlan.verified)
+  {
+    CLog::Log(LOGWARNING, "aml_dv_on: unsupported HDMI format {} for mode {}",
+              runtimePlan.wirePlan.fmtAttr, effectiveMode.empty() ? effectiveRes.strId : effectiveMode);
+    return aml_is_dv_enable() ? aml_dv_dolby_vision_mode() : DOLBY_VISION_OUTPUT_MODE_BYPASS;
+  }
 
   bool dv_source_level_5(settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5));
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_meta_level_5", dv_source_level_5);
@@ -1509,73 +2461,15 @@ unsigned int aml_dv_on(unsigned int mode, bool force)
   CSysfsPath("/sys/module/hdmitx20/parameters/dovi_tv_led_bt2020", (colorimetry == DV_COLORIMETRY_BT2020NC) ? 'Y' : 'N');
   CSysfsPath("/sys/module/hdmitx20/parameters/dovi_tv_led_no_colorimetry", (colorimetry == DV_COLORIMETRY_REMOVE) ? 'Y' : 'N');
 
-  DOVIStreamMetadata dovi_stream_metadata;
-  dovi_stream_metadata = CServiceBroker::GetDataCacheCore().GetVideoDoViStreamMetadata();
-  int source_max_pq = static_cast<int>(dovi_stream_metadata.source_max_pq);
-  enum DV_TYPE dv_type(static_cast<DV_TYPE>(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE)));
-  // Resolve effective luminance directly from live EDID / setting without mutating settings on playback thread.
-  int max_lum_nits_value = aml_dv_effective_max_lum_nits(dv_type);
   aml_dv_notify_display_caps_changed();
 
-  const bool is_vs10_conversion = vs10_conversion.load(std::memory_order_relaxed);
-  bool dv_type_vp_auto(settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE_VP_AUTO));
-  unsigned int dv_vp(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR));
+  unsigned int dv_vp = runtimePlan.dvVp;
+  enum DV_TYPE dv_type = runtimePlan.dvType;
+  mode = runtimePlan.requestedMode;
+  const auto& profile = runtimePlan.profile;
+  const auto& prim = runtimePlan.primaries;
+  const AmlHdmiWirePlan& wirePlan = runtimePlan.wirePlan;
 
-  if (is_vs10_conversion || (dv_vp != 0) || (dv_type == DV_TYPE_DISPLAY_LED) ||
-      (source_max_pq <= 0) || (max_lum_nits_value < max_pq_to_nits(source_max_pq)))
-    dv_type_vp_auto = false;
-
-  if (dv_type_vp_auto)
-  {
-    switch (dv_type)
-    {
-      case DV_TYPE_PLAYER_LED_HDR:
-        dv_vp = 1;
-        break;
-      case DV_TYPE_PLAYER_LED_HDR2:
-        dv_vp = 2;
-        break;
-      case DV_TYPE_PLAYER_LED_LLDV:
-        dv_vp = 3;
-        break;
-      default:
-        break;
-    }
-  }
-
-  const RESOLUTION_INFO res = CDisplaySettings::GetInstance().GetResolutionInfo(
-      CDisplaySettings::GetInstance().GetCurrentResolution());
-  const bool is_display_4k_50_60 = kernel_display_is_4k_50_60();
-  if (is_display_4k_50_60 && ((dv_vp == 4) || (dv_vp == 5)))
-  {
-    if (dv_vp == 4) dv_vp = 6;
-    else if (dv_vp == 5) dv_vp = 7;
-  }
-
-  if (is_vs10_conversion && (dv_vp != 0))
-  {
-    switch (dv_vp)
-    {
-      case 1:
-        dv_type = DV_TYPE_PLAYER_LED_HDR;
-        break;
-      case 2:
-        dv_type = DV_TYPE_PLAYER_LED_HDR2;
-        break;
-      case 3:
-        dv_type = DV_TYPE_PLAYER_LED_LLDV;
-        break;
-      case 4:
-        dv_type = DV_TYPE_PLAYER_LED_LLDV;
-        break;
-      case 6:
-        dv_type = DV_TYPE_PLAYER_LED_LLDV;
-        break;
-      default:
-        break;
-    }
-    dv_vp = 0;
-  }
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vp", dv_vp);
   s_activeDvVpMode.store(dv_vp, std::memory_order_release);
 
@@ -1588,25 +2482,15 @@ unsigned int aml_dv_on(unsigned int mode, bool force)
     if ((dv_vp != 0) && (dv_vp_tm > 2) && ((dv_vp == 5) || (dv_vp == 7))) dv_vp_tm = 2;
   }
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vp_tm", dv_vp_tm);
-
-  if (dv_vp > 2) dv_type = DV_TYPE_PLAYER_LED_LLDV;
-  else if (dv_vp == 1) dv_type = DV_TYPE_PLAYER_LED_HDR;
-  else if (dv_vp == 2) dv_type = DV_TYPE_PLAYER_LED_HDR2;
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_type", static_cast<unsigned int>(dv_type));
 
   const bool dv_mode_is_ipt = (mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL ||
                                 mode == DOLBY_VISION_OUTPUT_MODE_IPT);
-  const bool wire_reloaded_by_set_cd_cs =
-      aml_kodi_set_cd_cs_impl(1, dv_type, dv_vp, dv_mode_is_ipt);
-
-  bool dv_deep_color = settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_PREFER_12BIT)
-                    && (dv_mode_is_ipt
-                        || aml_display_support_12bit(
-                             settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_FORCE_CS)));
+  const bool dv_deep_color = wirePlan.coreDeepColor12;
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_deep_color", dv_deep_color);
-  logComponentM(LOGDEBUG, LOGVIDEO, "prefer.12bit setting={} dv_mode_is_ipt={} edid_12bit={} -> xbmc_dv_deep_color={}",
+  logComponentM(LOGDEBUG, LOGVIDEO, "prefer.12bit={} hdmi_fmt={} fmt_attr={} verified={} dv_mode_is_ipt={} dv_vp={} -> xbmc_dv_deep_color={}",
                 settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_PREFER_12BIT),
-                dv_mode_is_ipt, aml_display_support_12bit(), dv_deep_color);
+                profile.hdmiFormat, wirePlan.fmtAttr, wirePlan.verified, dv_mode_is_ipt, dv_vp, dv_deep_color);
 
   aml_dv_set_sdr_source_max_nits(aml_dv_sdr_boost_param());
 
@@ -1614,47 +2498,20 @@ unsigned int aml_dv_on(unsigned int mode, bool force)
   unsigned int xbmc_dv_hdr10_for_dv_ll_inject_num = 0;
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_hdr10_for_dv_ll_inject_num", xbmc_dv_hdr10_for_dv_ll_inject_num);
 
-  bool dv_dolby_vsvdb_inject(settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_INJECT));
-  CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vsvdb_inject", dv_dolby_vsvdb_inject);
-  unsigned int xbmc_dv_vsvdb_inject_num = 0;
-  CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vsvdb_inject_num", xbmc_dv_vsvdb_inject_num);
-
-  // Compute payload purely read-only on the playback thread (no SetInt/SetString lock inversion).
-  const std::string dv_dolby_vsvdb_payload =
-      (dv_vp != 0) ? "27FE012E5699AA"
-                   : aml_compute_vsvdb_payload(dv_type, max_lum_nits_value, source_max_pq);
-  CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vsvdb_payload", dv_dolby_vsvdb_payload);
-
-  // setup display led or player led
-  CSysfsPath dolby_vision_flags{"/sys/module/amdolby_vision/parameters/dolby_vision_flags"};
-  CSysfsPath dolby_vision_ll_policy{"/sys/module/amdolby_vision/parameters/dolby_vision_ll_policy"};
-
-  if (dolby_vision_flags.Exists() && dolby_vision_ll_policy.Exists())
+  if (dv_vp != 0)
   {
-     // Display Led (DV-Std)
-    if (dv_type == DV_TYPE_DISPLAY_LED)
-    {
-      dolby_vision_flags.Set(dolby_vision_flags.Get<unsigned int>().value() & ~(FLAG_FORCE_RGB_OUTPUT));
-      dolby_vision_flags.Set(dolby_vision_flags.Get<unsigned int>().value() & ~(FLAG_FORCE_DOVI_LL));
-      dolby_vision_ll_policy.Set(DOLBY_VISION_LL_DISABLE);
-    }
-    // Player Led (DV-LL and HDR) or VS10 Only.
-    else
-    {
-      if ((dv_vp == 5) || (dv_vp == 7))
-      {
-        dolby_vision_flags.Set(dolby_vision_flags.Get<unsigned int>().value() | FLAG_FORCE_DOVI_LL);
-        dolby_vision_flags.Set(dolby_vision_flags.Get<unsigned int>().value() | FLAG_FORCE_RGB_OUTPUT);
-        dolby_vision_ll_policy.Set(DOLBY_VISION_LL_RGB444);
-      }
-      else
-      {
-        dolby_vision_flags.Set(dolby_vision_flags.Get<unsigned int>().value() & ~(FLAG_FORCE_RGB_OUTPUT));
-        dolby_vision_flags.Set(dolby_vision_flags.Get<unsigned int>().value() | FLAG_FORCE_DOVI_LL);
-        dolby_vision_ll_policy.Set(DOLBY_VISION_LL_YUV422);
-      }
-    }
+    aml_dv_write_vsvdb("27FE012E5699AA", settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_INJECT));
+    aml_dv_clear_color_profile();
   }
+  else
+  {
+    aml_apply_display_profile(profile, prim, mode, dv_type, source_max_pq);
+  }
+  if (mode != DOLBY_VISION_OUTPUT_MODE_SDR10 && !aml_dv_bdj_overlay_visible())
+    aml_dv_set_osd_max(aml_dv_osd_max_nits(mode));
+
+  // Apply LLDV/TV-Led tunnel policy BEFORE any HDMI wire write or modeset.
+  aml_apply_lldv_policy_regs(dv_type, dv_vp, wirePlan.useLldvRgb444);
 
   // switch mode to IPT Tunnel if IPT and type is DV_TYPE_DISPLAY_LED.
   if ((mode == DOLBY_VISION_OUTPUT_MODE_IPT) && (dv_type == DV_TYPE_DISPLAY_LED)) 
@@ -1669,22 +2526,38 @@ unsigned int aml_dv_on(unsigned int mode, bool force)
                         existing_mode == DOLBY_VISION_OUTPUT_MODE_IPT);
   const bool will_be_ipt = (mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL ||
                             mode == DOLBY_VISION_OUTPUT_MODE_IPT);
-  if (modeChange && !will_be_ipt && !wire_reloaded_by_set_cd_cs)
+
+  bool wire_reloaded_by_set_cd_cs = false;
+  if (!will_be_ipt)
   {
-    std::string fmt_attr;
+    wire_reloaded_by_set_cd_cs =
+        aml_kodi_set_cd_cs_impl(1, dv_type, dv_vp, mode, profile.hdmiFormat, &wirePlan);
+    if (modeChange && !wire_reloaded_by_set_cd_cs && !wirePlan.fmtAttr.empty())
     {
-      CAmlHdmiWireGuard wire(__FUNCTION__);
-      fmt_attr = compute_bandwidth_safe_fmt_attr(res);
-      CSysfsPath("/sys/class/amhdmitx/amhdmitx0/attr", fmt_attr);
+      {
+        CAmlHdmiWireGuard wire(__FUNCTION__);
+        CSysfsPath("/sys/class/amhdmitx/amhdmitx0/attr", wirePlan.fmtAttr);
+      }
+      logM(LOGDEBUG, "aml_dv_on - WirePlan fmt_attr pre-write before non-IPT mode change ({}): [{}]",
+           was_ipt ? "IPT-exit" : "non-IPT entry", wirePlan.fmtAttr);
     }
-    logM(LOGDEBUG, "aml_dv_on - bandwidth-safe wire fmt_attr pre-write before non-IPT mode change ({}): [{}]",
-         was_ipt ? "IPT-exit" : "non-IPT entry", fmt_attr);
+  }
+  else
+  {
+    // Publish DV 4:2:2 flag state now; wire attr+modeset follows VSIF emission below.
+    {
+      std::lock_guard<std::mutex> cdcs(s_cdCsStateMutex);
+      aml_linux_force_422 = wirePlan.force422;
+      s_activeDvHdmiFormat.store(wirePlan.activeHdmiFormat, std::memory_order_release);
+    }
+    CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_aml_linux_force_422", wirePlan.force422);
   }
 
   if (modeChange) CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_mode", mode);
   CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_policy", DOLBY_VISION_FORCE_OUTPUT_MODE);
   CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_enable", "Y");
 
+  bool deferDisplayRefresh = s_dvTargetModeFollows;
   if (modeChange)
   {
     aml_dv_toggle_frame(mode);
@@ -1702,7 +2575,6 @@ unsigned int aml_dv_on(unsigned int mode, bool force)
       // pending startup mode, so it cannot briefly choose an SDR target.
       if (!s_dvTargetModeFollows)
         aml_dv_trigger_update_resolution(StreamHdrType::HDR_TYPE_DOLBYVISION);
-      bool deferDisplayRefresh = s_dvTargetModeFollows;
       auto* window = dynamic_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem());
       if (!deferDisplayRefresh && window &&
           settings()->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) !=
@@ -1712,7 +2584,20 @@ unsigned int aml_dv_on(unsigned int mode, bool force)
       // Reloading the desktop here needlessly changes its HDR signaling first.
       if (!deferDisplayRefresh)
       {
+        if (!wirePlan.fmtAttr.empty())
+        {
+          CAmlHdmiWireGuard wire(__FUNCTION__);
+          CSysfsPath("/sys/class/amhdmitx/amhdmitx0/attr", wirePlan.fmtAttr);
+        }
         aml_dv_display_auto_now();
+        {
+          std::lock_guard<std::mutex> cdcs(s_cdCsStateMutex);
+          s_lastAppliedWireAttr = wirePlan.fmtAttr;
+        }
+        wire_reloaded_by_set_cd_cs = true;
+        // set_disp_mode_auto() resets HDMI TX InfoFrames; wait for amdolby_vision
+        // to re-emit the DV/LLDV VSIF packet onto the freshly reset wire.
+        aml_dv_toggle_frame(mode, true);
         // With automatic refresh switching disabled there is no target mode
         // to wait for. The current wire is ready, so reveal the GUI now.
         if (window)
@@ -1721,13 +2606,41 @@ unsigned int aml_dv_on(unsigned int mode, bool force)
       else
         logM(LOGDEBUG, "DV startup HDMI refresh deferred to target video mode");
     }
+    else if (was_ipt && !will_be_ipt && !wire_reloaded_by_set_cd_cs)
+    {
+      // Exiting DV IPT/STDV directly to HDR10 or SDR10: force hdmitx to re-apply
+      // the pre-written fmt_attr and non-DV EOTF cleanly.
+      aml_dv_display_auto_now();
+      {
+        std::lock_guard<std::mutex> cdcs(s_cdCsStateMutex);
+        s_lastAppliedWireAttr = wirePlan.fmtAttr;
+      }
+      wire_reloaded_by_set_cd_cs = true;
+      aml_dv_toggle_frame(mode, true);
+    }
+  }
+  else if (will_be_ipt)
+  {
+    // Same IPT mode without modeChange: still reconcile WirePlan attr if changed (e.g. LLDV 422 <-> RGB).
+    aml_dv_toggle_frame(mode, true);
+    if (aml_kodi_set_cd_cs_impl(1, dv_type, dv_vp, mode, profile.hdmiFormat, &wirePlan))
+    {
+      wire_reloaded_by_set_cd_cs = true;
+      aml_dv_toggle_frame(mode, true);
+    }
   }
 
-  if (!wire_reloaded_by_set_cd_cs &&
-      !(dv_type == DV_TYPE_DISPLAY_LED &&
-        (mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL ||
-         mode == DOLBY_VISION_OUTPUT_MODE_IPT)))
-    write_current_resolution_ini();
+  if (!wire_reloaded_by_set_cd_cs && !will_be_ipt && !wirePlan.fmtAttr.empty())
+  {
+    if (aml_apply_wire_attr_and_roundtrip(wirePlan.fmtAttr, __FUNCTION__))
+    {
+      {
+        std::lock_guard<std::mutex> cdcs(s_cdCsStateMutex);
+        s_lastAppliedWireAttr = wirePlan.fmtAttr;
+      }
+      aml_dv_toggle_frame(mode, true);
+    }
+  }
 
   const auto on_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now() - t_on_start).count();
@@ -1735,6 +2648,11 @@ unsigned int aml_dv_on(unsigned int mode, bool force)
        on_ms, aml_dv_output_mode_to_string(mode), static_cast<int>(dv_type),
        wire_reloaded_by_set_cd_cs, modeChange);
   return mode;
+}
+
+unsigned int aml_dv_on(unsigned int mode, bool force)
+{
+  return aml_dv_on_impl(mode, force, nullptr, nullptr, nullptr);
 }
 
 static void aml_dv_clear_stream_metadata()
@@ -1795,6 +2713,7 @@ void aml_dv_off(bool restoreFollows)
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vsvdb_inject_num", 0);
   // A zero-byte write never reaches the sysfs setter. A newline clears the payload.
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vsvdb_payload", '\n');
+  aml_dv_clear_color_profile();
   aml_dv_write_vsvdb_policy();
   aml_dv_clear_stream_metadata();
 
@@ -1826,9 +2745,16 @@ void aml_dv_off(bool restoreFollows)
   enum DV_TYPE dv_type(static_cast<DV_TYPE>(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE)));
   const bool was_ipt = (existing_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL ||
                         existing_mode == DOLBY_VISION_OUTPUT_MODE_IPT);
+  const bool had_hdmi_fmt_override =
+      (s_activeDvHdmiFormat.load(std::memory_order_relaxed) != AML_HDMI_FMT_AUTO);
   const bool restoreWillWrite =
-      restoreFollows && (aml_linux_force_422 || aml_hdr10plus_attr_override);
-  if (was_ipt && dv_type == DV_TYPE_DISPLAY_LED)
+      restoreFollows && (aml_linux_force_422 || aml_hdr10plus_attr_override || had_hdmi_fmt_override);
+  if (!restoreFollows && aml_kodi_restore_cd_cs())
+  {
+    write_current_resolution_ini();
+  }
+  else if (existing_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL ||
+           (was_ipt && dv_type == DV_TYPE_DISPLAY_LED))
   {
     if (!restoreWillWrite)
       write_current_resolution_ini();
@@ -1851,12 +2777,13 @@ static void aml_dv_open_impl(StreamHdrType hdrType,
                              unsigned int bitDepth,
                              AVColorPrimaries colorPrimaries,
                              bool swDecoded,
-                             bool allowDeferred)
+                             bool allowDeferred,
+                             const RESOLUTION_INFO* targetRes = nullptr,
+                             const std::string* targetMode = nullptr,
+                             const AmlDvRuntimePlan* precomputedPlan = nullptr)
 {
   if (allowDeferred)
-    s_dvPlaybackActive = true;
-
-  CDolbyVisionAML::ValidateOutputSettings();
+    CDolbyVisionAML::ValidateOutputSettings();
 
   CDVCoreGuard dvlock(__FUNCTION__);
   if (!dvlock.Owns())
@@ -1864,16 +2791,29 @@ static void aml_dv_open_impl(StreamHdrType hdrType,
     logM(LOGERROR, "aml_dv_open: skipped, the DV-core lock holder is stalled");
     return;
   }
+  if (allowDeferred)
+  {
+    s_pendingDeferredCloseGen.store(0, std::memory_order_release);
+    s_dvPlaybackSessionGen.fetch_add(1, std::memory_order_acq_rel);
+    s_dvPlaybackActive.store(true, std::memory_order_release);
+    if (aml_dv_is_desktop_preview_active())
+    {
+      aml_dv_clear_desktop_preview();
+      aml_dv_on_playback_started_during_preview();
+    }
+  }
   const auto t_open_start = std::chrono::steady_clock::now();
 
   s_currentColorPrimaries = colorPrimaries;
 
-  const unsigned int stream_vs10_mode = aml_vs10_by_hdrtype(hdrType, bitDepth);
+  const unsigned int stream_vs10_mode = precomputedPlan ? precomputedPlan->sourceOutputMode
+                                                       : aml_vs10_by_hdrtype(hdrType, bitDepth);
   if (stream_vs10_mode != DOLBY_VISION_OUTPUT_MODE_IPT &&
       stream_vs10_mode != DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)
     aml_dv_clear_stream_metadata();
 
-  aml_dv_refresh_vs10_converting(hdrType, bitDepth);
+  vs10_conversion.store(aml_vs10_output_converts_stream(hdrType, stream_vs10_mode),
+                        std::memory_order_relaxed);
 
   enum DV_MODE dv_mode(aml_dv_mode());
   const unsigned int live_mode = aml_dv_dolby_vision_mode();
@@ -1954,7 +2894,7 @@ static void aml_dv_open_impl(StreamHdrType hdrType,
     {
       if (dv_mode == DV_MODE_ON_DEMAND)
         aml_dv_reset_osd_max();
-      vs10_mode = aml_dv_on(vs10_mode);
+      vs10_mode = aml_dv_on_impl(vs10_mode, false, targetRes, targetMode, precomputedPlan);
       aml_apply_pq_input_state(hdrType, bitDepth, vs10_mode);
     }
     else if (aml_is_dv_enable() && vs10_mode == DOLBY_VISION_OUTPUT_MODE_BYPASS) // DV BYPASS, and it is on - then switch it off.
@@ -1992,7 +2932,56 @@ bool aml_dv_decoder_enabled()
          (aml_is_dv_enable() || (s_dvPlaybackActive && s_pendingDvOutput.has_value()));
 }
 
-bool aml_dv_apply_pending_output()
+static bool aml_dv_precheck_pending_output(const RESOLUTION_INFO& res,
+                                           const std::string& logicalTargetMode,
+                                           AmlDvRuntimePlan* outPlan = nullptr,
+                                           bool* outHasPending = nullptr)
+{
+  if (outHasPending)
+    *outHasPending = false;
+  CDVCoreGuard dvlock(__FUNCTION__);
+  if (!dvlock.Owns())
+    return false;
+  if (!s_pendingDvOutput || !s_dvPlaybackActive)
+    return true;
+
+  const auto pending = s_pendingDvOutput.value();
+  if (aml_dv_mode() == DV_MODE_OFF)
+    return true;
+
+  const unsigned int targetMode = aml_vs10_by_hdrtype(pending.hdrType, pending.bitDepth);
+  if (targetMode == DOLBY_VISION_OUTPUT_MODE_BYPASS)
+    return true;
+  if (targetMode == DOLBY_VISION_OUTPUT_MODE_SDR10 &&
+      pending.hdrType == StreamHdrType::HDR_TYPE_NONE &&
+      pending.colorPrimaries == AVCOL_PRI_BT2020)
+    return true;
+
+  const int sourceMaxPq =
+      static_cast<int>(CServiceBroker::GetDataCacheCore().GetVideoDoViStreamMetadata().source_max_pq);
+  const bool isDvSource = (pending.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION);
+  const bool isVs10Conversion = aml_vs10_output_converts_stream(pending.hdrType, targetMode);
+  const AmlDvRuntimePlan plan = aml_resolve_dv_runtime_plan(
+      targetMode, isDvSource, isVs10Conversion, sourceMaxPq, res, logicalTargetMode, true);
+  if (!plan.wirePlan.verified)
+  {
+    CLog::Log(LOGWARNING,
+              "aml_dv_precheck_pending_output: rejecting unverified pending DV wire plan before activation "
+              "(target={} dvMode={} dvType={} dvVp={} attr={} force422={})",
+              logicalTargetMode, plan.effectiveMode, static_cast<int>(plan.dvType), plan.dvVp,
+              plan.wirePlan.fmtAttr, plan.wirePlan.force422);
+    return false;
+  }
+  if (outPlan)
+    *outPlan = plan;
+  if (outHasPending)
+    *outHasPending = true;
+  return true;
+}
+
+static bool aml_dv_apply_pending_output_for_target(const RESOLUTION_INFO* targetRes,
+                                                   const std::string* targetMode,
+                                                   const AmlDvRuntimePlan* precomputedPlan)
 {
   CDVCoreGuard dvlock(__FUNCTION__);
   if (!dvlock.Owns() || !s_pendingDvOutput)
@@ -2009,15 +2998,43 @@ bool aml_dv_apply_pending_output()
     ~TargetModeScope() { s_dvTargetModeFollows = previous; }
   } targetModeScope;
   logM(LOGDEBUG, "DV startup output activation adjacent to target mode write");
-  aml_dv_open_impl(pending.hdrType, pending.bitDepth, pending.colorPrimaries, false, false);
-  return aml_is_dv_enable();
+  aml_dv_open_impl(pending.hdrType, pending.bitDepth, pending.colorPrimaries, false, false,
+                   targetRes, targetMode, precomputedPlan);
+  return aml_is_dv_enable() &&
+         (!precomputedPlan || aml_dv_dolby_vision_mode() == precomputedPlan->effectiveMode);
 }
 
-void aml_dv_close()
+bool aml_dv_apply_pending_output()
 {
-  s_dvPlaybackActive = false;
+  return aml_dv_apply_pending_output_for_target(nullptr, nullptr, nullptr);
+}
 
-  // Keep cancellation after the DV cleanup, including its early-return paths.
+static void aml_dv_close_impl(uint64_t closeGen)
+{
+  CDVCoreGuard dvlock(__FUNCTION__);
+  if (!dvlock.Owns())
+  {
+    // Do NOT clear s_dvPlaybackActive or cancel mode switch while DV-core lock is held by an
+    // active/stalled call; defer teardown keyed to this exact playback session generation.
+    s_pendingDeferredCloseGen.store(closeGen, std::memory_order_release);
+    logM(LOGERROR, "aml_dv_close: deferred for session gen={}, the DV-core lock holder is stalled",
+         closeGen);
+    return;
+  }
+
+  // Re-verify inside DV-core lock so a delayed/raced close can never tear down a newer session.
+  if (!s_dvPlaybackActive.load(std::memory_order_acquire) ||
+      s_dvPlaybackSessionGen.load(std::memory_order_acquire) != closeGen)
+  {
+    if (s_pendingDeferredCloseGen.load(std::memory_order_acquire) == closeGen)
+      s_pendingDeferredCloseGen.store(0, std::memory_order_release);
+    logM(LOGDEBUG, "aml_dv_close: skipping stale close for session gen={} (active={} curGen={})",
+         closeGen, s_dvPlaybackActive.load(std::memory_order_acquire),
+         s_dvPlaybackSessionGen.load(std::memory_order_acquire));
+    return;
+  }
+
+  // Keep cancellation inside DV-core lock and only for the validated session being closed.
   struct CancelPendingModeSwitch
   {
     ~CancelPendingModeSwitch()
@@ -2027,30 +3044,62 @@ void aml_dv_close()
     }
   } cancelPendingModeSwitch;
 
-  CDVCoreGuard dvlock(__FUNCTION__);
-  if (!dvlock.Owns())
-  {
-    logM(LOGERROR, "aml_dv_close: skipped, the DV-core lock holder is stalled");
-    return;
-  }
+  s_pendingDeferredCloseGen.store(0, std::memory_order_release);
+  s_dvPlaybackActive.store(false, std::memory_order_release);
+  s_dvPlaybackSessionGen.fetch_add(1, std::memory_order_acq_rel);
   const auto t_close_start = std::chrono::steady_clock::now();
   s_pendingDvOutput.reset();
 
   s_currentColorPrimaries = AVCOL_PRI_UNSPECIFIED;
 
   unsigned int existing_mode = aml_dv_dolby_vision_mode();
-  if ((aml_dv_mode() == DV_MODE_ON) && ((existing_mode == DOLBY_VISION_OUTPUT_MODE_IPT) || (existing_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)))
+  const unsigned int gui_output_mode = aml_dv_gui_output_mode();
+  const bool gui_wants_dv = (gui_output_mode == DOLBY_VISION_OUTPUT_MODE_IPT);
+  const bool gui_wants_engine = (gui_output_mode != DOLBY_VISION_OUTPUT_MODE_BYPASS);
+  const DV_TYPE target_gui_type = aml_dv_type();
+  const unsigned int expected_gui_mode =
+      (gui_wants_dv && target_gui_type == DV_TYPE_DISPLAY_LED)
+          ? DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL
+          : gui_output_mode;
+
+  bool gui_keep_ok = false;
+  if (aml_is_dv_enable() && aml_dv_active_video_processor_mode() == 0 && gui_wants_engine &&
+      existing_mode == expected_gui_mode)
   {
-    aml_apply_pq_input_state(StreamHdrType::HDR_TYPE_NONE, 0, DOLBY_VISION_OUTPUT_MODE_IPT);
-    aml_apply_pq_output_state(StreamHdrType::HDR_TYPE_NONE, 0, DOLBY_VISION_OUTPUT_MODE_IPT);
+    const auto desktopProfMode = aml_display_profile_mode(gui_output_mode, target_gui_type);
+    const auto desktopProf = aml_load_desktop_effective_display_profile(desktopProfMode);
+    const RESOLUTION_INFO curRes = CDisplaySettings::GetInstance().GetResolutionInfo(
+        CDisplaySettings::GetInstance().GetCurrentResolution());
+    const std::string curModeStr =
+        CSysfsPath("/sys/class/display/mode").GetOrDefault<std::string>();
+    const int curFrac = aml_has_frac_rate_policy()
+                            ? CSysfsPath("/sys/class/amhdmitx/amhdmitx0/frac_rate_policy")
+                                  .Get<int>()
+                                  .value_or(-1)
+                            : -1;
+    const auto plan = aml_resolve_hdmi_wire_plan(
+        curRes, curModeStr, gui_output_mode, target_gui_type, 0, desktopProf.hdmiFormat, false);
+    const AmlHdmiTxWireState liveTx = aml_read_hdmi_tx_wire_state();
+    gui_keep_ok = aml_tx_matches_wire_plan(liveTx, expected_gui_mode, plan, liveTx.edidGen,
+                                           curModeStr, curFrac);
+  }
+
+  if (gui_keep_ok)
+  {
+    aml_apply_pq_input_state(StreamHdrType::HDR_TYPE_NONE, 0, gui_output_mode);
+    aml_apply_pq_output_state(StreamHdrType::HDR_TYPE_NONE, 0, gui_output_mode);
+    aml_dv_set_osd_max(aml_dv_osd_max_nits(gui_output_mode));
     const auto close_ms_early = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t_close_start).count();
-    logM(LOGDEBUG, "aml_dv_close TIMING: total={}ms existing_mode={} dv_mode={} exit=DV_ON_IPT_keep",
-         close_ms_early, aml_dv_output_mode_to_string(existing_mode), static_cast<int>(aml_dv_mode()));
+    logM(LOGDEBUG, "aml_dv_close TIMING: total={}ms existing_mode={} gui_mode={} exit=GUI_keep",
+         close_ms_early, aml_dv_output_mode_to_string(existing_mode),
+         aml_dv_gui_mode_to_string(aml_dv_gui_mode()));
     return;
   }
 
-  if (s_dvDiscSession && aml_is_dv_enable() && (aml_dv_mode() == DV_MODE_ON_DEMAND) &&
+  const bool sink_supports_dv = aml_display_support_dv_std() || aml_display_support_dv_ll();
+  if (s_dvDiscSession && aml_is_dv_enable() && aml_dv_enabled() && !gui_wants_engine &&
+      sink_supports_dv &&
       ((existing_mode == DOLBY_VISION_OUTPUT_MODE_IPT) || (existing_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)))
   {
     aml_apply_pq_input_state(StreamHdrType::HDR_TYPE_NONE, 0, DOLBY_VISION_OUTPUT_MODE_IPT);
@@ -2058,40 +3107,85 @@ void aml_dv_close()
     aml_dv_reset_osd_max();
     const auto close_ms_keep = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t_close_start).count();
-    logM(LOGDEBUG, "aml_dv_close TIMING: total={}ms existing_mode={} dv_mode={} exit=disc_session_keep",
-         close_ms_keep, aml_dv_output_mode_to_string(existing_mode), static_cast<int>(aml_dv_mode()));
+    logM(LOGDEBUG, "aml_dv_close TIMING: total={}ms existing_mode={} gui_mode={} exit=disc_session_keep",
+         close_ms_keep, aml_dv_output_mode_to_string(existing_mode),
+         aml_dv_gui_mode_to_string(aml_dv_gui_mode()));
     return;
   }
 
-  if (aml_dv_mode() != DV_MODE_ON)
+  if (!gui_wants_engine)
     aml_apply_pq_input_state(StreamHdrType::HDR_TYPE_NONE, 0);
 
-  if (aml_is_dv_enable() && (aml_dv_mode() != DV_MODE_ON))
+  bool forceGuiRestart = false;
+  if (aml_is_dv_enable() && !gui_wants_engine)
     aml_dv_off(true);
+  else if (aml_is_dv_enable() && gui_wants_engine && !gui_keep_ok)
+  {
+    // Live TX or wire format does not match desktop target: force clean tear-down before restart.
+    aml_dv_off(false);
+    forceGuiRestart = true;
+  }
   else if (CServiceBroker::GetDataCacheCore().GetVideoHdrType() != StreamHdrType::HDR_TYPE_NONE &&
-           aml_dv_mode() != DV_MODE_ON)
+           !gui_wants_engine)
     CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_enable", "N");
 
-  if (aml_kodi_restore_cd_cs() && !aml_is_dv_enable())
+  if (aml_kodi_restore_cd_cs() && !aml_is_dv_enable() && !gui_wants_engine)
   {
     write_current_resolution_ini();
     logM(LOGINFO, "write_current_resolution_ini()");
   }
 
-  if (aml_dv_mode() != DV_MODE_ON)
+  if (!gui_wants_engine)
     aml_apply_pq_output_state(StreamHdrType::HDR_TYPE_NONE, 0);
 
-  aml_dv_start();
+  aml_dv_start(forceGuiRestart);
 
   const auto close_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now() - t_close_start).count();
-  logM(LOGDEBUG, "aml_dv_close TIMING: total={}ms existing_mode={} dv_mode={} dv_engaged_after={}",
-       close_ms, aml_dv_output_mode_to_string(existing_mode), static_cast<int>(aml_dv_mode()), aml_is_dv_enable());
+  logM(LOGDEBUG, "aml_dv_close TIMING: total={}ms existing_mode={} gui_mode={} dv_engaged_after={}",
+       close_ms, aml_dv_output_mode_to_string(existing_mode),
+       aml_dv_gui_mode_to_string(aml_dv_gui_mode()), aml_is_dv_enable());
+}
+
+void aml_dv_close()
+{
+  const uint64_t closeGen = s_dvPlaybackSessionGen.load(std::memory_order_acquire);
+  aml_dv_close_impl(closeGen);
 }
 
 bool aml_dv_playback_active()
 {
-  return s_dvPlaybackActive;
+  return s_dvPlaybackActive.load(std::memory_order_acquire);
+}
+
+uint64_t aml_dv_playback_session_generation()
+{
+  return s_dvPlaybackSessionGen.load(std::memory_order_acquire);
+}
+
+void aml_dv_process_deferred_close()
+{
+  const uint64_t pendingGen = s_pendingDeferredCloseGen.load(std::memory_order_acquire);
+  if (pendingGen == 0)
+    return;
+
+  CDVCoreGuard dvlock(__FUNCTION__, CDVCoreGuard::Acquire::TryOnce);
+  if (!dvlock.Owns())
+    return;
+
+  if (s_pendingDeferredCloseGen.load(std::memory_order_acquire) != pendingGen)
+    return;
+  if (s_dvPlaybackSessionGen.load(std::memory_order_acquire) == pendingGen &&
+      s_dvPlaybackActive.load(std::memory_order_acquire))
+  {
+    logM(LOGINFO, "aml_dv_process_deferred_close: completing deferred close for session gen={}",
+         pendingGen);
+    aml_dv_close_impl(pendingGen);
+  }
+  else
+  {
+    s_pendingDeferredCloseGen.store(0, std::memory_order_release);
+  }
 }
 
 void aml_dv_restore_gui_osd_max()
@@ -2142,6 +3236,37 @@ void aml_dv_set_sdr_source_max_nits(int value)
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_sdr_src_max_nits", value);
 }
 
+void aml_dv_push_hdr10_dynamic_l1()
+{
+  CSysfsPath l1Mode{"/sys/module/amdolby_vision/parameters/xbmc_dv_hdr10_l1_mode"};
+  if (!l1Mode.Exists())
+    return;
+
+  const auto s = settings();
+  if (!s)
+    return;
+
+  const bool enabled = s->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10_DYNAMIC_L1);
+  const bool dvEnabled = aml_dv_enabled();
+  const int dvVp = s->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR);
+  const bool active = enabled && dvEnabled && dvVp == 0;
+
+  l1Mode.Set(active ? 1 : 0);
+}
+
+void aml_dv_push_osd_srgb()
+{
+  CSysfsPath osdSrgb{"/sys/module/amdolby_vision/parameters/xbmc_osd_g2l_srgb"};
+  if (!osdSrgb.Exists())
+    return;
+
+  const auto s = settings();
+  if (!s)
+    return;
+
+  osdSrgb.Set(s->GetBool(CSettings::SETTING_VIDEOSCREEN_GUISRGBTRANSFER) ? 1 : 0);
+}
+
 bool aml_is_dv_enable()
 {
   CSysfsPath dolby_vision_enable{"/sys/module/amdolby_vision/parameters/dolby_vision_enable"};
@@ -2190,6 +3315,7 @@ void aml_dv_display_trigger()
 
 void aml_dv_display_trigger_tick()
 {
+  aml_dv_process_deferred_close();
   if (!s_dvTriggerPending.load(std::memory_order_relaxed))
     return;
 
@@ -2235,12 +3361,11 @@ void aml_dv_display_auto_now()
   if (attr.Exists()) attr.Set("now");
 }
 
-void aml_dv_start()
+void aml_dv_start(bool force)
 {
-  if (aml_dv_mode() != DV_MODE_ON)
+  const unsigned int mode = aml_dv_gui_output_mode();
+  if (mode == DOLBY_VISION_OUTPUT_MODE_BYPASS)
     return;
-
-  CDolbyVisionAML::ValidateOutputSettings();
 
   CDVCoreGuard dvlock(__FUNCTION__);
   if (!dvlock.Owns())
@@ -2248,13 +3373,70 @@ void aml_dv_start()
     logM(LOGERROR, "aml_dv_start: skipped, the DV-core lock holder is stalled");
     return;
   }
-  aml_dv_reset_osd_max();
-  const unsigned int mode = aml_dv_type() == DV_TYPE_VS10_ONLY
-                                ? DOLBY_VISION_OUTPUT_MODE_SDR10
-                                : DOLBY_VISION_OUTPUT_MODE_IPT;
+  aml_dv_set_osd_max(aml_dv_osd_max_nits(mode));
   aml_apply_pq_input_state(StreamHdrType::HDR_TYPE_NONE, 0, mode);
-  aml_dv_on(mode);
+  aml_dv_on(mode, force);
   aml_apply_pq_output_state(StreamHdrType::HDR_TYPE_NONE, 0, mode);
+}
+
+void aml_dv_apply_desktop_bypass()
+{
+  CDVCoreGuard dvlock(__FUNCTION__);
+  if (!dvlock.Owns())
+  {
+    logM(LOGERROR, "aml_dv_apply_desktop_bypass: skipped, the DV-core lock holder is stalled");
+    return;
+  }
+  const uint64_t sessionGen = s_dvPlaybackSessionGen.load(std::memory_order_acquire);
+  if (s_dvPlaybackActive.load(std::memory_order_acquire))
+  {
+    aml_dv_mark_deferred_desktop_reconcile();
+    return;
+  }
+  (void)sessionGen;
+
+  // Dedicated desktop-only bypass path: never clears s_dvPlaybackActive or pending playback output.
+  aml_apply_pq_input_state(StreamHdrType::HDR_TYPE_NONE, 0);
+  const bool wasDvEnabled = aml_is_dv_enable();
+  if (wasDvEnabled)
+    aml_dv_off(true);
+  if ((aml_kodi_restore_cd_cs() || wasDvEnabled) && !aml_is_dv_enable())
+    write_current_resolution_ini();
+  aml_apply_pq_output_state(StreamHdrType::HDR_TYPE_NONE, 0);
+}
+
+bool aml_dv_apply_desktop_start(bool force)
+{
+  CDVCoreGuard dvlock(__FUNCTION__);
+  if (!dvlock.Owns())
+  {
+    logM(LOGERROR, "aml_dv_apply_desktop_start: skipped, the DV-core lock holder is stalled");
+    return false;
+  }
+  if (s_dvPlaybackActive.load(std::memory_order_acquire))
+  {
+    aml_dv_mark_deferred_desktop_reconcile();
+    return false;
+  }
+
+  const unsigned int target = aml_dv_gui_output_mode();
+  if (target == DOLBY_VISION_OUTPUT_MODE_BYPASS)
+  {
+    aml_dv_apply_desktop_bypass();
+    return true;
+  }
+
+  const unsigned int current =
+      aml_is_dv_enable() ? aml_dv_dolby_vision_mode() : DOLBY_VISION_OUTPUT_MODE_BYPASS;
+  const auto type = aml_dv_type();
+  const unsigned int expected =
+      (target == DOLBY_VISION_OUTPUT_MODE_IPT && type == DV_TYPE_DISPLAY_LED)
+          ? DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL
+          : target;
+  if (aml_is_dv_enable() && (force || current != expected))
+    aml_dv_off(false);
+  aml_dv_start(force);
+  return true;
 }
 
 void aml_dv_set_subtitles(bool visible)
@@ -2301,13 +3483,57 @@ void aml_dv_set_xbmc_osd(bool osd_active)
   CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_xbmc_osd", osd_active);
 }
 
+bool aml_dv_enabled()
+{
+  if (const auto preview = aml_dv_get_desktop_preview())
+    return preview->enabled;
+  return settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_ENABLED);
+}
+
+enum DV_GUI_MODE aml_dv_gui_mode()
+{
+  if (!aml_dv_enabled())
+    return DV_GUI_SDR;
+  const auto preview = aml_dv_get_desktop_preview();
+  const int cfgVp = preview ? preview->vp
+                            : settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR);
+  if (cfgVp != 0)
+    return DV_GUI_SDR;
+  const int raw = preview ? preview->guiMode
+                          : settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_GUI_MODE);
+  return static_cast<DV_GUI_MODE>(std::clamp(raw, 0, static_cast<int>(DV_GUI_DV)));
+}
+
+unsigned int aml_dv_gui_output_mode()
+{
+  switch (aml_dv_gui_mode())
+  {
+    case DV_GUI_HDR10:
+      return aml_display_support_hdr_pq() ? DOLBY_VISION_OUTPUT_MODE_HDR10
+                                          : DOLBY_VISION_OUTPUT_MODE_BYPASS;
+    case DV_GUI_DV:
+      return (aml_display_support_dv_std() || aml_display_support_dv_ll())
+                 ? DOLBY_VISION_OUTPUT_MODE_IPT
+                 : DOLBY_VISION_OUTPUT_MODE_BYPASS;
+    case DV_GUI_SDR:
+    default:
+      return DOLBY_VISION_OUTPUT_MODE_BYPASS;
+  }
+}
+
 enum DV_MODE aml_dv_mode()
 {
-  return static_cast<DV_MODE>(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_MODE));
+  if (!aml_dv_enabled())
+    return DV_MODE_OFF;
+  if (aml_dv_gui_output_mode() != DOLBY_VISION_OUTPUT_MODE_BYPASS)
+    return DV_MODE_ON;
+  return DV_MODE_ON_DEMAND;
 }
 
 enum DV_TYPE aml_dv_type()
 {
+  if (const auto preview = aml_dv_get_desktop_preview())
+    return static_cast<DV_TYPE>(preview->type);
   return static_cast<DV_TYPE>(settings()->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE));
 }
 
@@ -2321,30 +3547,23 @@ static bool aml_display_edid_ready()
 
 unsigned int aml_vs10_by_setting(const std::string setting)
 {
-  const enum DV_TYPE dv_type = aml_dv_type();
   const bool isSdrSetting =
       (setting == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR8 ||
        setting == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR10);
 
-  // VS10 Only forces SDR for HDR/DV sources without changing the saved mapping.
-  if (dv_type == DV_TYPE_VS10_ONLY && !isSdrSetting)
-    return DOLBY_VISION_OUTPUT_MODE_SDR10;
-
   const unsigned int mode = static_cast<unsigned int>(settings()->GetInt(setting));
   if (mode == DOLBY_VISION_OUTPUT_MODE_IPT || mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)
   {
-    if (dv_type == DV_TYPE_VS10_ONLY)
-      return isSdrSetting ? DOLBY_VISION_OUTPUT_MODE_BYPASS : DOLBY_VISION_OUTPUT_MODE_SDR10;
-
     if (aml_display_edid_ready())
     {
-      const bool iptSupported =
-          (dv_type == DV_TYPE_DISPLAY_LED && aml_display_support_dv_std()) ||
-          (dv_type == DV_TYPE_PLAYER_LED_LLDV && aml_display_support_dv_ll()) ||
-          ((dv_type == DV_TYPE_PLAYER_LED_HDR || dv_type == DV_TYPE_PLAYER_LED_HDR2) &&
-           aml_display_support_hdr_pq());
-      if (!iptSupported)
-        return isSdrSetting ? DOLBY_VISION_OUTPUT_MODE_BYPASS : DOLBY_VISION_OUTPUT_MODE_SDR10;
+      const bool dvSupported = aml_display_support_dv_std() || aml_display_support_dv_ll();
+      if (!dvSupported)
+      {
+        if (isSdrSetting)
+          return DOLBY_VISION_OUTPUT_MODE_BYPASS;
+        return aml_display_support_hdr_pq() ? DOLBY_VISION_OUTPUT_MODE_HDR10
+                                            : DOLBY_VISION_OUTPUT_MODE_SDR10;
+      }
     }
   }
   else if (mode == DOLBY_VISION_OUTPUT_MODE_HDR10 && aml_display_edid_ready() &&
@@ -2928,20 +4147,26 @@ bool aml_get_native_resolution(RESOLUTION_INFO &res)
   return result;
 }
 
-bool aml_set_native_resolution(const RESOLUTION_INFO &res, std::string framebuffer_name,
-  const int stereo_mode, bool force_mode_switch)
-{
-  bool result = false;
+static bool aml_set_display_resolution_impl(const RESOLUTION_INFO& res,
+                                            const std::string& framebufferName,
+                                            bool forceModeSwitch,
+                                            std::optional<int> stereoMode,
+                                            bool applyPendingOutput);
 
-  aml_handle_display_stereo_mode(stereo_mode);
-  result = aml_set_display_resolution(res, framebuffer_name, force_mode_switch);
+bool aml_set_native_resolution(const RESOLUTION_INFO& res,
+                               std::string framebuffer_name,
+                               int stereo_mode,
+                               bool force_mode_switch,
+                               bool apply_pending_output)
+{
+  if (!aml_set_display_resolution_impl(res, framebuffer_name, force_mode_switch, stereo_mode,
+                                       apply_pending_output))
+    return false;
   if (stereo_mode != RENDER_STEREO_MODE_OFF)
     CSysfsPath("/sys/class/amhdmitx/amhdmitx0/phy", 1);
 
-
   aml_handle_scale(res);
-
-  return result;
+  return true;
 }
 
 bool aml_probe_resolutions(std::vector<RESOLUTION_INFO> &resolutions)
@@ -3033,8 +4258,108 @@ bool aml_probe_resolutions(std::vector<RESOLUTION_INFO> &resolutions)
   return resolutions.size() > 0;
 }
 
-bool aml_set_display_resolution(const RESOLUTION_INFO &res, std::string framebuffer_name,
-  bool force_mode_switch)
+static unsigned int aml_active_vp_for_timing(const RESOLUTION_INFO& res, const std::string& mode)
+{
+  const unsigned int vp = aml_dv_active_video_processor_mode();
+  if (vp < 4 || vp > 7)
+    return vp;
+
+  // VP6/7 are the bandwidth-limited variants of VP4/5 at 4K50/60.
+  return (aml_mode_is_4k_50_60(res, mode) ? 6u : 4u) + (vp & 1u);
+}
+
+bool aml_can_set_display_resolution(const RESOLUTION_INFO& res, bool force_mode_switch)
+{
+  std::string mode = res.strId;
+  const std::vector<std::string> parts = StringUtils::Split(mode, ' ');
+  if (parts.size() > 1)
+    mode = parts[0];
+  const std::string logical_target_mode = mode;
+
+  bool hasPendingPlan = false;
+  if (!aml_dv_precheck_pending_output(res, logical_target_mode, nullptr, &hasPendingPlan))
+    return false;
+  if (hasPendingPlan)
+    return true;
+
+  if (!aml_is_dv_enable())
+    return true;
+
+  CSysfsPath display_mode{"/sys/class/display/mode"};
+  if (!display_mode.Exists())
+    return true;
+  const std::string cur_mode = display_mode.Get<std::string>().value_or("");
+  CSysfsPath amhdmitx0_custom_mode{"/sys/class/amhdmitx/amhdmitx0/custom_mode"};
+  const std::string custom_mode =
+      amhdmitx0_custom_mode.Exists() ? amhdmitx0_custom_mode.Get<std::string>().value_or("") : "";
+  if (custom_mode == mode)
+    mode = "custombuilt";
+
+  bool frac_rate_will_switch = false;
+  const int fractional_rate = (res.fRefreshRate == floor(res.fRefreshRate)) ? 0 : 1;
+  if (aml_has_frac_rate_policy())
+  {
+    int cur_fractional_rate = fractional_rate;
+    CSysfsPath amhdmitx0_frac_rate_policy{"/sys/class/amhdmitx/amhdmitx0/frac_rate_policy"};
+    if (amhdmitx0_frac_rate_policy.Exists())
+      cur_fractional_rate = amhdmitx0_frac_rate_policy.Get<int>().value_or(fractional_rate);
+    frac_rate_will_switch = ((cur_fractional_rate != fractional_rate) || force_mode_switch);
+  }
+
+  const bool will_set_mode = (cur_mode != mode || frac_rate_will_switch);
+  if (!will_set_mode)
+    return true;
+
+  const unsigned int dv_wire_vp = aml_active_vp_for_timing(res, logical_target_mode);
+  const unsigned int dv_wire_mode = aml_dv_dolby_vision_mode();
+  DV_TYPE dv_wire_type = aml_dv_type();
+  if (dv_wire_vp > 2)
+    dv_wire_type = DV_TYPE_PLAYER_LED_LLDV;
+  else if (dv_wire_vp == 1)
+    dv_wire_type = DV_TYPE_PLAYER_LED_HDR;
+  else if (dv_wire_vp == 2)
+    dv_wire_type = DV_TYPE_PLAYER_LED_HDR2;
+  const auto profMode = aml_display_profile_mode(dv_wire_mode, dv_wire_type);
+  const auto prof = aml_dv_playback_active()
+                        ? aml_load_display_profile(profMode)
+                        : aml_load_desktop_effective_display_profile(profMode);
+  const AmlHdmiWirePlan plan = aml_resolve_hdmi_wire_plan(
+      res, logical_target_mode, dv_wire_mode, dv_wire_type, dv_wire_vp, prof.hdmiFormat, false);
+  if (!plan.verified)
+  {
+    CLog::Log(LOGWARNING,
+              "aml_can_set_display_resolution: rejecting unverified DV wire plan before EGL/HW teardown "
+              "(target={} dvMode={} dvType={} dvVp={} attr={} force422={})",
+              logical_target_mode, dv_wire_mode, static_cast<int>(dv_wire_type), dv_wire_vp,
+              plan.fmtAttr, plan.force422);
+    return false;
+  }
+  return true;
+}
+
+template<typename T>
+static bool aml_write_hdmi_setting(const char* path, const T& value)
+{
+  std::ofstream output(path);
+  output << value;
+  output.close();
+  if (!output)
+    CLog::Log(LOGERROR, "Failed to write HDMI setting {}", path);
+  return static_cast<bool>(output);
+}
+
+bool aml_set_display_resolution(const RESOLUTION_INFO& res, std::string framebuffer_name,
+                                bool force_mode_switch)
+{
+  return aml_set_display_resolution_impl(res, framebuffer_name, force_mode_switch, std::nullopt,
+                                         true);
+}
+
+static bool aml_set_display_resolution_impl(const RESOLUTION_INFO& res,
+                                            const std::string& framebufferName,
+                                            bool force_mode_switch,
+                                            std::optional<int> stereoMode,
+                                            bool applyPendingOutput)
 {
   const auto t_setdr_start = std::chrono::steady_clock::now();
 
@@ -3061,29 +4386,48 @@ bool aml_set_display_resolution(const RESOLUTION_INFO &res, std::string framebuf
   else
     CLog::Log(LOGDEBUG, "{}: try to set mode: {}", __FUNCTION__, mode.c_str());
 
-  // Keep DV packet activation adjacent to the actual HDMI target write, after
-  // EGL/window preparation. Apply it before taking the HDMI lock: DV setup
-  // takes the DV-core lock and then the HDMI lock in that order.
-  aml_dv_apply_pending_output();
+  const std::string logical_target_mode = mode;
+
+  // Pre-validate pending DV output against the target timing BEFORE activating DV hardware,
+  // and carry that exact target-timing plan into both activation and modeset.
+  // Keep pending playback identity and activation stable across HDMI modeset.
+  CDVCoreGuard dvlock(__FUNCTION__);
+  if (!dvlock.Owns())
+    return false;
   CAmlHdmiWireGuard wire(__FUNCTION__);
+  if (!wire.Serialised())
+    return false;
+
+  AmlDvRuntimePlan pendingPlan;
+  bool hasPendingPlan = false;
+  if (applyPendingOutput)
+  {
+    if (!aml_dv_precheck_pending_output(res, logical_target_mode, &pendingPlan, &hasPendingPlan))
+      return false;
+    if (!aml_dv_apply_pending_output_for_target(&res, &logical_target_mode,
+                                               hasPendingPlan ? &pendingPlan : nullptr) &&
+        hasPendingPlan)
+      return false;
+  }
 
   CSysfsPath display_mode{"/sys/class/display/mode"};
   if (display_mode.Exists())
-    cur_mode = display_mode.Get<std::string>().value();
+    cur_mode = display_mode.Get<std::string>().value_or("");
   pre_mode = cur_mode;
 
   CSysfsPath amhdmitx0_custom_mode{"/sys/class/amhdmitx/amhdmitx0/custom_mode"};
   if (amhdmitx0_custom_mode.Exists())
-    custom_mode = amhdmitx0_custom_mode.Get<std::string>().value();
+    custom_mode = amhdmitx0_custom_mode.Get<std::string>().value_or("");
 
   if (custom_mode == mode)
   {
     mode = "custombuilt";
   }
 
+  bool frac_rate_will_switch = false;
+  int fractional_rate = (res.fRefreshRate == floor(res.fRefreshRate)) ? 0 : 1;
   if (aml_has_frac_rate_policy())
   {
-    int fractional_rate = (res.fRefreshRate == floor(res.fRefreshRate)) ? 0 : 1;
     int cur_fractional_rate = fractional_rate;
     CSysfsPath amhdmitx0_frac_rate_policy{"/sys/class/amhdmitx/amhdmitx0/frac_rate_policy"};
     if (amhdmitx0_frac_rate_policy.Exists())
@@ -3092,20 +4436,96 @@ bool aml_set_display_resolution(const RESOLUTION_INFO &res, std::string framebuf
       if (cur.has_value())
         cur_fractional_rate = cur.value();
     }
+    frac_rate_will_switch = ((cur_fractional_rate != fractional_rate) || force_mode_switch);
+  }
 
-    if ((cur_fractional_rate != fractional_rate) || force_mode_switch)
+  const bool will_set_mode = display_mode.Exists() && (cur_mode != mode || frac_rate_will_switch);
+  bool prepared_dv_wire_plan = false;
+  AmlHdmiWirePlan dv_wire_plan;
+  unsigned int dv_wire_mode = DOLBY_VISION_OUTPUT_MODE_BYPASS;
+  DV_TYPE dv_wire_type = DV_TYPE_DISPLAY_LED;
+  const unsigned int dv_wire_vp =
+      hasPendingPlan ? pendingPlan.dvVp : aml_active_vp_for_timing(res, logical_target_mode);
+  if (will_set_mode && aml_is_dv_enable())
+  {
+    if (hasPendingPlan)
     {
-      cur_mode = "null";
-      if (display_mode.Exists())
-      {
-        CAmlDvWireStep step("mode_null");
-        display_mode.Set(cur_mode);
-      }
-      if (amhdmitx0_frac_rate_policy.Exists())
-      {
-        CAmlDvWireStep step("frac_rate");
-        amhdmitx0_frac_rate_policy.Set(fractional_rate);
-      }
+      dv_wire_mode = pendingPlan.effectiveMode;
+      dv_wire_type = pendingPlan.dvType;
+      dv_wire_plan = pendingPlan.wirePlan;
+    }
+    else
+    {
+      dv_wire_mode = aml_dv_dolby_vision_mode();
+      dv_wire_type = aml_dv_type();
+      if (dv_wire_vp > 2)
+        dv_wire_type = DV_TYPE_PLAYER_LED_LLDV;
+      else if (dv_wire_vp == 1)
+        dv_wire_type = DV_TYPE_PLAYER_LED_HDR;
+      else if (dv_wire_vp == 2)
+        dv_wire_type = DV_TYPE_PLAYER_LED_HDR2;
+      const auto profMode = aml_display_profile_mode(dv_wire_mode, dv_wire_type);
+      const auto prof = aml_dv_playback_active()
+                            ? aml_load_display_profile(profMode)
+                            : aml_load_desktop_effective_display_profile(profMode);
+      dv_wire_plan = aml_resolve_hdmi_wire_plan(
+          res, logical_target_mode, dv_wire_mode, dv_wire_type, dv_wire_vp, prof.hdmiFormat, false);
+    }
+    if (!dv_wire_plan.verified)
+    {
+      CLog::Log(LOGWARNING,
+                "aml_set_display_resolution: rejecting unverified DV wire plan before hardware write "
+                "(target={} dvMode={} dvType={} dvVp={} attr={} force422={})",
+                logical_target_mode, dv_wire_mode, static_cast<int>(dv_wire_type), dv_wire_vp,
+                dv_wire_plan.fmtAttr, dv_wire_plan.force422);
+      return false;
+    }
+    prepared_dv_wire_plan = true;
+  }
+
+  if (stereoMode)
+    aml_handle_display_stereo_mode(*stereoMode);
+
+  if (prepared_dv_wire_plan)
+  {
+    if (dv_wire_vp != aml_dv_active_video_processor_mode())
+    {
+      if (!aml_write_hdmi_setting("/sys/module/amdolby_vision/parameters/xbmc_dv_vp", dv_wire_vp))
+        return false;
+      s_activeDvVpMode.store(dv_wire_vp, std::memory_order_release);
+    }
+    aml_apply_lldv_policy_regs(dv_wire_type, dv_wire_vp, dv_wire_plan.useLldvRgb444);
+    {
+      std::lock_guard<std::mutex> cdcs(s_cdCsStateMutex);
+      aml_linux_force_422 = dv_wire_plan.force422;
+      s_activeDvHdmiFormat.store(dv_wire_plan.activeHdmiFormat, std::memory_order_release);
+      s_lastAppliedWireAttr = dv_wire_plan.fmtAttr;
+    }
+    CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_aml_linux_force_422", dv_wire_plan.force422);
+    CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_deep_color", dv_wire_plan.coreDeepColor12);
+    // Sync DV/LLDV VSIF tunnel mode BEFORE display_mode.Set("null"/mode) while VOUT vsync is active,
+    // so hdmitx selects colourspace/colourdepth for the new VIC using the updated tunnel policy.
+    if ((dv_wire_mode == DOLBY_VISION_OUTPUT_MODE_IPT ||
+         dv_wire_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL) &&
+        cur_mode != "null" && !cur_mode.empty())
+      aml_dv_toggle_frame(dv_wire_mode, true);
+  }
+
+  if (aml_has_frac_rate_policy() && frac_rate_will_switch)
+  {
+    CSysfsPath amhdmitx0_frac_rate_policy{"/sys/class/amhdmitx/amhdmitx0/frac_rate_policy"};
+    cur_mode = "null";
+    if (display_mode.Exists())
+    {
+      CAmlDvWireStep step("mode_null");
+      if (!aml_write_hdmi_setting("/sys/class/display/mode", cur_mode))
+        return false;
+    }
+    if (amhdmitx0_frac_rate_policy.Exists())
+    {
+      CAmlDvWireStep step("frac_rate");
+      if (!aml_write_hdmi_setting("/sys/class/amhdmitx/amhdmitx0/frac_rate_policy", fractional_rate))
+        return false;
     }
   }
 
@@ -3113,20 +4533,44 @@ bool aml_set_display_resolution(const RESOLUTION_INFO &res, std::string framebuf
   {
     if (display_mode.Exists())
     {
-      if (!aml_dv_eotf_override_active())
+      if (prepared_dv_wire_plan)
       {
-        CSysfsPath attr_path{"/sys/class/amhdmitx/amhdmitx0/attr"};
-        const std::string fmt_attr = compute_bandwidth_safe_fmt_attr(res, mode);
+        if (!aml_dv_eotf_override_active() || dv_wire_plan.useLldvRgb444 ||
+            (dv_wire_mode == DOLBY_VISION_OUTPUT_MODE_IPT && dv_wire_type == DV_TYPE_PLAYER_LED_LLDV))
+        {
+          CAmlDvWireStep step("attr_pre");
+          if (!aml_write_hdmi_setting("/sys/class/amhdmitx/amhdmitx0/attr", dv_wire_plan.fmtAttr))
+            return false;
+        }
+      }
+      else if (!aml_dv_eotf_override_active())
+      {
+        const std::string fmt_attr = compute_bandwidth_safe_fmt_attr(res, logical_target_mode);
         CAmlDvWireStep step("attr_pre");
-        attr_path.Set(fmt_attr);
+        if (CSysfsPath("/sys/class/amhdmitx/amhdmitx0/attr").Exists() &&
+            !aml_write_hdmi_setting("/sys/class/amhdmitx/amhdmitx0/attr", fmt_attr))
+          return false;
       }
       const auto t_dm_start = std::chrono::steady_clock::now();
       {
         CAmlDvWireStep step("mode_target");
-        display_mode.Set(mode);
+        if (!aml_write_hdmi_setting("/sys/class/display/mode", mode) ||
+            display_mode.Get<std::string>().value_or("") != mode)
+        {
+          CLog::Log(LOGERROR, "Display did not apply mode {}", mode);
+          return false;
+        }
       }
       const auto dm_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now() - t_dm_start).count();
+      if (prepared_dv_wire_plan && mode != "null" && !mode.empty() &&
+          (dv_wire_mode == DOLBY_VISION_OUTPUT_MODE_IPT ||
+           dv_wire_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL ||
+           dv_wire_mode == DOLBY_VISION_OUTPUT_MODE_HDR10))
+      {
+        // Re-emit DV VSIF / HDR InfoFrame onto the newly switched VIC.
+        aml_dv_toggle_frame(dv_wire_mode, true);
+      }
       logM(LOGDEBUG, "aml_set_display_resolution - display_mode.Set({}) took {}ms (cur_mode_was={})",
            mode, dm_ms, pre_mode);
     }
@@ -3138,7 +4582,7 @@ bool aml_set_display_resolution(const RESOLUTION_INFO &res, std::string framebuf
     s_lastDisplayMode = mode;
   }
 
-  aml_set_framebuffer_resolution(res, framebuffer_name);
+  aml_set_framebuffer_resolution(res, framebufferName);
 
   const auto setdr_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now() - t_setdr_start).count();
@@ -3487,6 +4931,55 @@ void aml_dv_notify_display_caps_changed()
   s_dvDisplayCapsGen.fetch_add(1, std::memory_order_release);
 }
 
+unsigned int aml_dv_edid_generation()
+{
+  return s_displayEdidGen.load(std::memory_order_acquire);
+}
+
+bool aml_dv_refresh_edid_generation()
+{
+  auto readSysfs = [](const char* path) -> std::string
+  {
+    CSysfsPath p{path};
+    if (!p.Exists())
+      return {};
+    std::string v = p.Get<std::string>().value_or("");
+    StringUtils::Trim(v);
+    return v;
+  };
+  std::string sig;
+  sig.reserve(512);
+  sig += readSysfs("/sys/class/amhdmitx/amhdmitx0/hpd_state");
+  sig += '\n';
+  sig += readSysfs("/sys/class/amhdmitx/amhdmitx0/edid_parsing");
+  sig += '\n';
+  sig += readSysfs("/sys/devices/virtual/amhdmitx/amhdmitx0/dv_cap");
+  sig += '\n';
+  sig += readSysfs("/sys/class/amhdmitx/amhdmitx0/hdr_cap");
+  sig += '\n';
+  sig += readSysfs("/sys/class/amhdmitx/amhdmitx0/disp_cap");
+  sig += '\n';
+  sig += readSysfs("/sys/class/amhdmitx/amhdmitx0/dc_cap");
+  sig += '\n';
+  sig += readSysfs("/sys/class/amhdmitx/amhdmitx0/rawedid");
+
+  std::lock_guard<std::mutex> lk(s_edidSigMutex);
+  if (!s_edidSigInitialized)
+  {
+    s_lastEdidSignature = std::move(sig);
+    s_edidSigInitialized = true;
+    return false;
+  }
+  if (sig != s_lastEdidSignature)
+  {
+    s_lastEdidSignature = std::move(sig);
+    s_displayEdidGen.fetch_add(1, std::memory_order_acq_rel);
+    s_dvDisplayCapsGen.fetch_add(1, std::memory_order_release);
+    return true;
+  }
+  return false;
+}
+
 void aml_dv_send_md_levels() {
   DOVIStreamMetadata dovi_stream_metadata;
   dovi_stream_metadata = CServiceBroker::GetDataCacheCore().GetVideoDoViStreamMetadata();
@@ -3782,6 +5275,282 @@ bool aml_ensure_display_vsvdb_primaries(AmlDvCapSnapshot& out)
       return true;
   }
   return aml_fill_vsvdb_primaries_from_edid(out);
+}
+
+namespace
+{
+double aml_pq12_to_nits(double pq12)
+{
+  if (pq12 <= 0.0)
+    return 0.0;
+  constexpr double m1 = 2610.0 / 16384.0;
+  constexpr double m2 = 2523.0 / 4096.0 * 128.0;
+  constexpr double c1 = 3424.0 / 4096.0;
+  constexpr double c2 = 2413.0 / 4096.0 * 32.0;
+  constexpr double c3 = 2392.0 / 4096.0 * 32.0;
+  const double v = std::clamp(pq12 / 4095.0, 0.0, 1.0);
+  const double p = std::pow(v, 1.0 / m2);
+  const double num = std::max(p - c1, 0.0);
+  const double den = c2 - c3 * p;
+  if (den <= 0.0)
+    return 10000.0;
+  return 10000.0 * std::pow(num / den, 1.0 / m1);
+}
+} // namespace
+
+bool aml_read_display_edid_info(AmlDisplayEdidInfo& out)
+{
+  out = {};
+  bool any = false;
+
+  AmlDvCapSnapshot dv;
+  if (aml_read_dv_cap(dv))
+  {
+    any = true;
+    out.hasDv = true;
+    out.dvVer = dv.dv_ver;
+    out.dvPrimaries = {
+        dv.dv_rx / 256.0, dv.dv_ry / 256.0,
+        dv.dv_gx / 256.0, dv.dv_gy / 256.0,
+        dv.dv_bx / 256.0, dv.dv_by / 256.0,
+    };
+
+    // Match standard presets against 8-bit VSVDB codes.
+    auto matchesCodes = [&](int gx, int gy, int bx, int by, int rx, int ry) {
+      return dv.dv_gx == gx && dv.dv_gy == gy && dv.dv_bx == bx &&
+             dv.dv_by == by && dv.dv_rx == rx && dv.dv_ry == ry;
+    };
+    if (matchesCodes(43, 204, 33, 11, 181, 74))
+      out.dvMatchedGamut = AML_GAMUT_BT2020;
+    else if (matchesCodes(67, 176, 38, 15, 174, 81))
+      out.dvMatchedGamut = AML_GAMUT_P3;
+    else if (matchesCodes(76, 153, 38, 15, 163, 84))
+      out.dvMatchedGamut = AML_GAMUT_BT709;
+    else
+      out.dvMatchedGamut = AML_GAMUT_DISPLAY;
+
+    if (dv.dv_ver == 1 && dv.has_max_v1)
+      out.dvMaxNits = 100 + 50 * std::clamp(dv.dv_max_v1, 0, 127);
+    else if (dv.dv_ver == 2 && dv.has_max_v2)
+      out.dvMaxNits = static_cast<int>(std::lround(aml_pq12_to_nits(2055.0 + 65.0 * std::clamp(dv.dv_max_v2, 0, 31))));
+    else if (dv.dv_ver == 0 && dv.has_max_v2)
+      out.dvMaxNits = static_cast<int>(std::lround(aml_pq12_to_nits(static_cast<double>(dv.dv_max_v2))));
+
+    // Decode minimum luminance directly from raw hex VSVDB payload when present.
+    std::vector<uint8_t> vbytes;
+    const char* hex = dv.dv_vsvdb.data();
+    for (size_t i = 0; i + 1 < dv.dv_vsvdb.size(); i += 2)
+    {
+      uint8_t byte{};
+      const auto parsed = std::from_chars(hex + i, hex + i + 2, byte, 16);
+      if (parsed.ec != std::errc{} || parsed.ptr != hex + i + 2)
+        break;
+      vbytes.push_back(byte);
+    }
+    if (vbytes.size() >= 12 && vbytes.size() == static_cast<size_t>(dv.dv_len) &&
+        vbytes.size() == 1u + (vbytes[0] & 31) && (vbytes[5] >> 5) == dv.dv_ver)
+    {
+      const uint8_t* x = vbytes.data() + 5;
+      if (dv.dv_ver == 0 && vbytes.size() == 26)
+      {
+        // The compatibility fields in AmlDvCapSnapshot are truncated to eight bits.
+        for (size_t i = 0; i < 3; ++i)
+        {
+          const uint8_t* p = x + 1 + 3 * i;
+          out.dvPrimaries[2 * i] = ((p[1] << 4) | (p[0] >> 4)) / 4096.0;
+          out.dvPrimaries[2 * i + 1] = ((p[2] << 4) | (p[0] & 15)) / 4096.0;
+        }
+        out.dvWpX = ((x[11] << 4) | (x[10] >> 4)) / 4096.0;
+        out.dvWpY = ((x[12] << 4) | (x[10] & 15)) / 4096.0;
+        out.hasDvWhitePoint = out.dvWpX >= 0.20 && out.dvWpX <= 0.45 &&
+                              out.dvWpY >= 0.20 && out.dvWpY <= 0.45;
+        const int tminPq = (x[14] << 4) | (x[13] >> 4);
+        out.dvMinNits = aml_pq12_to_nits(static_cast<double>(tminPq));
+        out.hasDvMin = true;
+      }
+      else if (dv.dv_ver == 1)
+      {
+        const int tminIdx = (x[2] >> 1) & 0x7F;
+        const double ratio = tminIdx / 127.0;
+        out.dvMinNits = ratio * ratio;
+        out.hasDvMin = true;
+      }
+      else if (dv.dv_ver == 2)
+      {
+        const int tminIdx = (x[1] >> 3) & 0x1F;
+        out.dvMinNits = aml_pq12_to_nits(20.0 * tminIdx);
+        out.hasDvMin = true;
+      }
+    }
+    out.hasDvPrimaries = aml_validate_cie_primaries_and_wp(out.dvPrimaries, 0.3127, 0.3290);
+    if (!out.hasDvPrimaries)
+      out.dvMatchedGamut = AML_GAMUT_DISPLAY;
+  }
+
+  CSysfsPath hdr_cap{"/sys/class/amhdmitx/amhdmitx0/hdr_cap"};
+  if (hdr_cap.Exists())
+  {
+    const auto valOpt = hdr_cap.Get<std::string>();
+    if (valOpt.has_value())
+    {
+      const std::string& cap = *valOpt;
+      out.hasHdr10 = (cap.find("SMPTE ST 2084: 1") != std::string::npos);
+      if (out.hasHdr10)
+        any = true;
+
+      auto findIntAfter = [&cap](const std::string& key, int& val) -> bool {
+        const size_t pos = cap.find(key);
+        if (pos == std::string::npos)
+          return false;
+        const char* p = cap.c_str() + pos + key.size();
+        char* end = nullptr;
+        long v = std::strtol(p, &end, 10);
+        if (end == p)
+          return false;
+        val = static_cast<int>(v);
+        return true;
+      };
+
+      int maxCode = 0, avgCode = 0, minCode = 0;
+      const bool gotMax = findIntAfter("Max: ", maxCode);
+      const bool gotAvg = findIntAfter("Avg: ", avgCode);
+      const bool gotMin = findIntAfter("Min: ", minCode);
+      if (out.hasHdr10 && gotMax && maxCode > 0 && maxCode <= 255)
+      {
+        out.hasHdrStaticLum = true;
+        const double peak = 50.0 * std::pow(2.0, maxCode / 32.0);
+        out.hdrMaxNits = static_cast<int>(std::lround(peak));
+        if (gotAvg && avgCode > 0 && avgCode <= 255)
+          out.hdrAvgNits = static_cast<int>(std::lround(50.0 * std::pow(2.0, avgCode / 32.0)));
+        if (gotMin && minCode > 0 && minCode <= 255)
+        {
+          const double r = minCode / 255.0;
+          out.hdrMinNits = peak * r * r / 100.0;
+          out.hasHdrMin = true;
+        }
+        any = true;
+      }
+    }
+  }
+
+  std::vector<uint8_t> edid;
+  if (aml_read_rawedid_bytes(edid))
+  {
+    const double rx = ((edid[0x1B] << 2) | ((edid[0x19] >> 6) & 0x3)) / 1024.0;
+    const double ry = ((edid[0x1C] << 2) | ((edid[0x19] >> 4) & 0x3)) / 1024.0;
+    const double gx = ((edid[0x1D] << 2) | ((edid[0x19] >> 2) & 0x3)) / 1024.0;
+    const double gy = ((edid[0x1E] << 2) | (edid[0x19] & 0x3)) / 1024.0;
+    const double bx = ((edid[0x1F] << 2) | ((edid[0x1A] >> 6) & 0x3)) / 1024.0;
+    const double by = ((edid[0x20] << 2) | ((edid[0x1A] >> 4) & 0x3)) / 1024.0;
+    const double wx = ((edid[0x21] << 2) | ((edid[0x1A] >> 2) & 0x3)) / 1024.0;
+    const double wy = ((edid[0x22] << 2) | (edid[0x1A] & 0x3)) / 1024.0;
+    if (aml_validate_cie_primaries_and_wp({rx, ry, gx, gy, bx, by}, 0.3127, 0.3290))
+    {
+      out.hasBaseEdid = true;
+      out.basePrimaries = {rx, ry, gx, gy, bx, by};
+      any = true;
+    }
+    if (wx >= 0.20 && wx <= 0.45 && wy >= 0.20 && wy <= 0.45)
+    {
+      out.hasBaseWhitePoint = true;
+      out.baseWpX = wx;
+      out.baseWpY = wy;
+      any = true;
+    }
+  }
+
+  return any;
+}
+
+void aml_dv_clear_color_profile()
+{
+  CSysfsPath cp{"/sys/module/amdolby_vision/parameters/xbmc_dv_color_profile"};
+  if (cp.Exists())
+    cp.Set(std::string("off"));
+}
+
+void aml_dv_push_color_profile(AmlDisplayProfileMode mode,
+                               const AmlDisplayProfileConfig& prof,
+                               const std::array<double, 6>& prim,
+                               bool enableHdrDovi5)
+{
+  CSysfsPath cp{"/sys/module/amdolby_vision/parameters/xbmc_dv_color_profile"};
+  if (!cp.Exists())
+    return;
+
+  double wx = 0.3127, wy = 0.3290;
+  aml_resolve_whitepoint_xy(prof.wpPreset, prof.wpX, prof.wpY, wx, wy);
+
+  const unsigned int wpx = static_cast<unsigned int>(std::clamp<long>(std::lround(wx * 10000.0), 2000, 4500));
+  const unsigned int wpy = static_cast<unsigned int>(std::clamp<long>(std::lround(wy * 10000.0), 2000, 4500));
+
+  unsigned int kMode = 0;
+  unsigned int kEnable = 0;
+  unsigned int kGamut = 1; // DV_GAMUT_BT709
+  unsigned int kHdr5 = 0;
+  unsigned int kMaxN = static_cast<unsigned int>(std::clamp(prof.maxLumNits, 96, 10000));
+
+  if (mode == AmlDisplayProfileMode::DV)
+  {
+    kMode = 1;
+    kEnable = (wpx != 3127 || wpy != 3290) ? 1U : 0U;
+    kGamut = 0; // DV_GAMUT_DISPLAY
+  }
+  else if (mode == AmlDisplayProfileMode::HDR)
+  {
+    kMode = 2;
+    kHdr5 = enableHdrDovi5 ? 1U : 0U;
+    kEnable = (prof.overrideEnabled || enableHdrDovi5 || wpx != 3127 || wpy != 3290) ? 1U : 0U;
+    kGamut = 3; // DV_GAMUT_BT2020
+  }
+  else
+  {
+    kMode = 3;
+    kEnable = 1U;
+    kMaxN = static_cast<unsigned int>(std::clamp(prof.maxLumNits, 96, 500));
+    switch (prof.gamut)
+    {
+      case AML_GAMUT_BT709:
+        kGamut = 1;
+        break;
+      case AML_GAMUT_P3:
+        kGamut = 2;
+        break;
+      case AML_GAMUT_BT2020:
+        kGamut = 3;
+        break;
+      case AML_GAMUT_ADOBERGB:
+        kGamut = 4;
+        break;
+      case AML_GAMUT_DISPLAY:
+      {
+        // Recognize Rec.2020 within the base EDID's ten-bit precision so the
+        // post-matrix and the HDMI colourimetry also select WCG SDR.
+        constexpr std::array<double, 6> bt2020{0.708, 0.292, 0.170, 0.797, 0.131, 0.046};
+        kGamut = std::equal(prim.begin(), prim.end(), bt2020.begin(), [](double a, double b) {
+          return std::abs(a - b) <= 1.0 / 1024;
+        }) ? 3 : 5;
+        break;
+      }
+      case AML_GAMUT_EPSON_LS12000:
+      case AML_GAMUT_CUSTOM:
+      default:
+        kGamut = 5;
+        break;
+    }
+  }
+
+  const auto q1e4 = [](double v) -> unsigned int {
+    return static_cast<unsigned int>(std::clamp<long>(std::lround(v * 10000.0), 0, 10000));
+  };
+
+  std::string cmd = StringUtils::Format(
+      "mode={} enable={} gamut={} hdr5={} wpx={} wpy={} maxn={} prim={},{},{},{},{},{}",
+      kMode, kEnable, kGamut, kHdr5, wpx, wpy, kMaxN,
+      q1e4(prim[0]), q1e4(prim[1]), q1e4(prim[2]),
+      q1e4(prim[3]), q1e4(prim[4]), q1e4(prim[5]));
+  cp.Set(cmd);
+  logComponentM(LOGDEBUG, LOGVIDEO, "aml_dv_push_color_profile: [{}]", cmd);
 }
 
 namespace

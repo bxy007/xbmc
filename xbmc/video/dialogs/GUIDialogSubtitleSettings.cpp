@@ -424,8 +424,13 @@ void CGUIDialogSubtitleSettings::InitializeSettings()
     CSettingDependency depL5DV(SettingDependencyType::Visible, globalSM);
     auto l5DvAnd = depL5DV.And();
     l5DvAnd->Add(std::make_shared<CSettingDependencyCondition>(
-        CSettings::SETTING_COREELEC_AMLOGIC_DV_MODE, "2", SettingDependencyOperator::Equals, true,
+        CSettings::SETTING_COREELEC_AMLOGIC_DV_ENABLED, "true", SettingDependencyOperator::Equals, false,
         globalSM));
+    l5DvAnd->Add(std::make_shared<CSettingDependencyCondition>(
+        CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR, "0", SettingDependencyOperator::Equals, false,
+        globalSM));
+    l5DvAnd->Add(std::make_shared<CSettingDependencyCondition>(
+        "amldisplaysupportdv", "", "", false, globalSM));
     l5DvAnd->Add(std::make_shared<CSettingDependencyCondition>(
         CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE, "0", SettingDependencyOperator::Equals, false,
         globalSM));

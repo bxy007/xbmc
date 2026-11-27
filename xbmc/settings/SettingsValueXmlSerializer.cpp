@@ -86,12 +86,23 @@ void CSettingsValueXmlSerializer::SerializeSetting(TiXmlNode* parent,
   TiXmlElement settingElement(SETTING_XML_ELM_SETTING);
   settingElement.SetAttribute(SETTING_XML_ATTR_ID, setting->GetId());
 
+  // Read the atomically committed (value, isDefault) snapshot so XML serialization never
+  // blocks on CSetting::m_critical held across blocking callbacks (e.g. SMB dialogs or
+  // WebServer stop) and never observes speculative unconfirmed setter values.
+  std::string strValue;
+  bool isDefault = true;
+  if (!setting->GetCommittedSnapshot(strValue, isDefault))
+  {
+    isDefault = setting->IsDefault();
+    strValue = setting->ToString();
+  }
+
   // add the default attribute
-  if (setting->IsDefault())
+  if (isDefault)
     settingElement.SetAttribute(SETTING_XML_ELM_DEFAULT, "true");
 
   // add the value
-  TiXmlText value(setting->ToString());
+  TiXmlText value(strValue);
   settingElement.InsertEndChild(value);
 
   if (parent->InsertEndChild(settingElement) == nullptr)

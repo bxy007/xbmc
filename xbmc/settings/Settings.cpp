@@ -16,11 +16,23 @@
 #include "application/AppParams.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "filesystem/File.h"
+#include "filesystem/SpecialProtocol.h"
+#include "messaging/ApplicationMessenger.h"
+#include "URL.h"
 #include "guilib/GUIFontManager.h"
 #include "guilib/StereoscopicsManager.h"
 #include "input/keyboard/KeyboardLayoutManager.h"
 
+#include <atomic>
+#include <cstdio>
+#include <map>
 #include <mutex>
+#include <optional>
+#include <utility>
+#if defined(TARGET_WINDOWS)
+#include "platform/win32/WIN32Util.h"
+#include <windows.h>
+#endif
 #if defined(TARGET_POSIX)
 #include "platform/posix/PosixTimezone.h"
 #endif // defined(TARGET_POSIX)
@@ -43,6 +55,9 @@
 #include "settings/DisplaySettings.h"
 #include "settings/MediaSettings.h"
 #include "settings/MediaSourceSettings.h"
+#if defined(HAS_LIBAMCODEC)
+#include "utils/AMLUtils.h"
+#endif
 #include "settings/ServicesSettings.h"
 #include "settings/SettingConditions.h"
 #include "settings/SettingsComponent.h"
@@ -126,8 +141,11 @@ bool CSettings::Load(const std::string &file)
 {
   CXBMCTinyXML xmlDoc;
   bool updated = false;
-  if (!XFILE::CFile::Exists(file) || !xmlDoc.LoadFile(file) ||
-      !Load(xmlDoc.RootElement(), updated))
+  const bool loadedFile = XFILE::CFile::Exists(file) && xmlDoc.LoadFile(file);
+#if defined(HAS_LIBAMCODEC)
+  aml_capture_raw_guisettings_xml(loadedFile ? xmlDoc.RootElement() : nullptr);
+#endif
+  if (!loadedFile || !Load(xmlDoc.RootElement(), updated))
   {
     CLog::Log(LOGERROR, "CSettings: unable to load settings from {}, creating new default settings",
               file);
@@ -137,9 +155,35 @@ bool CSettings::Load(const std::string &file)
     if (!Load(file))
       return false;
   }
-  // if the settings had to be updated, we need to save the changes
-  else if (updated)
-    return Save(file);
+  else
+  {
+    const bool coreUpdated = updated;
+#if defined(HAS_LIBAMCODEC)
+    const bool prevV1Migrated = GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_GUI_NITS_MIGRATED);
+    const bool amlMigrated = aml_migrate_gui_luminance_nits_on_load(this);
+    aml_refresh_committed_display_profiles_from_settings(this);
+#else
+    const bool amlMigrated = false;
+#endif
+    // Persist core and/or Amlogic migrations in a single save; restore both v1/v2 nits markers
+    // on any save failure so in-process retries preserve the source file's unit semantics.
+    if (coreUpdated || amlMigrated)
+    {
+      const bool saved = Save(file);
+      if (!saved && amlMigrated)
+      {
+#if defined(HAS_LIBAMCODEC)
+        SetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_GUI_NITS_MIGRATED, prevV1Migrated);
+        SetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_GUI_NITS_V2_MIGRATED, false);
+#endif
+        CLog::Log(LOGWARNING,
+                  "CSettings: failed to persist GUI nits migration to {}, keeping in-memory values for retry",
+                  file);
+      }
+      if (coreUpdated)
+        return saved;
+    }
+  }
 
   return true;
 }
@@ -150,26 +194,210 @@ bool CSettings::Load(const TiXmlElement* root)
   return Load(root, updated);
 }
 
+namespace
+{
+thread_local std::optional<uint64_t> tl_expectedSaveLoadGen;
+
+struct ScopedExpectedSaveLoadGen
+{
+  std::optional<uint64_t> prev;
+  explicit ScopedExpectedSaveLoadGen(uint64_t gen) : prev(tl_expectedSaveLoadGen)
+  {
+    tl_expectedSaveLoadGen = gen;
+  }
+  ~ScopedExpectedSaveLoadGen() { tl_expectedSaveLoadGen = prev; }
+};
+} // namespace
+
 bool CSettings::Save()
 {
   const std::shared_ptr<CProfileManager> profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
+  if (!profileManager)
+    return false;
 
-  return Save(profileManager->GetSettingsFile());
+  const uint64_t loadGenBefore = GetSettingsManager()->GetLoadGeneration();
+  if (!IsLoaded())
+    return false;
+
+  const std::string virtualFile = profileManager->GetSettingsFile();
+  const std::string frozenNativeFile = CSpecialProtocol::TranslatePath(virtualFile);
+  if (frozenNativeFile.empty() || !IsLoaded() ||
+      GetSettingsManager()->GetLoadGeneration() != loadGenBefore)
+    return false;
+
+  ScopedExpectedSaveLoadGen guard(loadGenBefore);
+  return Save(frozenNativeFile);
 }
 
 bool CSettings::Save(const std::string &file) const {
+  // Serialize an immutable XML snapshot before acquiring the leaf file-write mutex so Save()
+  // never holds a file/transaction lock while reading CSetting::m_critical (prevents deadlocks
+  // with CNetworkServices::OnSettingChanging / WebServer stop and setting callbacks).
+  // Bind each snapshot to a monotonic (stateVersion, saveSeq) pair and freeze the resolved
+  // native path against initialLoadGen so a concurrent profile switch (remapping
+  // special://profile/) can never direct the temp file or atomic replace into another profile.
+  static std::atomic<uint64_t> s_saveSeq{0};
+  const uint64_t initialLoadGen =
+      tl_expectedSaveLoadGen.value_or(GetSettingsManager()->GetLoadGeneration());
+  const std::string resolvedNative = CSpecialProtocol::TranslatePath(file);
+  const std::string targetPath = resolvedNative.empty() ? file : resolvedNative;
+  if (targetPath.empty() || GetSettingsManager()->GetLoadGeneration() != initialLoadGen)
+    return false;
+
   CXBMCTinyXML xmlDoc;
-  if (!SaveValuesToXml(xmlDoc))
+  uint64_t snapVer = 0;
+  uint64_t snapSeq = 0;
+  uint64_t snapLoadGen = 0;
+  bool stable = false;
+  constexpr int kMaxSnapshotAttempts = 4;
+  for (int attempt = 0; attempt < kMaxSnapshotAttempts; ++attempt)
+  {
+    xmlDoc.Clear();
+    if (GetSettingsManager()->GetLoadGeneration() != initialLoadGen)
+      return false;
+    if (GetSettingsManager()->GetTransactionDepth() > 0)
+      continue;
+    const uint64_t verBefore = GetSettingsManager()->GetStateVersion();
+    const uint64_t seq = s_saveSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (!SaveValuesToXml(xmlDoc))
+      return false;
+
+    TiXmlElement* root = xmlDoc.RootElement();
+    if (root == nullptr)
+      return false;
+
+    if (!Save(root))
+      return false;
+
+    snapVer = verBefore;
+    snapSeq = seq;
+    snapLoadGen = initialLoadGen;
+    if (GetSettingsManager()->GetLoadGeneration() != initialLoadGen)
+      return false;
+    if (GetSettingsManager()->GetTransactionDepth() == 0 &&
+        GetSettingsManager()->GetStateVersion() == verBefore)
+    {
+      stable = true;
+      break;
+    }
+  }
+  if (!stable)
+  {
+    if (GetSettingsManager()->GetLoadGeneration() != initialLoadGen)
+      return false;
+    CLog::Log(LOGWARNING,
+              "CSettings: settings mutated or in multi-field transaction during Save({}), discarding unstable snapshot and deferring retry",
+              targetPath);
+    // Defer retry onto the app thread bound to the frozen native path and original profile
+    // loadGeneration so a profile switch never writes into another profile's directory.
+    struct DeferredSaveRetry
+    {
+      std::mutex mtx;
+      bool scheduled{false};
+      std::string file;
+      uint64_t loadGen{0};
+    };
+    static DeferredSaveRetry s_retry;
+    bool postNow = false;
+    {
+      std::lock_guard<std::mutex> lk(s_retry.mtx);
+      if (GetSettingsManager()->GetLoadGeneration() != initialLoadGen)
+        return false;
+      s_retry.file = targetPath;
+      s_retry.loadGen = initialLoadGen;
+      if (!s_retry.scheduled)
+      {
+        s_retry.scheduled = true;
+        postNow = true;
+      }
+    }
+    if (postNow)
+    {
+      if (const auto messenger = CServiceBroker::GetAppMessenger())
+      {
+        static MESSAGING::ThreadMessageCallback cb{
+            [](void*)
+            {
+              std::string retryFile;
+              uint64_t retryLoadGen = 0;
+              {
+                std::lock_guard<std::mutex> lk(s_retry.mtx);
+                s_retry.scheduled = false;
+                retryFile = s_retry.file;
+                retryLoadGen = s_retry.loadGen;
+              }
+              if (const auto sc = CServiceBroker::GetSettingsComponent())
+                if (const auto s = sc->GetSettings())
+                  if (s->GetSettingsManager()->GetLoadGeneration() == retryLoadGen)
+                  {
+                    ScopedExpectedSaveLoadGen guard(retryLoadGen);
+                    s->Save(retryFile);
+                  }
+            },
+            nullptr};
+        messenger->PostMsg(TMSG_CALLBACK, -1, -1, &cb);
+      }
+      else
+      {
+        std::lock_guard<std::mutex> lk(s_retry.mtx);
+        s_retry.scheduled = false;
+      }
+    }
+    return false;
+  }
+
+  // Leaf lock: only serializes version-ordered temp-file write + atomic replacement on disk.
+  static std::mutex s_saveFileMutex;
+  static std::map<std::string, std::pair<uint64_t, uint64_t>> s_lastPersistedVer;
+  std::lock_guard<std::mutex> fileLock(s_saveFileMutex);
+
+  // Abort if profile switched / settings unloaded while waiting for the leaf file lock.
+  if (GetSettingsManager()->GetLoadGeneration() != snapLoadGen)
     return false;
 
-  TiXmlElement* root = xmlDoc.RootElement();
-  if (root == nullptr)
-    return false;
+  const std::string& fileKey = targetPath;
+  const std::pair<uint64_t, uint64_t> myStamp{snapVer, snapSeq};
+  const auto itLast = s_lastPersistedVer.find(fileKey);
+  if (itLast != s_lastPersistedVer.end() && myStamp <= itLast->second)
+    return true;
 
-  if (!Save(root))
+  const std::string tmpFile = targetPath + ".tmp";
+  if (!xmlDoc.SaveFile(tmpFile))
+  {
+    XFILE::CFile::Delete(tmpFile);
     return false;
+  }
+  if (GetSettingsManager()->GetLoadGeneration() != snapLoadGen)
+  {
+    XFILE::CFile::Delete(tmpFile);
+    return false;
+  }
 
-  return xmlDoc.SaveFile(file);
+  const CURL dstUrl(targetPath);
+  bool replaced = false;
+  if (dstUrl.GetProtocol().empty())
+  {
+#if defined(TARGET_WINDOWS)
+    const std::wstring wTmp = CWIN32Util::ConvertPathToWin32Form(CURL(tmpFile));
+    const std::wstring wDst = CWIN32Util::ConvertPathToWin32Form(dstUrl);
+    replaced = !wTmp.empty() && !wDst.empty() &&
+               (MoveFileExW(wTmp.c_str(), wDst.c_str(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0);
+#else
+    replaced = (::rename(tmpFile.c_str(), targetPath.c_str()) == 0);
+#endif
+  }
+  else
+  {
+    replaced = XFILE::CFile::Rename(tmpFile, targetPath);
+  }
+  if (!replaced)
+  {
+    XFILE::CFile::Delete(tmpFile);
+    return false;
+  }
+  s_lastPersistedVer[fileKey] = myStamp;
+  return true;
 }
 
 bool CSettings::Save(TiXmlNode* root) const
@@ -222,6 +450,8 @@ bool CSettings::Load(const TiXmlElement* root, bool& updated)
   if (!CSettingsBase::LoadValuesFromXml(root, updated))
     return false;
 
+  GetSettingsManager()->BumpLoadGeneration();
+  GetSettingsManager()->BumpStateVersion();
   return Load(static_cast<const TiXmlNode*>(root));
 }
 
@@ -711,7 +941,7 @@ bool CSettings::Reset()
   Unload();
 
   // try to save the default settings
-  if (!Save())
+  if (!Save(settingsFile))
   {
     CLog::Log(LOGWARNING, "Failed to save the default settings to {}", settingsFile);
     return false;

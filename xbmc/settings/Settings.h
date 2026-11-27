@@ -13,6 +13,7 @@
 #include "settings/SettingCreator.h"
 #include "settings/SettingsBase.h"
 
+#include <mutex>
 #include <string>
 
 class CSettingList;
@@ -402,6 +403,8 @@ public:
   static constexpr auto SETTING_VIDEOSCREEN_USESYSTEMSDRPEAKLUMINANCE =
       "videoscreen.usesystemsdrpeakluminance";
   static constexpr auto SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_HDR10 = "videoscreen.guipeakluminance";
+  static constexpr auto SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_HDR10_NITS =
+      "videoscreen.guipeakluminance.hdr10.nits";
   static constexpr auto SETTING_VIDEOSCREEN_GUISATURATION_HDR10 = "videoscreen.guisdrsaturation";
   static constexpr auto SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_HLG =
       "videoscreen.guipeakluminance.hlg";
@@ -409,6 +412,8 @@ public:
       "videoscreen.guisaturation.hlg";
   static constexpr auto SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_DOLBYVISION =
       "videoscreen.guipeakluminance.dolbyvision";
+  static constexpr auto SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_DOLBYVISION_NITS =
+      "videoscreen.guipeakluminance.dolbyvision.nits";
   static constexpr auto SETTING_VIDEOSCREEN_GUISATURATION_DOLBYVISION =
       "videoscreen.guisaturation.dolbyvision";
   static constexpr auto SETTING_VIDEOSCREEN_HDRPGSPEAKLUMINANCE = "videoscreen.hdrpgspeakluminance";
@@ -496,6 +501,11 @@ public:
   static constexpr auto SETTING_COREELEC_AMLOGIC_USE_DISPLAY_AS_CLOCK = "coreelec.amlogic.usedisplayasclock";
   static constexpr auto SETTING_COREELEC_AMLOGIC_VIDEOSYNC_FALLBACK_ON_STALL = "coreelec.amlogic.videosync.fallback.on.stall";
   static constexpr auto SETTING_COREELEC_AMLOGIC_FAST_SEEK = "coreelec.amlogic.fastseek";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_ENABLED = "coreelec.amlogic.dolbyvision.enabled";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_GUI_MODE = "coreelec.amlogic.dolbyvision.gui.mode";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_OUTPUT_LAYOUT_MIGRATED = "coreelec.amlogic.dolbyvision.output.layout.migrated";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_GUI_NITS_MIGRATED = "coreelec.amlogic.dolbyvision.gui.nits.migrated";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_GUI_NITS_V2_MIGRATED = "coreelec.amlogic.dolbyvision.gui.nits.v2.migrated";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_MODE = "coreelec.amlogic.dolbyvision.mode";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_MODE_ON_LUMINANCE = "coreelec.amlogic.dolbyvision.mode.on.luminance";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_MASTERCLOCK_VSYNC_OFFSET = "coreelec.amlogic.dolbyvision.masterclock.vsync.offset";
@@ -510,6 +520,41 @@ public:
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VSVDB_CS = "coreelec.amlogic.dolbyvision.vsvdb.colour.space";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VSVDB_MIN_LUM = "coreelec.amlogic.dolbyvision.vsvdb.min.luminance";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VSVDB_MAX_LUM = "coreelec.amlogic.dolbyvision.vsvdb.max.luminance";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_DV_CONFIGURE = "coreelec.amlogic.dolbyvision.display.dv.configure";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_CONFIGURE = "coreelec.amlogic.dolbyvision.display.hdr.configure";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_CONFIGURE = "coreelec.amlogic.dolbyvision.display.sdr.configure";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VS10_CONFIGURE = "coreelec.amlogic.dolbyvision.vs10.configure";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_PROFILES_MIGRATED = "coreelec.amlogic.dolbyvision.display.profiles.migrated";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_DV_MIN_LUM = "coreelec.amlogic.dolbyvision.display.dv.min.luminance";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_DV_CUSTOM_PRIMARIES = "coreelec.amlogic.dolbyvision.display.dv.custom.primaries";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_DV_WP_PRESET = "coreelec.amlogic.dolbyvision.display.dv.whitepoint.preset";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_DV_WP_X = "coreelec.amlogic.dolbyvision.display.dv.whitepoint.x";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_DV_WP_Y = "coreelec.amlogic.dolbyvision.display.dv.whitepoint.y";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_DV_HDMI_FORMAT = "coreelec.amlogic.dolbyvision.display.dv.hdmi.format";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_OVERRIDE = "coreelec.amlogic.dolbyvision.display.hdr.override";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_CS = "coreelec.amlogic.dolbyvision.display.hdr.colour.space";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_CUSTOM_PRIMARIES = "coreelec.amlogic.dolbyvision.display.hdr.custom.primaries";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_MAX_LUM = "coreelec.amlogic.dolbyvision.display.hdr.max.luminance";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_MIN_LUM = "coreelec.amlogic.dolbyvision.display.hdr.min.luminance";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_WP_PRESET = "coreelec.amlogic.dolbyvision.display.hdr.whitepoint.preset";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_WP_X = "coreelec.amlogic.dolbyvision.display.hdr.whitepoint.x";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_WP_Y = "coreelec.amlogic.dolbyvision.display.hdr.whitepoint.y";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_HDMI_FORMAT = "coreelec.amlogic.dolbyvision.display.hdr.hdmi.format";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_OVERRIDE = "coreelec.amlogic.dolbyvision.display.sdr.override";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_CS = "coreelec.amlogic.dolbyvision.display.sdr.colour.space";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_CUSTOM_PRIMARIES = "coreelec.amlogic.dolbyvision.display.sdr.custom.primaries";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_MAX_LUM = "coreelec.amlogic.dolbyvision.display.sdr.max.luminance";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_MIN_LUM = "coreelec.amlogic.dolbyvision.display.sdr.min.luminance";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_WP_PRESET = "coreelec.amlogic.dolbyvision.display.sdr.whitepoint.preset";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_WP_X = "coreelec.amlogic.dolbyvision.display.sdr.whitepoint.x";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_WP_Y = "coreelec.amlogic.dolbyvision.display.sdr.whitepoint.y";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_OSD_NITS = "coreelec.amlogic.dolbyvision.display.sdr.osd.brightness";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_HDMI_FORMAT = "coreelec.amlogic.dolbyvision.display.sdr.hdmi.format";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_PROJ_SIZE = "coreelec.amlogic.dolbyvision.display.sdr.proj.size";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_PROJ_ASPECT = "coreelec.amlogic.dolbyvision.display.sdr.proj.aspect";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_PROJ_GAIN_PRESET = "coreelec.amlogic.dolbyvision.display.sdr.proj.gain.preset";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_PROJ_GAIN_CUSTOM = "coreelec.amlogic.dolbyvision.display.sdr.proj.gain.custom";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_PROJ_LUMENS = "coreelec.amlogic.dolbyvision.display.sdr.proj.lumens";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5 = "coreelec.amlogic.dolbyvision.std.source.metadata.level5";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST = "coreelec.amlogic.dolbyvision.std.source.metadata.level5.osdst";
   static constexpr auto SETTING_SUBTITLES_DOLBYVISION_L5_SIGNAL_MODE = "subtitles.dolbyvision.l5.signal.mode";
@@ -518,6 +563,8 @@ public:
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VS10_SDR_BOOST = "coreelec.amlogic.dolbyvision.vs10.sdr.boost";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VS10_SDR_SRC_MAX_NITS = "coreelec.amlogic.dolbyvision.vs10.sdr.source.max.nits";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10 = "coreelec.amlogic.dolbyvision.vs10.hdr10";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10_DYNAMIC_L1 =
+      "coreelec.amlogic.dolbyvision.vs10.hdr10.dynamicl1";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10PLUS = "coreelec.amlogic.dolbyvision.vs10.hdr10plus";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VS10_HDRHLG = "coreelec.amlogic.dolbyvision.vs10.hdrhlg";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VS10_DV = "coreelec.amlogic.dolbyvision.vs10.dv";

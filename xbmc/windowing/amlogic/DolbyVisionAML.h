@@ -25,6 +25,7 @@ public:
   bool Setup();
   static void ValidateOutputSettings();
   void ProcessStdOutputCheck();
+  void MarkStdOutputDirty() { m_stdOutputDirty.store(true); }
 
   // implementation of IAnnouncer
   void Announce(ANNOUNCEMENT::AnnouncementFlag flag,
@@ -33,7 +34,9 @@ public:
                 const CVariant& data) override;
 
   // implementation of ISettingCallback
+  bool OnSettingChanging(const std::shared_ptr<const CSetting>& setting) override;
   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
+  void OnSettingAction(const std::shared_ptr<const CSetting>& setting) override;
 
 private:
   static void ApplyStdOutputSetting();
