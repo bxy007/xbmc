@@ -16,6 +16,7 @@
 #include <string>
 #include <regex>
 #include <chrono>
+#include <fstream>
 #include <optional>
 #include <vector>
 #include <numeric>
@@ -88,6 +89,7 @@ static std::atomic<bool> s_dvDiscSession{false};
 static std::atomic<bool> s_dvPlaybackActive{false};
 static std::atomic<uint64_t> s_dvPlaybackSessionGen{0};
 static std::atomic<uint64_t> s_pendingDeferredCloseGen{0};
+static std::atomic<uint64_t> s_desktopPreviewGeneration{0};
 struct PendingDvOutput
 {
   StreamHdrType hdrType;
@@ -545,12 +547,14 @@ void aml_dv_set_desktop_preview(const AmlDesktopPreviewOverride& preview)
   std::lock_guard<std::mutex> lk(s_desktopPreviewMutex);
   s_desktopPreview = preview;
   s_desktopPreview.active = true;
+  s_desktopPreviewGeneration.fetch_add(1, std::memory_order_release);
 }
 
 void aml_dv_clear_desktop_preview()
 {
   std::lock_guard<std::mutex> lk(s_desktopPreviewMutex);
   s_desktopPreview = {};
+  s_desktopPreviewGeneration.fetch_add(1, std::memory_order_release);
 }
 
 bool aml_dv_is_desktop_preview_active()
@@ -849,6 +853,16 @@ AmlHdmiTxWireState aml_read_hdmi_tx_wire_state()
       StringUtils::Trim(v);
       if (!v.empty())
         st.fracRatePolicy = std::atoi(v.c_str());
+    }
+    else if (StringUtils::StartsWith(line, "HDR SDR pending ms:"))
+    {
+      constexpr size_t prefixLen = sizeof("HDR SDR pending ms:") - 1;
+      std::string v = line.substr(prefixLen);
+      StringUtils::Trim(v);
+      int ms = -1;
+      const auto parsed = std::from_chars(v.data(), v.data() + v.size(), ms);
+      if (parsed.ec == std::errc{} && parsed.ptr == v.data() + v.size() && ms >= 0)
+        st.hdrSdrPendingMs = ms;
     }
     else if (StringUtils::StartsWith(line, "Colour depth:"))
     {
@@ -2672,7 +2686,18 @@ static void aml_dv_clear_stream_metadata()
   CServiceBroker::GetDataCacheCore().SetDvLevel6Limits(0, 0);
 }
 
-void aml_dv_off(bool restoreFollows)
+template<typename T>
+static bool aml_write_hdmi_setting(const char* path, const T& value)
+{
+  std::ofstream output(path);
+  output << value;
+  output.close();
+  if (!output)
+    CLog::Log(LOGERROR, "Failed to write HDMI setting {}", path);
+  return static_cast<bool>(output);
+}
+
+static void aml_dv_off_impl(bool restoreFollows, bool desktopWireWriteFollows)
 {
   CDVCoreGuard dvlock(__FUNCTION__);
   if (!dvlock.Owns())
@@ -2725,7 +2750,11 @@ void aml_dv_off(bool restoreFollows)
   if (modeChange) aml_dv_toggle_frame(DOLBY_VISION_OUTPUT_MODE_BYPASS);
   {
     CAmlDvWireStep step("dv_enable_N");
-    CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_enable", "N");
+    constexpr auto enablePath = "/sys/module/amdolby_vision/parameters/dolby_vision_enable";
+    if (desktopWireWriteFollows)
+      aml_write_hdmi_setting(enablePath, "N");
+    else
+      CSysfsPath(enablePath, "N");
   }
 
   // Finally reset back to bypass for consistency.
@@ -2747,9 +2776,9 @@ void aml_dv_off(bool restoreFollows)
                         existing_mode == DOLBY_VISION_OUTPUT_MODE_IPT);
   const bool had_hdmi_fmt_override =
       (s_activeDvHdmiFormat.load(std::memory_order_relaxed) != AML_HDMI_FMT_AUTO);
-  const bool restoreWillWrite =
-      restoreFollows && (aml_linux_force_422 || aml_hdr10plus_attr_override || had_hdmi_fmt_override);
-  if (!restoreFollows && aml_kodi_restore_cd_cs())
+  const bool restoreWillWrite = desktopWireWriteFollows ||
+      (restoreFollows && (aml_linux_force_422 || aml_hdr10plus_attr_override || had_hdmi_fmt_override));
+  if (!desktopWireWriteFollows && !restoreFollows && aml_kodi_restore_cd_cs())
   {
     write_current_resolution_ini();
   }
@@ -2759,7 +2788,7 @@ void aml_dv_off(bool restoreFollows)
     if (!restoreWillWrite)
       write_current_resolution_ini();
   }
-  else if (aml_linux_force_422 && was_ipt)
+  else if (!desktopWireWriteFollows && aml_linux_force_422 && was_ipt)
   {
     aml_dv_display_auto_now();
     if (!restoreWillWrite)
@@ -2771,6 +2800,11 @@ void aml_dv_off(bool restoreFollows)
   logM(LOGDEBUG, "aml_dv_off TIMING: total={}ms modeChange={} existing_mode={} restoreFollows={} wireWriteSkipped={}",
        off_ms, modeChange, aml_dv_output_mode_to_string(existing_mode), restoreFollows,
        restoreWillWrite);
+}
+
+void aml_dv_off(bool restoreFollows)
+{
+  aml_dv_off_impl(restoreFollows, false);
 }
 
 static void aml_dv_open_impl(StreamHdrType hdrType,
@@ -3379,33 +3413,75 @@ void aml_dv_start(bool force)
   aml_apply_pq_output_state(StreamHdrType::HDR_TYPE_NONE, 0, mode);
 }
 
-void aml_dv_apply_desktop_bypass()
+static bool aml_flush_desktop_hdr_sdr(unsigned int edidGen, uint64_t playbackGen, uint64_t previewGen)
 {
-  CDVCoreGuard dvlock(__FUNCTION__);
-  if (!dvlock.Owns())
+  const auto stillTarget = [=](const AmlHdmiTxWireState& tx)
   {
-    logM(LOGERROR, "aml_dv_apply_desktop_bypass: skipped, the DV-core lock holder is stalled");
-    return;
-  }
-  const uint64_t sessionGen = s_dvPlaybackSessionGen.load(std::memory_order_acquire);
-  if (s_dvPlaybackActive.load(std::memory_order_acquire))
-  {
-    aml_dv_mark_deferred_desktop_reconcile();
-    return;
-  }
-  (void)sessionGen;
+    return tx.valid && tx.curVic > 0 && !tx.dvEnabled && tx.edidGen == edidGen &&
+           !aml_dv_playback_active() && aml_dv_playback_session_generation() == playbackGen &&
+           s_desktopPreviewGeneration.load(std::memory_order_acquire) == previewGen &&
+           aml_dv_gui_output_mode() == DOLBY_VISION_OUTPUT_MODE_BYPASS;
+  };
 
-  // Dedicated desktop-only bypass path: never clears s_dvPlaybackActive or pending playback output.
+  constexpr auto configPath = "/sys/class/amhdmitx/amhdmitx0/config";
+  constexpr int lateArmRetries = 2;
+  auto tx = aml_read_hdmi_tx_wire_state();
+  for (int attempt = 0; attempt <= lateArmRetries; ++attempt)
+  {
+    if (!stillTarget(tx))
+      return false;
+    if (tx.hdrSdrPendingMs <= 0 && StringUtils::EqualsNoCase(tx.eotf, "SDR"))
+      return true;
+
+    if (attempt == 0 || tx.hdrSdrPendingMs != 0)
+    {
+      if (!aml_write_hdmi_setting(configPath, "flush_hdr_sdr"))
+        return false;
+      tx = aml_read_hdmi_tx_wire_state();
+      if (!stillTarget(tx))
+        return false;
+    }
+    if (StringUtils::EqualsNoCase(tx.eotf, "SDR"))
+      return true;
+    if (attempt == lateArmRetries)
+      break;
+
+    // A late VSYNC can arm the handoff after the first flush. Wait about one 24 Hz frame per retry.
+    usleep(45000);
+    tx = aml_read_hdmi_tx_wire_state();
+  }
+  return false;
+}
+
+// The caller owns the DV-core lock and has checked that playback is inactive.
+static bool aml_dv_apply_desktop_bypass(bool flushHdrSdr)
+{
+  std::optional<CAmlHdmiWireGuard> wire;
+  if (flushHdrSdr)
+  {
+    wire.emplace(__FUNCTION__);
+    if (!wire->Serialised())
+      return false;
+    aml_dv_refresh_edid_generation();
+  }
+  const unsigned int edidGen = aml_dv_edid_generation();
+  const uint64_t playbackGen = aml_dv_playback_session_generation();
+  const uint64_t previewGen = s_desktopPreviewGeneration.load(std::memory_order_acquire);
+
   aml_apply_pq_input_state(StreamHdrType::HDR_TYPE_NONE, 0);
   const bool wasDvEnabled = aml_is_dv_enable();
   if (wasDvEnabled)
-    aml_dv_off(true);
-  if ((aml_kodi_restore_cd_cs() || wasDvEnabled) && !aml_is_dv_enable())
+    aml_dv_off_impl(true, flushHdrSdr);
+  const bool restoredFormat = aml_kodi_restore_cd_cs();
+  if (flushHdrSdr && !aml_flush_desktop_hdr_sdr(edidGen, playbackGen, previewGen))
+    logM(LOGDEBUG, "{}: SDR DRM handoff has not been verified before timing readback", __FUNCTION__);
+  if ((restoredFormat || wasDvEnabled) && !aml_is_dv_enable())
     write_current_resolution_ini();
   aml_apply_pq_output_state(StreamHdrType::HDR_TYPE_NONE, 0);
+  return true;
 }
 
-bool aml_dv_apply_desktop_start(bool force)
+bool aml_dv_apply_desktop_start(bool force, bool flushHdrSdr)
 {
   CDVCoreGuard dvlock(__FUNCTION__);
   if (!dvlock.Owns())
@@ -3415,16 +3491,13 @@ bool aml_dv_apply_desktop_start(bool force)
   }
   if (s_dvPlaybackActive.load(std::memory_order_acquire))
   {
-    aml_dv_mark_deferred_desktop_reconcile();
+    aml_dv_mark_deferred_desktop_reconcile(flushHdrSdr);
     return false;
   }
 
   const unsigned int target = aml_dv_gui_output_mode();
   if (target == DOLBY_VISION_OUTPUT_MODE_BYPASS)
-  {
-    aml_dv_apply_desktop_bypass();
-    return true;
-  }
+    return aml_dv_apply_desktop_bypass(flushHdrSdr);
 
   const unsigned int current =
       aml_is_dv_enable() ? aml_dv_dolby_vision_mode() : DOLBY_VISION_OUTPUT_MODE_BYPASS;
@@ -4335,17 +4408,6 @@ bool aml_can_set_display_resolution(const RESOLUTION_INFO& res, bool force_mode_
     return false;
   }
   return true;
-}
-
-template<typename T>
-static bool aml_write_hdmi_setting(const char* path, const T& value)
-{
-  std::ofstream output(path);
-  output << value;
-  output.close();
-  if (!output)
-    CLog::Log(LOGERROR, "Failed to write HDMI setting {}", path);
-  return static_cast<bool>(output);
 }
 
 bool aml_set_display_resolution(const RESOLUTION_INFO& res, std::string framebuffer_name,

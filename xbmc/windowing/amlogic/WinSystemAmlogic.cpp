@@ -123,7 +123,7 @@ bool CWinSystemAmlogic::MessagePump()
   if (m_dolbyVisionAML)
   {
     aml_dv_process_profile_refresh();
-    m_dolbyVisionAML->ProcessStdOutputCheck();
+    m_dolbyVisionAML->ProcessOutputChecks();
   }
   return CWinSystemBase::MessagePump();
 }

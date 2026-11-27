@@ -741,7 +741,7 @@ bool aml_save_display_profile(AmlDisplayProfileMode mode, const AmlDisplayProfil
 }
 
 static void QueueVsvdbSettingsSync();
-static void QueueDesktopModeReconcile(bool interactive = false, bool forceReapply = false);
+static void QueueDesktopModeReconcile(bool forceReapply = false, bool playbackStopped = false);
 static std::atomic<bool> s_desktopConfirmActive{false};
 
 bool aml_commit_display_profile_dialog(
@@ -1079,7 +1079,7 @@ bool aml_rpc_apply_display_profile_setting(const std::string& id,
   QueueAsyncSettingsSave();
   QueueVsvdbSettingsSync();
   if (isHdmiFmtSetting)
-    QueueDesktopModeReconcile(false, true);
+    QueueDesktopModeReconcile(true);
   return true;
 }
 
@@ -1170,8 +1170,23 @@ static int s_reconcileFailCount = 0;
 static constexpr int kMaxReconcileMismatchRetries = 2;
 static std::atomic<bool> s_desktopSnapshotReady{false};
 static std::atomic<bool> s_revertingDesktopMode{false};
-static std::atomic<bool> s_pendingDeferredReconcile{false};
-static std::atomic<bool> s_pendingDeferredForceReapply{false};
+enum DesktopReconcileFlags : unsigned int
+{
+  RECONCILE_PENDING = 1 << 0,
+  RECONCILE_FORCE = 1 << 1,
+  RECONCILE_PLAYBACK_STOPPED = 1 << 2,
+};
+static std::atomic<unsigned int> s_pendingDeferredReconcile{0};
+static std::atomic<unsigned int> s_queuedDesktopReconcile{0};
+
+struct PlaybackStopSdrCheck
+{
+  uint64_t playbackGen;
+  uint64_t loadGen;
+  std::chrono::steady_clock::time_point due;
+  bool waitingForArm;
+};
+static std::optional<PlaybackStopSdrCheck> s_playbackStopSdrCheck;
 static std::atomic<uint64_t> s_confirmModalGen{0};
 static std::atomic<bool> s_confirmModalRunning{false};
 static std::atomic<uint64_t> s_confirmCloseTargetGen{0};
@@ -1238,15 +1253,25 @@ static void RequestCloseConfirmModalForGen(uint64_t gen)
   CServiceBroker::GetAppMessenger()->PostMsg(TMSG_CALLBACK, -1, -1, &cb);
 }
 
-void aml_dv_mark_deferred_desktop_reconcile()
+static unsigned int DesktopReconcileRequest(bool forceReapply, bool playbackStopped)
 {
-  s_pendingDeferredReconcile.store(true, std::memory_order_release);
-  s_pendingDeferredForceReapply.store(true, std::memory_order_release);
+  unsigned int flags = RECONCILE_PENDING;
+  if (forceReapply)
+    flags |= RECONCILE_FORCE;
+  if (playbackStopped)
+    flags |= RECONCILE_PLAYBACK_STOPPED;
+  return flags;
+}
+
+void aml_dv_mark_deferred_desktop_reconcile(bool forceReapply)
+{
+  s_pendingDeferredReconcile.fetch_or(DesktopReconcileRequest(forceReapply, false),
+                                      std::memory_order_acq_rel);
 }
 
 void aml_dv_on_playback_started_during_preview()
 {
-  aml_dv_mark_deferred_desktop_reconcile();
+  aml_dv_mark_deferred_desktop_reconcile(true);
   if (s_confirmModalRunning.load(std::memory_order_acquire))
     RequestCloseConfirmModalForGen(s_confirmModalGen.load(std::memory_order_acquire));
 }
@@ -1374,11 +1399,11 @@ static DesktopOutputSnapshot CommitDesktopPreviewDeltaToSettings(
   return CaptureDesktopSnapshot(s);
 }
 
-static void ApplyDesktopModeNow(bool forceTearDown)
+static void ApplyDesktopModeNow(bool forceTearDown, bool flushHdrSdr)
 {
   // Dedicated desktop-only hardware entry: acquires DV-core lock first, re-checks playback state,
   // and never clears s_dvPlaybackActive.
-  aml_dv_apply_desktop_start(forceTearDown);
+  aml_dv_apply_desktop_start(forceTearDown, flushHdrSdr);
 }
 
 static void VerifyDesktopRevert(const DesktopOutputSnapshot& prev)
@@ -1399,7 +1424,7 @@ static void VerifyDesktopRevert(const DesktopOutputSnapshot& prev)
             tx.valid, tx.curVic, tx.modeName, expectedMode, tx.fracRatePolicy, expectedFrac,
             tx.dvEnabled, tx.dvMode, tx.eotf, tx.colourSpace, tx.colourDepth, prevWire.outputMode,
             prevPlan.fmtAttr);
-  ApplyDesktopModeNow(true);
+  ApplyDesktopModeNow(true, true);
   tx = aml_read_hdmi_tx_wire_state();
   if (!aml_tx_matches_wire_plan(tx, prevWire.outputMode, prevPlan, aml_dv_edid_generation(),
                                 CurrentDisplayModeName(), CurrentFracRatePolicy()))
@@ -1410,14 +1435,16 @@ static void VerifyDesktopRevert(const DesktopOutputSnapshot& prev)
   }
 }
 
-static void FlushPendingDeferredReconcile()
+static bool FlushPendingDeferredReconcile()
 {
-  if (s_pendingDeferredReconcile.exchange(false, std::memory_order_acq_rel))
-  {
-    const bool deferredForce =
-        s_pendingDeferredForceReapply.exchange(false, std::memory_order_acq_rel);
-    QueueDesktopModeReconcile(false, deferredForce);
-  }
+  if (s_pendingDeferredReconcile.load(std::memory_order_relaxed) == 0 || aml_dv_playback_active() ||
+      s_desktopConfirmActive.load(std::memory_order_acquire) ||
+      aml_dv_is_desktop_preview_active() || s_revertingDesktopMode.load(std::memory_order_acquire))
+    return false;
+  const unsigned int flags = s_pendingDeferredReconcile.exchange(0, std::memory_order_acq_rel);
+  if (flags)
+    QueueDesktopModeReconcile(flags & RECONCILE_FORCE, flags & RECONCILE_PLAYBACK_STOPPED);
+  return flags != 0;
 }
 
 static void MarkInstanceStdOutputDirty()
@@ -1537,7 +1564,7 @@ static void RunInteractiveDesktopMutation(const InteractiveDesktopMutation& req,
       preview.type = candidate.type;
       preview.vp = candidate.vp;
       aml_dv_set_desktop_preview(preview);
-      ApplyDesktopModeNow(true);
+      ApplyDesktopModeNow(true, true);
 
       const AmlHdmiTxWireState previewTx = aml_read_hdmi_tx_wire_state();
       previewApplied =
@@ -1675,7 +1702,7 @@ static void RunInteractiveDesktopMutation(const InteractiveDesktopMutation& req,
               "(enabled {}->{}, gui {}->{}, type {}->{}, vp {}->{})",
               candidate.enabled, prev.enabled, candidate.guiMode, prev.guiMode,
               candidate.type, prev.type, candidate.vp, prev.vp);
-    ApplyDesktopModeNow(true);
+    ApplyDesktopModeNow(true, true);
     if (s->GetSettingsManager()->GetLoadGeneration() == req.loadGeneration)
       VerifyDesktopRevert(prev);
   }
@@ -1712,13 +1739,63 @@ static void QueueInteractiveDesktopMutation(const InteractiveDesktopMutation& re
   CServiceBroker::GetAppMessenger()->PostMsg(TMSG_CALLBACK, -1, -1, &callback);
 }
 
-static void ReconcileDesktopModeNow(bool interactive, bool forceReapply)
+static bool WaitForPlaybackStopSdr(const AmlHdmiTxWireState& tx,
+                                  bool playbackStopped,
+                                  uint64_t loadGen)
 {
-  if (aml_dv_playback_active() || s_desktopConfirmActive.load(std::memory_order_acquire))
+  const uint64_t playbackGen = aml_dv_playback_session_generation();
+  if (s_playbackStopSdrCheck && (s_playbackStopSdrCheck->playbackGen != playbackGen ||
+                                 s_playbackStopSdrCheck->loadGen != loadGen))
+    s_playbackStopSdrCheck.reset();
+
+  // A stop notification can arrive just before the kernel arms a transition.
+  constexpr auto armGrace = std::chrono::milliseconds(100);
+  constexpr auto workerSlack = std::chrono::milliseconds(50);
+  const auto now = std::chrono::steady_clock::now();
+  const int pendingMs = tx.hdrSdrPendingMs;
+  if (!s_playbackStopSdrCheck)
   {
-    s_pendingDeferredReconcile.store(true, std::memory_order_release);
-    if (forceReapply)
-      s_pendingDeferredForceReapply.store(true, std::memory_order_release);
+    if (!playbackStopped && pendingMs <= 0)
+      return false;
+
+    auto wait = armGrace;
+    if (pendingMs > 0)
+      wait = std::chrono::milliseconds(pendingMs) + workerSlack;
+    else if (pendingMs < 0)
+    {
+      CSysfsPath debounce{"/sys/module/hdmitx20/parameters/hdr_sdr_debounce_ms"};
+      const auto ms = debounce.Exists() ? debounce.Get<unsigned int>().value_or(1200) : 1200;
+      wait += std::chrono::milliseconds(ms);
+    }
+
+    s_playbackStopSdrCheck = PlaybackStopSdrCheck{playbackGen, loadGen, now + wait, pendingMs == 0};
+    return true;
+  }
+
+  auto& check = *s_playbackStopSdrCheck;
+  if (check.waitingForArm && pendingMs > 0)
+  {
+    check.waitingForArm = false;
+    check.due = now + std::chrono::milliseconds(pendingMs) + workerSlack;
+  }
+  if (check.due == std::chrono::steady_clock::time_point::max())
+    return false;
+  if (now < check.due)
+    return true;
+
+  // A stalled or rearmed worker may leave the status positive after the original deadline.
+  // Allow normal reconciliation then, without starting an unbounded series of passive waits.
+  check.due = std::chrono::steady_clock::time_point::max();
+  return false;
+}
+
+static void ReconcileDesktopModeNow(bool forceReapply, bool playbackStopped = false)
+{
+  if (aml_dv_playback_active() || s_desktopConfirmActive.load(std::memory_order_acquire) ||
+      aml_dv_is_desktop_preview_active())
+  {
+    s_pendingDeferredReconcile.fetch_or(DesktopReconcileRequest(forceReapply, playbackStopped),
+                                       std::memory_order_acq_rel);
     return;
   }
 
@@ -1746,6 +1823,20 @@ static void ReconcileDesktopModeNow(bool interactive, bool forceReapply)
       !edidChanged &&
       aml_tx_matches_wire_plan(liveTx, nextWire.outputMode, targetPlan, curEdidGen, expectedMode,
                                expectedFrac);
+  const bool flushHdrSdr = wireChanged || forceReapply || edidChanged;
+  const uint64_t loadGen = s->GetSettingsManager()->GetLoadGeneration();
+  const auto waitingForSdr = [&](const AmlHdmiTxWireState& tx)
+  {
+    if (!flushHdrSdr && nextWire.outputMode == DOLBY_VISION_OUTPUT_MODE_BYPASS && tx.valid &&
+        tx.curVic > 0 && tx.edidGen == curEdidGen && !tx.dvEnabled && !tx.eotf.empty() &&
+        !StringUtils::EqualsNoCase(tx.eotf, "SDR"))
+      return WaitForPlaybackStopSdr(tx, playbackStopped, loadGen);
+
+    s_playbackStopSdrCheck.reset();
+    return false;
+  };
+  if (waitingForSdr(liveTx))
+    return;
 
   const uint64_t cfgVer = s_desktopConfigVersion.load(std::memory_order_acquire);
   std::ostringstream sigStream;
@@ -1758,7 +1849,6 @@ static void ReconcileDesktopModeNow(bool interactive, bool forceReapply)
     s_reconcileFailCount = 0;
   }
 
-  (void)interactive;
   const bool needApply = (wireChanged || forceReapply || edidChanged || !liveMatches);
   bool skippedByRetryBudget = false;
   if (needApply)
@@ -1775,7 +1865,7 @@ static void ReconcileDesktopModeNow(bool interactive, bool forceReapply)
     }
     else
     {
-      ApplyDesktopModeNow(forceReapply || !liveMatches || edidChanged);
+      ApplyDesktopModeNow(forceReapply || !liveMatches || edidChanged, flushHdrSdr);
     }
   }
 
@@ -1791,11 +1881,12 @@ static void ReconcileDesktopModeNow(bool interactive, bool forceReapply)
         aml_tx_matches_wire_plan(postTx, nextWire.outputMode, targetPlan, curEdidGen, expectedMode,
                                  expectedFrac))
     {
+      s_playbackStopSdrCheck.reset();
       s_reconcileFailCount = 0;
       persist_current_resolution_ini_boot_hint(AmlVerifiedBootHint{
           expectedMode, expectedFrac, nextWire.outputMode, targetPlan, curEdidGen});
     }
-    else
+    else if (!waitingForSdr(postTx))
     {
       ++s_reconcileFailCount;
       CLog::Log(LOGWARNING,
@@ -1808,27 +1899,18 @@ static void ReconcileDesktopModeNow(bool interactive, bool forceReapply)
   }
 }
 
-static std::atomic<bool> s_reconcileQueued{false};
-static std::atomic<bool> s_reconcileInteractive{false};
-static std::atomic<bool> s_reconcileForceReapply{false};
-
 static void ReconcileDesktopMode(void*)
 {
-  s_reconcileQueued.store(false, std::memory_order_release);
-  const bool interactive = s_reconcileInteractive.exchange(false, std::memory_order_acq_rel);
-  const bool forceReapply = s_reconcileForceReapply.exchange(false, std::memory_order_acq_rel);
-  ReconcileDesktopModeNow(interactive, forceReapply);
+  const unsigned int flags = s_queuedDesktopReconcile.exchange(0, std::memory_order_acq_rel);
+  ReconcileDesktopModeNow(flags & RECONCILE_FORCE, flags & RECONCILE_PLAYBACK_STOPPED);
 }
 
-static void QueueDesktopModeReconcile(bool interactive, bool forceReapply)
+static void QueueDesktopModeReconcile(bool forceReapply, bool playbackStopped)
 {
   if (s_revertingDesktopMode.load(std::memory_order_acquire))
     return;
-  if (interactive)
-    s_reconcileInteractive.store(true, std::memory_order_release);
-  if (forceReapply)
-    s_reconcileForceReapply.store(true, std::memory_order_release);
-  if (s_reconcileQueued.exchange(true, std::memory_order_acq_rel))
+  if (s_queuedDesktopReconcile.fetch_or(DesktopReconcileRequest(forceReapply, playbackStopped),
+                                        std::memory_order_acq_rel))
     return;
   static MESSAGING::ThreadMessageCallback callback{ReconcileDesktopMode, nullptr};
   CServiceBroker::GetAppMessenger()->PostMsg(TMSG_CALLBACK, -1, -1, &callback);
@@ -2617,7 +2699,7 @@ void CDolbyVisionAML::ValidateOutputSettings()
       sync_legacy_dv_mode(s);
       if (edidChanged && s_desktopSnapshotReady.load(std::memory_order_acquire) &&
           !aml_dv_playback_active())
-        QueueDesktopModeReconcile(false, false);
+        QueueDesktopModeReconcile();
       return;
     }
 
@@ -2632,7 +2714,7 @@ void CDolbyVisionAML::ValidateOutputSettings()
     s->Save();
     s_desktopConfigVersion.fetch_add(1, std::memory_order_acq_rel);
     if (s_desktopSnapshotReady.load(std::memory_order_acquire) && !aml_dv_playback_active())
-      QueueDesktopModeReconcile(false, false);
+      QueueDesktopModeReconcile();
     if (type != previous || guiMode != previousGui || !processorValid)
       logM(LOGWARNING,
            "DV receiver capabilities changed: output type {} -> {}, gui mode {} -> {}, processor {} -> {} "
@@ -2762,8 +2844,24 @@ void CDolbyVisionAML::ApplyStdOutputSetting()
     SetStdSysfs("/sys/module/amdolby_vision/parameters/dv_std_ipt", true);
 }
 
-void CDolbyVisionAML::ProcessStdOutputCheck()
+void CDolbyVisionAML::ProcessOutputChecks()
 {
+  if (s_playbackStopSdrCheck &&
+      s_playbackStopSdrCheck->playbackGen != aml_dv_playback_session_generation())
+    s_playbackStopSdrCheck.reset();
+
+  if (!FlushPendingDeferredReconcile() && s_playbackStopSdrCheck &&
+      std::chrono::steady_clock::now() >= s_playbackStopSdrCheck->due && !aml_dv_playback_active() &&
+      !s_desktopConfirmActive.load(std::memory_order_acquire) && !aml_dv_is_desktop_preview_active() &&
+      s_queuedDesktopReconcile.load(std::memory_order_acquire) == 0)
+  {
+    const auto s = settings();
+    if (s && s->GetSettingsManager()->GetLoadGeneration() == s_playbackStopSdrCheck->loadGen)
+      ReconcileDesktopModeNow(false);
+    else
+      s_playbackStopSdrCheck.reset();
+  }
+
   constexpr auto delay = std::chrono::milliseconds(1500);
   if (m_stdOutputDirty.load() || m_requestedCheck.load() != PlaybackCheck::None)
   {
@@ -3038,10 +3136,7 @@ bool CDolbyVisionAML::Setup()
 
   // The kernel display state survives a Kodi crash. Reconcile both the
   // graphics input and output before drawing the new process's SDR GUI.
-  if (aml_dv_gui_output_mode() != DOLBY_VISION_OUTPUT_MODE_BYPASS)
-    aml_dv_apply_desktop_start(false);
-  else
-    aml_dv_apply_desktop_bypass();
+  aml_dv_apply_desktop_start(false, true);
 
   aml_dv_refresh_edid_generation();
   s_confirmedDesktopSnapshot = CaptureDesktopSnapshot(settings());
@@ -3326,7 +3421,7 @@ void ProcessPendingSettingEvents(void*)
   if (needSyncVsvdb)
     QueueVsvdbSettingsSync();
   if (needReconcile)
-    ReconcileDesktopModeNow(false, forceReapply);
+    ReconcileDesktopModeNow(forceReapply);
 }
 } // namespace
 
@@ -3531,7 +3626,7 @@ void CDolbyVisionAML::OnSettingAction(const std::shared_ptr<const CSetting>& set
         preview.dvHdmiFormat = candidateFmt;
 
       aml_dv_set_desktop_preview(preview);
-      ApplyDesktopModeNow(true);
+      ApplyDesktopModeNow(true, true);
 
       const AmlHdmiTxWireState previewTx = aml_read_hdmi_tx_wire_state();
       previewApplied =
@@ -3608,7 +3703,7 @@ void CDolbyVisionAML::OnSettingAction(const std::shared_ptr<const CSetting>& set
         if (!aml_tx_matches_wire_plan(postTx, targetWire.outputMode, targetPlan, startEdidGen,
                                       expectedMode, expectedFrac))
         {
-          ApplyDesktopModeNow(true);
+          ApplyDesktopModeNow(true, true);
           postTx = aml_read_hdmi_tx_wire_state();
         }
         if (aml_dv_edid_generation() == startEdidGen &&
@@ -3627,7 +3722,7 @@ void CDolbyVisionAML::OnSettingAction(const std::shared_ptr<const CSetting>& set
       else
       {
         CLog::Log(LOGERROR, "CDolbyVisionAML: failed to persist confirmed HDMI format (or state/TX/playback drifted), reverting");
-        ApplyDesktopModeNow(true);
+        ApplyDesktopModeNow(true, true);
         if (s->GetSettingsManager()->GetLoadGeneration() == loadGeneration)
           VerifyDesktopRevert(snap);
       }
@@ -3638,7 +3733,7 @@ void CDolbyVisionAML::OnSettingAction(const std::shared_ptr<const CSetting>& set
       CLog::Log(LOGINFO,
                 "CDolbyVisionAML: desktop HDMI format change ({}) not confirmed, keeping previous",
                 candidateFmt);
-      ApplyDesktopModeNow(true);
+      ApplyDesktopModeNow(true, true);
       if (s->GetSettingsManager()->GetLoadGeneration() == loadGeneration)
         VerifyDesktopRevert(snap);
     }
@@ -3682,7 +3777,7 @@ void CDolbyVisionAML::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
           aml_dv_push_l5_flags();
           aml_dv_push_osd_srgb();
           aml_dv_push_hdr10_dynamic_l1();
-          ReconcileDesktopModeNow(false, true);
+          ReconcileDesktopModeNow(true);
         },
         nullptr};
     CServiceBroker::GetAppMessenger()->PostMsg(TMSG_CALLBACK, -1, -1, &wakeCb);
@@ -3698,7 +3793,7 @@ void CDolbyVisionAML::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
         [](void*)
         {
           aml_dv_restore_gui_osd_max();
-          ReconcileDesktopModeNow(false, false);
+          ReconcileDesktopModeNow(false, true);
         },
         nullptr};
     CServiceBroker::GetAppMessenger()->PostMsg(TMSG_CALLBACK, -1, -1, &stopCb);

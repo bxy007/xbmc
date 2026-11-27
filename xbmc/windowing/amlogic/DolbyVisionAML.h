@@ -24,7 +24,7 @@ public:
   // Setup
   bool Setup();
   static void ValidateOutputSettings();
-  void ProcessStdOutputCheck();
+  void ProcessOutputChecks();
   void MarkStdOutputDirty() { m_stdOutputDirty.store(true); }
 
   // implementation of IAnnouncer

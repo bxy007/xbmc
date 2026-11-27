@@ -248,9 +248,8 @@ private:
   int64_t m_prevSinceMs;
 };
 void aml_dv_start(bool force = false);
-void aml_dv_apply_desktop_bypass();
-bool aml_dv_apply_desktop_start(bool force = false);
-void aml_dv_mark_deferred_desktop_reconcile();
+bool aml_dv_apply_desktop_start(bool force, bool flushHdrSdr);
+void aml_dv_mark_deferred_desktop_reconcile(bool forceReapply);
 uint64_t aml_dv_playback_session_generation();
 void aml_dv_process_deferred_close();
 void aml_dv_set_subtitles(bool visible);
@@ -541,6 +540,7 @@ struct AmlHdmiTxWireState
   unsigned int dvMode{DOLBY_VISION_OUTPUT_MODE_BYPASS};
   int curVic{0};
   int fracRatePolicy{-1};
+  int hdrSdrPendingMs{-1}; // -1 on kernels without this TX status field
   std::string modeName;
   std::string vicMode;
   std::string colourDepth;
