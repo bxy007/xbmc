@@ -87,6 +87,7 @@ static std::atomic<bool> aml_hdr10plus_attr_override{false};
 static std::atomic<int> s_activeDvHdmiFormat{AML_HDMI_FMT_AUTO};
 bool aml_linux_osd_sdr8 = true;
 static std::atomic<bool> s_guiPqIsFinalStage{false};
+static std::atomic<bool> s_pendingPqOutputState{false};
 static std::atomic<bool> aml_bdj_overlay_active{false};
 static std::atomic<bool> s_dvDiscSession{false};
 static std::atomic<bool> s_dvPlaybackActive{false};
@@ -1686,23 +1687,58 @@ unsigned int aml_dv_dolby_vision_mode()
     return DOLBY_VISION_OUTPUT_MODE_BYPASS;
 }
 
-static void aml_apply_pq_input_state(StreamHdrType hdrType, unsigned int bitDepth = 0,
-                                     std::optional<unsigned int> override_mode = std::nullopt)
-{
-  aml_set_linux_osd_sdr8(hdrType, bitDepth, override_mode);
+static bool aml_has_hdr10_graphics(StreamHdrType hdrType);
 
-  const bool engine_on_after = override_mode.has_value()
-      ? (override_mode.value() != DOLBY_VISION_OUTPUT_MODE_BYPASS)
-      : aml_is_dv_enable();
-  aml_set_osd_pq_bypass(engine_on_after ? StreamHdrType::HDR_TYPE_NONE : hdrType);
+static constexpr auto OSD_PQ_BYPASS_PATH = "/sys/module/am_vecm/parameters/osd_pq_bypass";
+
+static bool aml_set_osd_pq_bypass(bool enable)
+{
+  CSysfsPath bypass{OSD_PQ_BYPASS_PATH};
+  if (!bypass.Exists())
+  {
+    if (enable)
+      CLog::Log(LOGERROR, "Missing native PQ OSD control {}", OSD_PQ_BYPASS_PATH);
+    return !enable;
+  }
+
+  const char value = enable ? 'Y' : 'N';
+  const std::string expected(1, value);
+  if (bypass.Get<std::string>() == expected)
+    return true;
+  if (aml_write_hdmi_setting(OSD_PQ_BYPASS_PATH, value) && bypass.Get<std::string>() == expected)
+    return true;
+
+  CLog::Log(LOGERROR, "Could not verify {} = {}", OSD_PQ_BYPASS_PATH, value);
+  return false;
 }
 
 static void aml_apply_pq_output_state(StreamHdrType hdrType, unsigned int bitDepth = 0,
-                                      std::optional<unsigned int> override_mode = std::nullopt)
+                                      std::optional<unsigned int> overrideMode = std::nullopt)
 {
-  aml_set_transfer_pq(hdrType, bitDepth, override_mode);
+  const bool dvEnabled = aml_is_dv_enable();
+  if (!dvEnabled)
+    overrideMode = DOLBY_VISION_OUTPUT_MODE_BYPASS;
+  if (dvEnabled && CSysfsPath(DV_COMMITTED_MODE_PATH).Exists())
+  {
+    const int committed = aml_read_committed_dv_output_mode();
+    if (committed < 0 || committed >= static_cast<int>(DOLBY_VISION_OUTPUT_MODE_BYPASS))
+    {
+      // Enable can precede the first Dolby VSYNC, especially at playback startup.
+      s_pendingPqOutputState.store(true, std::memory_order_relaxed);
+      if (aml_gui_pq_is_final_stage())
+        return;
+      aml_set_transfer_pq(hdrType, bitDepth, overrideMode);
+      return;
+    }
+  }
 
-  aml_set_osd_pq_bypass(aml_is_dv_enable() ? StreamHdrType::HDR_TYPE_NONE : hdrType);
+  // A DV stream may be playing its HDR10-compatible base layer in Bypass.
+  const bool nativePq = !dvEnabled && aml_has_hdr10_graphics(hdrType);
+  const bool bypassVerified = aml_set_osd_pq_bypass(nativePq);
+  s_pendingPqOutputState.store(!bypassVerified && CSysfsPath(OSD_PQ_BYPASS_PATH).Exists(),
+                               std::memory_order_relaxed);
+  s_guiPqIsFinalStage.store(nativePq && bypassVerified, std::memory_order_relaxed);
+  aml_set_transfer_pq(hdrType, bitDepth, overrideMode);
 }
 
 void aml_dv_wait_video_off(int timeout)
@@ -2711,7 +2747,7 @@ static std::optional<unsigned int> aml_dv_on_impl(
   }
 
   if (liveRequest)
-    aml_apply_pq_input_state(hdrType, 0, runtimePlan.effectiveMode);
+    aml_set_linux_osd_sdr8(hdrType, 0, runtimePlan.effectiveMode);
 
   vs10_conversion.store(is_vs10_conversion, std::memory_order_relaxed);
 
@@ -2858,18 +2894,23 @@ static std::optional<unsigned int> aml_dv_on_impl(
     {
       // The previous target is IPT, so this restoration cannot re-enter the IPT exit path.
       if (liveRequest)
-        aml_apply_pq_input_state(hdrType, 0, existing_mode);
+        aml_set_linux_osd_sdr8(hdrType, 0, existing_mode);
       if (!aml_dv_on_impl(existing_mode, true, nullptr, nullptr, &*previousIptPlan))
         CLog::Log(LOGWARNING, "Could not restore previous IPT output after failed handoff");
     }
     return std::nullopt;
   }
 
-  if (!aml_dv_update_disc_vsif_hold(hdr10OverIpt ? DOLBY_VISION_OUTPUT_MODE_HDR10 : mode))
+  if (!aml_dv_update_disc_vsif_hold(hdr10OverIpt ? DOLBY_VISION_OUTPUT_MODE_HDR10 : mode) ||
+      (modeChange &&
+       !aml_write_hdmi_setting("/sys/module/amdolby_vision/parameters/dolby_vision_mode", mode)) ||
+      !aml_write_hdmi_setting("/sys/module/amdolby_vision/parameters/dolby_vision_policy",
+                             DOLBY_VISION_FORCE_OUTPUT_MODE) ||
+      !aml_write_hdmi_setting("/sys/module/amdolby_vision/parameters/dolby_vision_enable", 'Y'))
+  {
+    vs10_conversion.store(was_converting, std::memory_order_relaxed);
     return std::nullopt;
-  if (modeChange) CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_mode", mode);
-  CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_policy", DOLBY_VISION_FORCE_OUTPUT_MODE);
-  CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_enable", "Y");
+  }
 
   bool deferDisplayRefresh = s_dvTargetModeFollows;
   if (modeChange)
@@ -2980,7 +3021,7 @@ static void aml_dv_clear_stream_metadata()
 
 static bool aml_dv_off_impl(bool restoreFollows,
                            bool desktopWireWriteFollows,
-                           bool explicitPlaybackExit = false)
+                           std::optional<StreamHdrType> playbackExit = std::nullopt)
 {
   CDVCoreGuard dvlock(__FUNCTION__);
   if (!dvlock.Owns())
@@ -2996,7 +3037,7 @@ static bool aml_dv_off_impl(bool restoreFollows,
   std::optional<CAmlHdmiWireGuard> wire;
   AmlHdmiTxWireState previousTx;
   bool leavingIpt = false;
-  if (explicitPlaybackExit)
+  if (playbackExit)
   {
     wire.emplace(__FUNCTION__);
     if (!wire->Serialised())
@@ -3006,6 +3047,11 @@ static bool aml_dv_off_impl(bool restoreFollows,
                  aml_tx_has_dv_transport(previousTx);
     if (leavingIpt && (!previousTx.valid || previousTx.curVic <= 0 || previousTx.dvTransport < 0 ||
                        previousTx.appliedDvTransport < 0 || !CSysfsPath(DV_COMMITTED_MODE_PATH).Exists()))
+      return false;
+
+    // Native HDR2 can run as soon as follow-source policy releases Dolby.
+    if (!aml_set_osd_pq_bypass(aml_has_hdr10_graphics(*playbackExit)) ||
+        !aml_dv_update_disc_vsif_hold(DOLBY_VISION_OUTPUT_MODE_BYPASS))
       return false;
   }
 
@@ -3045,15 +3091,13 @@ static bool aml_dv_off_impl(bool restoreFollows,
     CAmlDvWireStep step("dv_policy_follow");
     CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_policy", DOLBY_VISION_FOLLOW_SOURCE);
   }
-  if (explicitPlaybackExit && !aml_dv_update_disc_vsif_hold(DOLBY_VISION_OUTPUT_MODE_BYPASS))
-    return false;
   if (modeChange) aml_dv_toggle_frame(DOLBY_VISION_OUTPUT_MODE_BYPASS);
   {
     CAmlDvWireStep step("dv_enable_N");
     constexpr auto enablePath = "/sys/module/amdolby_vision/parameters/dolby_vision_enable";
-    if (explicitPlaybackExit)
+    if (playbackExit)
     {
-      if (!aml_write_hdmi_setting(enablePath, "N"))
+      if (!aml_write_hdmi_setting(enablePath, "N") || aml_is_dv_enable())
         return false;
     }
     else if (desktopWireWriteFollows)
@@ -3061,6 +3105,8 @@ static bool aml_dv_off_impl(bool restoreFollows,
     else
       CSysfsPath(enablePath, "N");
   }
+  if (playbackExit)
+    aml_apply_pq_output_state(*playbackExit);
   aml_dv_publish_vs10_output(false);
 
   // Finally reset back to bypass for consistency.
@@ -3072,7 +3118,7 @@ static bool aml_dv_off_impl(bool restoreFollows,
   {
     CAmlDvWireStep step("dv_mode_bypass");
     constexpr auto modePath = "/sys/module/amdolby_vision/parameters/dolby_vision_mode";
-    if (explicitPlaybackExit)
+    if (playbackExit)
     {
       if (!aml_write_hdmi_setting(modePath, DOLBY_VISION_OUTPUT_MODE_BYPASS))
         return false;
@@ -3112,7 +3158,8 @@ static bool aml_dv_off_impl(bool restoreFollows,
       (restoreFollows && (aml_linux_force_422 || aml_hdr10plus_attr_override || had_hdmi_fmt_override));
   if (!desktopWireWriteFollows && !restoreFollows && aml_kodi_restore_cd_cs())
   {
-    write_current_resolution_ini();
+    if (!write_current_resolution_ini() && playbackExit)
+      return false;
   }
   else if (existing_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL ||
            (was_ipt && dv_type == DV_TYPE_DISPLAY_LED))
@@ -3326,7 +3373,7 @@ void aml_dv_set_vs10_mode(AmlVs10Action action)
   }
   else if (aml_is_dv_enable() || aml_tx_has_dv_transport(aml_read_hdmi_tx_wire_state()))
   {
-    if (aml_dv_off_impl(false, false, true))
+    if (aml_dv_off_impl(false, false, hdrType))
       applied = DOLBY_VISION_OUTPUT_MODE_BYPASS;
   }
   else if (aml_dv_update_disc_vsif_hold(DOLBY_VISION_OUTPUT_MODE_BYPASS))
@@ -3335,7 +3382,7 @@ void aml_dv_set_vs10_mode(AmlVs10Action action)
   }
 
   const unsigned int actual = applied ? *applied : aml_live_dv_output_mode();
-  aml_apply_pq_input_state(hdrType, 0, actual);
+  aml_set_linux_osd_sdr8(hdrType, 0, actual);
   aml_apply_pq_output_state(hdrType, 0, actual);
   s_dvOutputGeneration.fetch_add(1, std::memory_order_release);
   if (!applied)
@@ -3425,27 +3472,33 @@ static bool aml_dv_open_impl(StreamHdrType hdrType,
   CLog::Log(LOGDEBUG, "AMLUtils::{} - Checking DV for DV mode: [{}], DV type: [{}]", __FUNCTION__, aml_dv_mode_to_string(dv_mode), aml_dv_type_to_string(aml_dv_type()));
   if (dv_mode == DV_MODE_ON || dv_mode == DV_MODE_ON_DEMAND)
   {
+    if (nativeOutput && aml_is_dv_enable() && !aml_set_osd_pq_bypass(aml_has_hdr10_graphics(hdrType)))
+    {
+      aml_apply_pq_output_state(hdrType, bitDepth);
+      return false;
+    }
+
     if (swDecoded)
     {
       logM(LOGINFO, "aml_dv_open: software-decoded video, forcing VS10 Bypass (no hardware video layer)");
-      aml_apply_pq_input_state(hdrType, bitDepth, DOLBY_VISION_OUTPUT_MODE_BYPASS);
       if (aml_is_dv_enable())
         aml_dv_off();
       else
         write_current_resolution_ini();
-      aml_apply_pq_output_state(hdrType, bitDepth, DOLBY_VISION_OUTPUT_MODE_BYPASS);
+      aml_set_linux_osd_sdr8(hdrType, bitDepth);
+      aml_apply_pq_output_state(hdrType, bitDepth);
       return true;
     }
 
     if (bypassWcg)
     {
       logM(LOGDEBUG, "SDR BT.2020 detected, bypassing VS10 SDR10 to preserve gamut");
-      aml_apply_pq_input_state(hdrType, bitDepth, DOLBY_VISION_OUTPUT_MODE_BYPASS);
       if (aml_is_dv_enable())
         aml_dv_off();
       else
         write_current_resolution_ini();
-      aml_apply_pq_output_state(hdrType, bitDepth, DOLBY_VISION_OUTPUT_MODE_BYPASS);
+      aml_set_linux_osd_sdr8(hdrType, bitDepth);
+      aml_apply_pq_output_state(hdrType, bitDepth);
       const auto open_ms_early = std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now() - t_open_start).count();
       logM(LOGDEBUG, "aml_dv_open TIMING: total={}ms hdrType={} bitDepth={} exit=SDR_BT2020_BYPASS",
@@ -3454,33 +3507,36 @@ static bool aml_dv_open_impl(StreamHdrType hdrType,
     }
 
     unsigned int vs10_mode = stream_vs10_mode;
-    aml_apply_pq_input_state(hdrType, bitDepth, vs10_mode);
-
     if (vs10_mode != DOLBY_VISION_OUTPUT_MODE_BYPASS)
     {
+      aml_set_linux_osd_sdr8(hdrType, bitDepth, vs10_mode);
       if (dv_mode == DV_MODE_ON_DEMAND)
         aml_dv_reset_osd_max();
       const auto applied =
           aml_dv_on_impl(vs10_mode, false, targetRes, targetMode, precomputedPlan, pendingIptExit);
       vs10_mode = applied ? *applied : aml_live_dv_output_mode();
-      aml_apply_pq_input_state(hdrType, bitDepth, vs10_mode);
+      aml_set_linux_osd_sdr8(hdrType, bitDepth, vs10_mode);
       if (!applied)
       {
         aml_apply_pq_output_state(hdrType, bitDepth, vs10_mode);
         return false;
       }
     }
-    else if (aml_is_dv_enable() && vs10_mode == DOLBY_VISION_OUTPUT_MODE_BYPASS) // DV BYPASS, and it is on - then switch it off.
-      aml_dv_off();
     else
-      write_current_resolution_ini();
+    {
+      if (aml_is_dv_enable())
+        aml_dv_off();
+      else
+        write_current_resolution_ini();
+      aml_set_linux_osd_sdr8(hdrType, bitDepth);
+    }
 
     bool content_is_dv(hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION);
     CLog::Log(LOGDEBUG, "AMLUtils::{} - DV is [{}], requested with vs10 mode: [{}], set for: [{}]",  __FUNCTION__, aml_is_dv_enable(), aml_dv_output_mode_to_string(vs10_mode), content_is_dv ? "content" : "mapping");
   }
   else
   {
-    aml_apply_pq_input_state(hdrType, bitDepth);
+    aml_set_linux_osd_sdr8(hdrType, bitDepth);
     write_current_resolution_ini();
   }
 
@@ -3662,7 +3718,7 @@ static void aml_dv_close_impl(uint64_t closeGen)
 
   if (gui_keep_ok)
   {
-    aml_apply_pq_input_state(StreamHdrType::HDR_TYPE_NONE, 0, gui_output_mode);
+    aml_set_linux_osd_sdr8(StreamHdrType::HDR_TYPE_NONE, 0, gui_output_mode);
     aml_apply_pq_output_state(StreamHdrType::HDR_TYPE_NONE, 0, gui_output_mode);
     aml_dv_set_osd_max(aml_dv_osd_max_nits(gui_output_mode));
     const auto close_ms_early = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -3678,7 +3734,7 @@ static void aml_dv_close_impl(uint64_t closeGen)
       sink_supports_dv &&
       ((existing_mode == DOLBY_VISION_OUTPUT_MODE_IPT) || (existing_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)))
   {
-    aml_apply_pq_input_state(StreamHdrType::HDR_TYPE_NONE, 0, DOLBY_VISION_OUTPUT_MODE_IPT);
+    aml_set_linux_osd_sdr8(StreamHdrType::HDR_TYPE_NONE, 0, DOLBY_VISION_OUTPUT_MODE_IPT);
     aml_apply_pq_output_state(StreamHdrType::HDR_TYPE_NONE, 0, DOLBY_VISION_OUTPUT_MODE_IPT);
     aml_dv_reset_osd_max();
     const auto close_ms_keep = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -3690,7 +3746,7 @@ static void aml_dv_close_impl(uint64_t closeGen)
   }
 
   if (!gui_wants_engine)
-    aml_apply_pq_input_state(StreamHdrType::HDR_TYPE_NONE, 0);
+    aml_set_linux_osd_sdr8(StreamHdrType::HDR_TYPE_NONE, 0);
 
   bool forceGuiRestart = false;
   if (aml_is_dv_enable() && !gui_wants_engine)
@@ -3892,6 +3948,24 @@ void aml_dv_display_trigger()
 void aml_dv_display_trigger_tick()
 {
   aml_dv_process_deferred_close();
+  if (s_pendingPqOutputState.load(std::memory_order_relaxed))
+  {
+    static int64_t nextOsdCheck = 0;
+    const int64_t now = aml_steady_ms();
+    if (now >= nextOsdCheck)
+    {
+      nextOsdCheck = now + kDvTriggerRetryMs;
+      CDVCoreGuard dvlock(__FUNCTION__, CDVCoreGuard::Acquire::TryOnce);
+      if (dvlock.Owns() && s_pendingPqOutputState.load(std::memory_order_relaxed))
+      {
+        const auto hdrType = aml_dv_playback_active()
+                                 ? CServiceBroker::GetDataCacheCore().GetVideoHdrType()
+                                 : StreamHdrType::HDR_TYPE_NONE;
+        aml_apply_pq_output_state(hdrType);
+      }
+    }
+  }
+
   if (!s_dvTriggerPending.load(std::memory_order_relaxed))
     return;
 
@@ -3950,10 +4024,10 @@ void aml_dv_start(bool force)
     return;
   }
   aml_dv_set_osd_max(aml_dv_osd_max_nits(mode));
-  aml_apply_pq_input_state(StreamHdrType::HDR_TYPE_NONE, 0, mode);
+  aml_set_linux_osd_sdr8(StreamHdrType::HDR_TYPE_NONE, 0, mode);
   const unsigned int actual = aml_dv_on(mode, force);
   if (actual != mode)
-    aml_apply_pq_input_state(StreamHdrType::HDR_TYPE_NONE, 0, actual);
+    aml_set_linux_osd_sdr8(StreamHdrType::HDR_TYPE_NONE, 0, actual);
   aml_apply_pq_output_state(StreamHdrType::HDR_TYPE_NONE, 0, actual);
 }
 
@@ -4012,7 +4086,7 @@ static bool aml_dv_apply_desktop_bypass(bool flushHdrSdr)
   const uint64_t playbackGen = aml_dv_playback_session_generation();
   const uint64_t previewGen = s_desktopPreviewGeneration.load(std::memory_order_acquire);
 
-  aml_apply_pq_input_state(StreamHdrType::HDR_TYPE_NONE, 0);
+  aml_set_linux_osd_sdr8(StreamHdrType::HDR_TYPE_NONE, 0);
   const bool wasDvEnabled = aml_is_dv_enable();
   if (wasDvEnabled)
     aml_dv_off_impl(true, flushHdrSdr);
@@ -4248,19 +4322,6 @@ static bool aml_has_hdr10_graphics(StreamHdrType hdrType)
     default:
       return false;
   }
-}
-
-void aml_set_osd_pq_bypass(StreamHdrType hdrType)
-{
-  // A DV stream can be playing its HDR10-compatible base layer with Core2
-  // disabled. Its GUI is already PQ too; do not convert it a second time.
-  const bool enable = aml_has_hdr10_graphics(hdrType);
-
-  s_guiPqIsFinalStage.store(enable, std::memory_order_relaxed);
-
-  CSysfsPath("/sys/module/am_vecm/parameters/osd_pq_bypass", enable);
-  logComponentM(LOGDEBUG, LOGVIDEO, "am_vecm osd_pq_bypass [{}], gui shader is final transfer stage [{}]",
-       enable ? "enabled" : "disabled", enable ? "yes" : "no");
 }
 
 bool aml_gui_pq_is_final_stage()
@@ -5518,7 +5579,7 @@ void aml_dv_set_disc_session(bool active)
     {
       logM(LOGDEBUG, "aml_dv_set_disc_session - disc session ended with DV engine kept alive, tearing down");
       aml_dv_off();
-      aml_apply_pq_input_state(StreamHdrType::HDR_TYPE_NONE, 0);
+      aml_set_linux_osd_sdr8(StreamHdrType::HDR_TYPE_NONE, 0);
       aml_apply_pq_output_state(StreamHdrType::HDR_TYPE_NONE, 0);
     }
     CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_vsif_hold", 0);
