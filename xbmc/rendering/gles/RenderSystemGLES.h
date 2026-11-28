@@ -163,6 +163,7 @@ public:
   void ReleaseShaders();
   void EnableGUIShader(ShaderMethodGLES method);
   void DisableGUIShader();
+  bool IsGuiPqOutputActive() const;
 
   GLint GUIShaderGetPos();
   GLint GUIShaderGetCol();
@@ -212,5 +213,27 @@ protected:
 
 namespace KODI::GLES
 {
+class CScopedDisableDither
+{
+public:
+  explicit CScopedDisableDither(bool disable) : m_restore(disable && glIsEnabled(GL_DITHER))
+  {
+    if (m_restore)
+      glDisable(GL_DITHER);
+  }
+
+  ~CScopedDisableDither()
+  {
+    if (m_restore)
+      glEnable(GL_DITHER);
+  }
+
+  CScopedDisableDither(const CScopedDisableDither&) = delete;
+  CScopedDisableDither& operator=(const CScopedDisableDither&) = delete;
+
+private:
+  const bool m_restore;
+};
+
 bool UsesFixedAttributeLocationsForShader(const std::string& vertexShaderName);
 }

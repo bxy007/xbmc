@@ -25,7 +25,11 @@ precision highp float;
 #else
 precision mediump float;
 #endif
+#if defined(KODI_COMPOSITE_CONVERT)
+uniform highp sampler2D m_samp0;
+#else
 uniform sampler2D m_samp0;
+#endif
 uniform lowp vec4 m_unicol;
 varying vec4 m_cord0;
 uniform float m_sdrPeak;
@@ -113,16 +117,14 @@ vec3 convertGuiForPqOutput(vec3 x)
   x = pow(x, vec3(ST2084_m2));
 
   // Dither PQ output to reduce visible banding/stepping in gradients.
-#if defined(KODI_COMPOSITE_CONVERT)
-  highp float ditherGate = step(m_guiCompositeDither, 0.5);
-#else
-  highp float ditherGate = 1.0;
+#if !defined(KODI_COMPOSITE_CONVERT)
+  float dither = (interleavedGradientNoise(gl_FragCoord.xy) - 0.5) * mix(1.0 / 1024.0, 1.0 / 255.0, step(0.5, m_guiDither8));
+  x += vec3(dither);
 #endif
-  float dither = (interleavedGradientNoise(gl_FragCoord.xy) - 0.5) * mix(1.0 / 1024.0, 1.0 / 255.0, step(0.5, m_guiDither8)) * ditherGate;
-  x = clamp(x + vec3(dither), vec3(0.0), vec3(1.0));
-
-  return x;
+  return clamp(x, vec3(0.0), vec3(1.0));
 }
+
+// GUI PQ quantization helpers
 
 void main ()
 {
@@ -131,14 +133,33 @@ void main ()
   rgb = texture2D(m_samp0, m_cord0.xy).rgba * m_unicol;
 
 #if defined(KODI_COMPOSITE_CONVERT)
-  float compAlpha = rgb.a;
-  if (compAlpha > 0.001)
-    rgb.rgb /= compAlpha;
+  highp float compAlpha = rgb.a;
+  highp float alpha8 = guiAlpha8(compAlpha);
+  if (alpha8 < 0.5)
+  {
+    gl_FragColor = vec4(0.0);
+    return;
+  }
+  rgb.rgb /= compAlpha;
 #endif
 
 #if defined(KODI_TRANSFER_PQ)
   if (rgb.a > 0.0 && m_guiTransferBypass < 0.5)
+  {
     rgb.rgb = convertGuiForPqOutput(rgb.rgb);
+#if defined(KODI_COMPOSITE_CONVERT)
+    highp float width = guiPqDitherWidth(m_guiDither8);
+    if (m_guiCompositeDither <= 0.5)
+    {
+      width *= alpha8 / 255.0;
+#if defined(KODI_LIMITED_RANGE)
+      width *= 219.0 / 255.0;
+#endif
+    }
+    gl_FragColor = quantizeGuiPq8(rgb.rgb, alpha8, interleavedGradientNoise(gl_FragCoord.xy), width);
+    return;
+#endif
+  }
 #elif defined(KODI_TRANSFER_HDR)
   if (rgb.a > 0.0 && m_guiTransferBypass < 0.5)
     rgb.rgb = adjustGuiForHdrOutput(rgb.rgb);
@@ -164,12 +185,13 @@ void main ()
 #endif
 
 #if defined(KODI_COMPOSITE_CONVERT)
-  rgb.rgb *= compAlpha;
-#if defined(KODI_TRANSFER_PQ) || defined(KODI_TRANSFER_HDR)
+  rgb.a = alpha8 / 255.0;
+  rgb.rgb *= rgb.a;
+#if defined(KODI_TRANSFER_HDR)
   if (m_guiTransferBypass < 0.5 && m_guiCompositeDither > 0.5)
   {
     highp float outDither = (interleavedGradientNoise(gl_FragCoord.xy) - 0.5) * mix(1.0 / 1024.0, 1.0 / 255.0, step(0.5, m_guiDither8));
-    rgb.rgb = clamp(rgb.rgb + vec3(outDither), vec3(0.0), vec3(compAlpha));
+    rgb.rgb = clamp(rgb.rgb + vec3(outDither * rgb.a), vec3(0.0), vec3(rgb.a));
   }
 #endif
 #endif

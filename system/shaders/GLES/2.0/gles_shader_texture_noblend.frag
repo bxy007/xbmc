@@ -25,7 +25,11 @@ precision highp float;
 #else
 precision mediump float;
 #endif
+#if defined(KODI_PREMULTIPLIED_ALPHA) && (defined(KODI_TRANSFER_PQ) || defined(KODI_HDR_PGS_PQ_OUTPUT))
+uniform highp sampler2D m_samp0;
+#else
 uniform sampler2D m_samp0;
+#endif
 varying vec4 m_cord0;
 uniform float m_sdrPeak;
 uniform float m_sdrSaturation;
@@ -114,10 +118,11 @@ vec3 convertGuiForPqOutput(vec3 x)
   x = pow(x, vec3(ST2084_m2));
 
   // Dither PQ output to reduce visible banding/stepping in gradients.
+#if !defined(KODI_PREMULTIPLIED_ALPHA)
   float dither = (interleavedGradientNoise(gl_FragCoord.xy) - 0.5) * mix(1.0 / 1024.0, 1.0 / 255.0, step(0.5, m_guiDither8));
-  x = clamp(x + vec3(dither), vec3(0.0), vec3(1.0));
-
-  return x;
+  x += vec3(dither);
+#endif
+  return clamp(x, vec3(0.0), vec3(1.0));
 }
 
 #if defined(KODI_HDR_PGS_PQ_OUTPUT) || defined(KODI_HDR_PGS_SDR_OUTPUT)
@@ -166,8 +171,7 @@ vec3 convertHdrPgsForPqOutput(vec3 pq)
   if (maxC > targetNorm)
     linear *= targetNorm / maxC;
 
-  float dither = (interleavedGradientNoise(gl_FragCoord.xy) - 0.5) * mix(1.0 / 1024.0, 1.0 / 255.0, step(0.5, m_guiDither8));
-  return clamp(encodePQ(linear) + vec3(dither), vec3(0.0), vec3(1.0));
+  return encodePQ(linear);
 }
 #endif
 
@@ -204,10 +208,11 @@ vec3 convertSdrImageSubsForPqOutput(vec3 x)
   x = (ST2084_c1 + ST2084_c2 * x_pq) / (1.0 + ST2084_c3 * x_pq);
   x = pow(x, vec3(ST2084_m2));
 
+#if !defined(KODI_PREMULTIPLIED_ALPHA)
   float dither = (interleavedGradientNoise(gl_FragCoord.xy) - 0.5) * mix(1.0 / 1024.0, 1.0 / 255.0, step(0.5, m_guiDither8));
-  x = clamp(x + vec3(dither), vec3(0.0), vec3(1.0));
-
-  return x;
+  x += vec3(dither);
+#endif
+  return clamp(x, vec3(0.0), vec3(1.0));
 }
 #endif
 
@@ -233,6 +238,8 @@ vec3 convertHdrPgsForSdrOutput(vec3 pq)
 }
 #endif
 
+// GUI PQ quantization helpers
+
 void main ()
 {
   vec4 rgb;
@@ -245,7 +252,20 @@ void main ()
   gl_FragColor = rgb;
 #else
 #if defined(KODI_PREMULTIPLIED_ALPHA)
-  float pmaAlpha = rgb.a;
+  highp float pmaAlpha = rgb.a;
+#if defined(KODI_HDR_PGS_PQ_OUTPUT) || (defined(KODI_SDR_IMAGE_SUBS) && defined(KODI_TRANSFER_PQ))
+  const bool quantizePq = true;
+#elif defined(KODI_TRANSFER_PQ)
+  bool quantizePq = m_guiTransferBypass < 0.5;
+#endif
+#if defined(KODI_TRANSFER_PQ) || defined(KODI_HDR_PGS_PQ_OUTPUT)
+  highp float alpha8 = guiAlpha8(pmaAlpha);
+  if (quantizePq && alpha8 < 0.5)
+  {
+    gl_FragColor = vec4(0.0);
+    return;
+  }
+#endif
   if (pmaAlpha <= 0.001)
     discard;
   rgb.rgb /= pmaAlpha;
@@ -263,6 +283,15 @@ void main ()
   rgb.rgb = convertHdrPgsForPqOutput(rgb.rgb);
 #elif defined(KODI_HDR_PGS_SDR_OUTPUT)
   rgb.rgb = convertHdrPgsForSdrOutput(rgb.rgb);
+#endif
+
+#if defined(KODI_PREMULTIPLIED_ALPHA) && (defined(KODI_TRANSFER_PQ) || defined(KODI_HDR_PGS_PQ_OUTPUT))
+  if (quantizePq)
+  {
+    gl_FragColor = quantizeGuiPq8(rgb.rgb, alpha8, interleavedGradientNoise(gl_FragCoord.xy),
+                           guiPqDitherWidth(m_guiDither8));
+    return;
+  }
 #endif
 
 #if defined(KODI_LIMITED_RANGE)

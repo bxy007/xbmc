@@ -102,6 +102,60 @@ thread_local size_t tlsGuiRenderTimerHead{0};
 thread_local size_t tlsGuiRenderTimerTail{0};
 thread_local bool tlsGuiRenderTimerActive{false};
 
+bool IsExactGuiBlit(unsigned int width,
+                    unsigned int height,
+                    const GLint viewport[4],
+                    const CMatrixGL& model,
+                    const CMatrixGL& projection,
+                    const CRect* quads,
+                    size_t quadCount)
+{
+  if (viewport[0] != 0 || viewport[1] != 0 || viewport[2] <= 0 || viewport[3] <= 0 ||
+      width != static_cast<unsigned int>(viewport[2]) ||
+      height != static_cast<unsigned int>(viewport[3]) || quadCount == 0)
+    return false;
+
+  // The GUI camera uses a frustum, but clip W is constant on its z=0 plane.
+  // Reject perspective warps so that the corner test also covers the interior.
+  const float* m = model;
+  const float* p = projection;
+  const auto clipW = [&](int column) {
+    return p[3] * m[column] + p[7] * m[column + 1] + p[11] * m[column + 2] +
+           p[15] * m[column + 3];
+  };
+  const float w = clipW(12);
+  if (clipW(0) != 0.0f || clipW(4) != 0.0f || !std::isfinite(w) || w <= 0.0f)
+    return false;
+
+  // Allow matrix rounding error well within the half-texel nearest margin.
+  constexpr float pixelTolerance = 1.0f / 1024.0f;
+  const float fboWidth = static_cast<float>(width);
+  const float fboHeight = static_cast<float>(height);
+  for (const float x : {0.0f, fboWidth})
+  {
+    for (const float y : {0.0f, fboHeight})
+    {
+      float dstX, dstY, dstZ;
+      if (!CMatrixGL::Project(x, y, 0.0f, model, projection, viewport, &dstX, &dstY, &dstZ) ||
+          !(std::abs(dstX - x) <= pixelTolerance &&
+            std::abs(dstY - (fboHeight - y)) <= pixelTolerance))
+        return false;
+    }
+  }
+
+  // UVs are derived directly from rect/fboSize (u = x/W, v = 1 - y/H), so
+  // texel centers align 1:1 on every rasterized pixel even for fractional sub-quads.
+  for (size_t i = 0; i < quadCount; ++i)
+  {
+    for (const float edge : {quads[i].x1, quads[i].y1, quads[i].x2, quads[i].y2})
+    {
+      if (!std::isfinite(edge))
+        return false;
+    }
+  }
+  return true;
+}
+
 class CGUIRenderTargetGLES final : public CGUIRenderTargetFBO
 {
 public:
@@ -129,12 +183,23 @@ public:
   void SetTexture(GLuint texture) { m_texture = texture; }
   void SetDepthBuffer(GLuint depthBuffer) { m_depthBuffer = depthBuffer; }
 
+  void SetFilter(GLint filter) const
+  {
+    if (m_filter == filter)
+      return;
+
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+    m_filter = filter;
+  }
+
 private:
   unsigned int m_width{0};
   unsigned int m_height{0};
   GLuint m_framebuffer{0};
   GLuint m_texture{0};
   GLuint m_depthBuffer{0};
+  mutable GLint m_filter{GL_LINEAR};
 };
 }
 
@@ -569,6 +634,11 @@ bool CRenderSystemGLES::RenderGuiRenderTarget(const CGUIRenderTargetFBO& target,
 
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, glesTarget->GetTexture());
+  const bool isExact1To1 =
+      IsExactGuiBlit(glesTarget->GetWidth(), glesTarget->GetHeight(), m_viewPort,
+                     glMatrixModview.Get(), glMatrixProject.Get(), quads, quadCount);
+  glesTarget->SetFilter(isExact1To1 ? GL_NEAREST : GL_LINEAR);
+
   if (replace)
   {
     glDisable(GL_BLEND);
@@ -596,6 +666,7 @@ bool CRenderSystemGLES::RenderGuiRenderTarget(const CGUIRenderTargetFBO& target,
   glUniform4f(uniColLoc, 1.0f, 1.0f, 1.0f, 1.0f);
   glUniform1f(depthLoc, 0.0f);
 
+  const KODI::GLES::CScopedDisableDither disableDither(convertOnComposite);
   for (size_t quad = 0; quad < quadCount; ++quad)
   {
     const CRect& rect = quads[quad];
@@ -1459,6 +1530,11 @@ void CRenderSystemGLES::DisableGUIShader()
     shader(tlsMethod)->Disable();
   }
   tlsMethod = ShaderMethodGLES::SM_DEFAULT;
+}
+
+bool CRenderSystemGLES::IsGuiPqOutputActive() const
+{
+  return m_guiHdr == GuiHdr::HDR_PQ && !tlsGuiRenderTargetFillBypass;
 }
 
 GLint CRenderSystemGLES::GUIShaderGetPos()

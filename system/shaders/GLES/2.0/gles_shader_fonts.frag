@@ -25,7 +25,11 @@ precision highp float;
 #else
 precision mediump float;
 #endif
+#if defined(KODI_TRANSFER_PQ)
+uniform highp sampler2D m_samp0;
+#else
 uniform sampler2D m_samp0;
+#endif
 varying vec4 m_cord0;
 varying lowp vec4 m_colour;
 uniform float m_sdrPeak;
@@ -106,12 +110,10 @@ vec3 convertGuiForPqOutput(vec3 x)
   x = (ST2084_c1 + ST2084_c2 * x) / (1.0 + ST2084_c3 * x);
   x = pow(x, vec3(ST2084_m2));
 
-  // Dither PQ output to reduce visible banding/stepping in gradients.
-  float dither = (rand(gl_FragCoord.xy) - 0.5) * mix(1.0 / 1024.0, 1.0 / 255.0, step(0.5, m_guiDither8));
-  x = clamp(x + vec3(dither), vec3(0.0), vec3(1.0));
-
-  return x;
+  return clamp(x, vec3(0.0), vec3(1.0));
 }
+
+// GUI PQ quantization helpers
 
 void main ()
 {
@@ -121,8 +123,18 @@ void main ()
   rgb.a = m_colour.a * texture2D(m_samp0, m_cord0.xy).a;
 
 #if defined(KODI_TRANSFER_PQ)
-  if (rgb.a > 0.0 && m_guiTransferBypass < 0.5)
-    rgb.rgb = convertGuiForPqOutput(rgb.rgb);
+  if (m_guiTransferBypass < 0.5)
+  {
+    if (rgb.a <= 0.0)
+      gl_FragColor = vec4(0.0);
+    else
+    {
+      highp float dither = (rand(gl_FragCoord.xy) - 0.5) *
+                          guiPqDitherWidth(m_guiDither8) / 255.0;
+      gl_FragColor = boundGuiPqGlyph(convertGuiForPqOutput(rgb.rgb), rgb.a, dither);
+    }
+    return;
+  }
 #elif defined(KODI_TRANSFER_HDR)
   if (rgb.a > 0.0 && m_guiTransferBypass < 0.5)
     rgb.rgb = adjustGuiForHdrOutput(rgb.rgb);

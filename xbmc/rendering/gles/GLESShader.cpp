@@ -56,6 +56,14 @@ void EnsureGuiUniformBuffer(GLuint& buffer, GLsizeiptr size)
     glBindBuffer(GL_UNIFORM_BUFFER, buffer);
   }
 }
+
+void LoadGuiFragmentSource(CShader& shader, const char* filename, const std::string& prefix)
+{
+  constexpr char pqHelpersMarker[] = "// GUI PQ quantization helpers";
+  if (shader.LoadSource(filename, prefix) &&
+      shader.GetSource().find(pqHelpersMarker) != std::string::npos)
+    shader.InsertSource("gles_shader_pq8.glsl", pqHelpersMarker);
+}
 } // namespace
 
 CGLESShader::CGLESShader(const char* shader, const std::string& prefix)
@@ -65,7 +73,7 @@ CGLESShader::CGLESShader(const char* shader, const std::string& prefix)
   m_clipPossible = false;
 
   VertexShader()->LoadSource("gles_shader.vert");
-  PixelShader()->LoadSource(shader, prefix);
+  LoadGuiFragmentSource(*PixelShader(), shader, prefix);
 }
 
 CGLESShader::CGLESShader(const char* vshader, const char* fshader, const std::string& prefix)
@@ -75,7 +83,7 @@ CGLESShader::CGLESShader(const char* vshader, const char* fshader, const std::st
   m_clipPossible = false;
 
   VertexShader()->LoadSource(vshader, prefix);
-  PixelShader()->LoadSource(fshader, prefix);
+  LoadGuiFragmentSource(*PixelShader(), fshader, prefix);
 }
 
 void CGLESShader::OnCompiledAndLinked()

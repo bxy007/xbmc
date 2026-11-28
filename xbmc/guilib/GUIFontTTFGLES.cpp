@@ -156,6 +156,7 @@ void CGUIFontTTFGLES::LastEnd()
 
   CreateStaticVertexBuffers();
 
+  const KODI::GLES::CScopedDisableDither disableDither(renderSystem->IsGuiPqOutputActive());
   // Enable the attributes used by this shader
   glEnableVertexAttribArray(posLoc);
   glEnableVertexAttribArray(colLoc);

@@ -617,6 +617,7 @@ void COverlayGlyphGLES::Render(SRenderState& state)
 
   glUniform1f(depthLoc, -1.0f);
 
+  const KODI::GLES::CScopedDisableDither disableDither(renderSystem->IsGuiPqOutputActive());
   for (const Page& page : m_pages)
   {
     if (page.texture == 0 || page.vertex.empty())
@@ -960,6 +961,11 @@ void COverlayTextureGLES::Render(SRenderState& state)
   tex[1][0] = tex[2][0] = m_u;
   tex[2][1] = tex[3][1] = m_v;
 
+  const bool quantizedPq = texMethod == ShaderMethodGLES::SM_TEXTURE_NOBLEND_HDR_PGS_PQ_OUTPUT ||
+                           texMethod == ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA_SDR_IMAGE_SUBS ||
+                           (texMethod == ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA &&
+                            renderSystem->IsGuiPqOutputActive());
+  const KODI::GLES::CScopedDisableDither disableDither(quantizedPq);
   glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, idx);
 
   glDisableVertexAttribArray(posLoc);
