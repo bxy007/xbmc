@@ -7355,8 +7355,6 @@ bool CVideoPlayer::OnAction(const CAction &action)
 
   pMenus.reset();
 
-  StreamHdrType hdrType = CServiceBroker::GetDataCacheCore().GetVideoHdrType();
-
   switch (action.GetID())
   {
     case ACTION_NEXT_ITEM:
@@ -7405,19 +7403,16 @@ bool CVideoPlayer::OnAction(const CAction &action)
       break;
 
     case ACTION_VS10_ORIGINAL:
-      if (hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
-        aml_dv_set_vs10_mode(DOLBY_VISION_OUTPUT_MODE_IPT, hdrType);
-      else
-        aml_dv_set_vs10_mode(DOLBY_VISION_OUTPUT_MODE_BYPASS, hdrType);
+      aml_dv_set_vs10_mode(AmlVs10Action::Original);
       return true;
     case ACTION_VS10_SDR:
-      aml_dv_set_vs10_mode(DOLBY_VISION_OUTPUT_MODE_SDR10, hdrType, true);
+      aml_dv_set_vs10_mode(AmlVs10Action::SDR);
       return true;
     case ACTION_VS10_HDR10:
-      aml_dv_set_vs10_mode(DOLBY_VISION_OUTPUT_MODE_HDR10, hdrType, true);
+      aml_dv_set_vs10_mode(AmlVs10Action::HDR10);
       return true;
     case ACTION_VS10_DV:
-      aml_dv_set_vs10_mode(DOLBY_VISION_OUTPUT_MODE_IPT, hdrType);
+      aml_dv_set_vs10_mode(AmlVs10Action::DV);
       return true;
   }
 

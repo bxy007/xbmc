@@ -161,7 +161,29 @@ std::string aml_dv_output_mode_to_string(unsigned int mode);
 std::string aml_dv_mode_to_string(enum DV_MODE mode);
 std::string aml_dv_gui_mode_to_string(enum DV_GUI_MODE mode);
 std::string aml_dv_type_to_string(enum DV_TYPE type);
-void aml_dv_set_vs10_mode(unsigned int mode, StreamHdrType hdrType, bool force = false);
+
+enum class AmlVs10Action
+{
+  Original,
+  SDR,
+  HDR10,
+  DV,
+};
+
+struct AmlVs10Actions
+{
+  std::array<bool, 4> available{};
+  std::optional<AmlVs10Action> selected;
+  std::optional<DV_TYPE> nativeDvType;
+  unsigned int originalVp{0};
+
+  bool IsAvailable(AmlVs10Action action) const { return available[static_cast<size_t>(action)]; }
+};
+
+AmlVs10Actions aml_dv_get_vs10_actions(unsigned int outputMode);
+void aml_dv_set_vs10_mode(AmlVs10Action action);
+unsigned int aml_dv_effective_output_mode();
+unsigned int aml_dv_output_generation();
 void aml_dv_wait_video_off(int timeout);
 int aml_blackout_policy(int new_blackout);
 void aml_set_mpeg2_keep_progressive(bool enable);

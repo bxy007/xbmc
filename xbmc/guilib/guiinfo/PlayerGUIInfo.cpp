@@ -147,6 +147,7 @@ struct CPlayerGUIInfoFrameCache
     SRC_DOVI_STREAM = 1u << 3,
     HDR_STATIC = 1u << 4,
     DOVI_FOURCC = 1u << 5,
+    VS10_ACTIONS = 1u << 6,
   };
 
   unsigned int token{~0u};
@@ -163,8 +164,13 @@ struct CPlayerGUIInfoFrameCache
   int fracRate{0};
   unsigned int amlReadMs{0};
   bool amlReadValid{false};
+  unsigned int amlOutputGeneration{0};
+  unsigned int amlCapsGeneration{0};
   unsigned int dvMode{0};
   unsigned int vpMode{0};
+  unsigned int vs10OutputMode{DOLBY_VISION_OUTPUT_MODE_BYPASS};
+  AmlVs10Actions vs10Actions;
+  std::optional<std::pair<StreamHdrType, StreamHdrType>> vs10InputTypes;
 
   void Tick()
   {
@@ -238,7 +244,10 @@ struct CPlayerGUIInfoFrameCache
   void RefreshDisplayState()
   {
     const unsigned int now = CTimeUtils::GetFrameTime();
-    if (!amlReadValid || (now - amlReadMs) >= AML_CONFIG_THROTTLE_MS)
+    const unsigned int outputGeneration = aml_dv_output_generation();
+    const unsigned int capsGeneration = aml_dv_display_caps_generation();
+    if (!amlReadValid || (now - amlReadMs) >= AML_CONFIG_THROTTLE_MS ||
+        outputGeneration != amlOutputGeneration || capsGeneration != amlCapsGeneration)
     {
       CSysfsPath config{"/sys/class/amhdmitx/amhdmitx0/config"};
       amlConfig = config.Exists() ? config.Get<std::string>().value_or("") : std::string();
@@ -256,6 +265,10 @@ struct CPlayerGUIInfoFrameCache
       fracRate = fracRatePolicy.Exists() ? fracRatePolicy.Get<int>().value_or(0) : 0;
       dvMode = aml_dv_dolby_vision_mode();
       vpMode = aml_dv_video_processor_mode();
+      vs10OutputMode = aml_dv_effective_output_mode();
+      vs10InputTypes.reset();
+      amlOutputGeneration = outputGeneration;
+      amlCapsGeneration = capsGeneration;
       amlReadMs = now;
       amlReadValid = true;
     }
@@ -284,6 +297,28 @@ struct CPlayerGUIInfoFrameCache
   {
     RefreshDisplayState();
     return dvMode;
+  }
+  unsigned int Vs10OutputMode()
+  {
+    RefreshDisplayState();
+    return vs10OutputMode;
+  }
+  const AmlVs10Actions& Vs10Actions()
+  {
+    RefreshDisplayState();
+    Tick();
+    if (!(valid & VS10_ACTIONS) || !vs10InputTypes)
+    {
+      auto& cache = CServiceBroker::GetDataCacheCore();
+      const auto inputTypes = std::make_pair(cache.GetVideoHdrType(), cache.GetVideoSourceHdrType());
+      if (vs10InputTypes != inputTypes)
+      {
+        vs10Actions = aml_dv_get_vs10_actions(vs10OutputMode);
+        vs10InputTypes = inputTypes;
+      }
+      valid |= VS10_ACTIONS;
+    }
+    return vs10Actions;
   }
   const std::string& Eotf()
   {
@@ -1271,6 +1306,19 @@ bool CPlayerGUIInfo::GetLabelUncached(std::string& value, const CFileItem *item,
     case PLAYER_PROCESS_AML_VS10_MODE_RAW:
       value = std::to_string(m_frameCache->DvMode());
       return true;
+    case PLAYER_PROCESS_AML_VS10_OUTPUT_MODE:
+      value = VS10ModeToString(m_frameCache->Vs10OutputMode());
+      return true;
+    case PLAYER_PROCESS_AML_VS10_OUTPUT_MODE_RAW:
+      value = std::to_string(m_frameCache->Vs10OutputMode());
+      return true;
+    case PLAYER_PROCESS_AML_VS10_ACTION:
+    {
+      constexpr const char* actions[]{"original", "sdr", "hdr10", "dv"};
+      const auto selected = m_frameCache->Vs10Actions().selected;
+      value = selected ? actions[static_cast<size_t>(*selected)] : "";
+      return true;
+    }
     case PLAYER_PROCESS_AML_DV_TYPE_RAW:
       value = std::to_string(static_cast<int>(aml_dv_type()));
       return true;
@@ -1546,6 +1594,17 @@ bool CPlayerGUIInfo::GetBool(bool& value, const CGUIListItem *gitem, int context
     ///////////////////////////////////////////////////////////////////////////////////////////////
     case PLAYER_PROCESS_VIDEOHWDECODER:
       value = CServiceBroker::GetDataCacheCore().IsVideoHwDecoder();
+      return true;
+    case PLAYER_PROCESS_AML_VS10_OUTPUT_STDDV:
+      value = m_frameCache->Vs10OutputMode() == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL &&
+              m_frameCache->Eotf() == "DV-Std";
+      return true;
+    case PLAYER_PROCESS_AML_VS10_ORIGINAL_AVAILABLE:
+    case PLAYER_PROCESS_AML_VS10_SDR_AVAILABLE:
+    case PLAYER_PROCESS_AML_VS10_HDR10_AVAILABLE:
+    case PLAYER_PROCESS_AML_VS10_DV_AVAILABLE:
+      value = m_frameCache->Vs10Actions().IsAvailable(static_cast<AmlVs10Action>(
+          info.m_info - PLAYER_PROCESS_AML_VS10_ORIGINAL_AVAILABLE));
       return true;
 
     ///////////////////////////////////////////////////////////////////////////////////////////////

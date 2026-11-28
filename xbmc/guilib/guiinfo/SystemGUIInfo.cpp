@@ -44,8 +44,26 @@
 #include "windowing/WinSystem.h"
 #include "windows/GUIMediaWindow.h"
 
+#include <vector>
+
 using namespace KODI::GUILIB;
 using namespace KODI::GUILIB::GUIINFO;
+
+static std::string FormatSupportedHDRTypes(const CHDRCapabilities& caps)
+{
+  std::vector<std::string> types;
+  if (caps.SupportsHDR10())
+    types.emplace_back("HDR10");
+  if (caps.SupportsHLG())
+    types.emplace_back("HLG");
+  if (caps.SupportsHDR10Plus())
+    types.emplace_back("HDR10+");
+  if (caps.SupportsHDRVivid())
+    types.emplace_back("HDR Vivid");
+  if (caps.SupportsDolbyVision())
+    types.emplace_back("Dolby Vision");
+  return StringUtils::Join(types, ", ");
+}
 
 CSystemGUIInfo::CSystemGUIInfo()
   : m_gpuInfo(CGPUInfo::GetGPUInfo()), m_lastSysHeatInfoTime(-SYSTEM_HEAT_UPDATE_INTERVAL)
@@ -315,25 +333,14 @@ bool CSystemGUIInfo::GetLabel(std::string& value, const CFileItem *item, int con
 #endif
     case SYSTEM_SUPPORTED_HDR_TYPES:
     {
-      if (CServiceBroker::GetWinSystem()->IsHDRDisplay())
-      {
-        // Assumes HDR10 minimum requirement for HDR
-        std::string types = "HDR10";
-
-        const CHDRCapabilities caps = CServiceBroker::GetWinSystem()->GetDisplayHDRCapabilities();
-
-        if (caps.SupportsHLG())
-          types += ", HLG";
-        if (caps.SupportsHDR10Plus())
-          types += ", HDR10+";
-        if (caps.SupportsHDRVivid())
-          types += ", HDR Vivid";
-        if (caps.SupportsDolbyVision())
-          types += ", Dolby Vision";
-
-        value = types;
-      }
-
+      auto* winSystem = CServiceBroker::GetWinSystem();
+      auto caps = winSystem->GetDisplayHDRCapabilities();
+#if defined(TARGET_WINDOWS)
+      // Win32 and Win10 report DXGI PQ support through IsHDRDisplay().
+      if (winSystem->IsHDRDisplay())
+        caps.SetHDR10();
+#endif
+      value = FormatSupportedHDRTypes(caps);
       return true;
     }
 

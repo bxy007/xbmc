@@ -3523,6 +3523,7 @@ void CDolbyVisionAML::OnSettingChanged(const std::shared_ptr<const CSetting>& se
        aml_is_display_profile_setting(ev.id)))
   {
     s_desktopConfigVersion.fetch_add(1, std::memory_order_acq_rel);
+    aml_dv_notify_display_caps_changed();
   }
 
   bool schedule = false;
