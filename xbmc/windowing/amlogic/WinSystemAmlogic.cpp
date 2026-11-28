@@ -302,7 +302,9 @@ void CWinSystemAmlogic::ProcessPendingVideoModeSwitch()
     lock.lock();
     if (m_videoModeSwitchPrepared && m_videoModeSwitchTimer.IsTimePast())
     {
-      if (m_videoModeSwitchRefreshDeferred && aml_is_dv_enable())
+      const unsigned int mode = aml_dv_dolby_vision_mode();
+      if (m_videoModeSwitchRefreshDeferred && aml_is_dv_enable() &&
+          (mode == DOLBY_VISION_OUTPUT_MODE_IPT || mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL))
         aml_dv_display_auto_now();
       EndModeSwitchLocked();
       logM(LOGWARNING, "DV startup preparation timed out before display mode switch");
