@@ -27098,7 +27098,7 @@ msgid "Custom display parameters in Dolby Vision mode"
 msgstr ""
 
 msgctxt "#69406"
-msgid "Player-Led (LLDV/Player-LED) uses the receiver's native Dolby Vision EDID block with a D65 white point (no extra white-point adaptation). Enable custom parameters to override gamut, luminance or white point; HDMI output format can always be adjusted independently. Display-Led (STD-DV/TV-LED) uses the display's native mapping."
+msgid "Player-Led (LLDV/Player-LED) uses the receiver's native Dolby Vision EDID block with a D65 white point (no extra white-point adaptation). Enable custom parameters to override gamut, luminance or white point; HDMI output format can always be adjusted independently."
 msgstr ""
 
 msgctxt "#69407"
@@ -27238,7 +27238,7 @@ msgid "BT.1886 / Gamma 2.4 (read-only)"
 msgstr ""
 
 msgctxt "#69443"
-msgid "Player-Led (LLDV/Player-LED); Display-Led (STD-DV/TV-LED) uses display native mapping"
+msgid "Player-Led (LLDV/Player-LED) & Dolby Vision desktop"
 msgstr ""
 
 msgctxt "#69444"
@@ -27482,7 +27482,7 @@ msgid "max"
 msgstr ""
 
 msgctxt "#69510"
-msgid "HDMI tunnel format for Player-Led (LLDV) Dolby Vision output. Standard uses 12-bit YUV 4:2:2; when the display VSVDB advertises LLDV RGB 4:4:4 support, RGB 12-bit/10-bit can be negotiated at <=30Hz and automatically falls back to 4:2:2 at 4K 50/60Hz. Display-Led (TV-Led) always uses 8-bit RGB tunneling."
+msgid "HDMI tunnel format for Player-Led (LLDV) Dolby Vision output. Standard uses 12-bit YUV 4:2:2; when the display VSVDB advertises LLDV RGB 4:4:4 support, RGB 12-bit/10-bit can be negotiated at <=30Hz and automatically falls back to 4:2:2 at 4K 50/60Hz."
 msgstr ""
 
 msgctxt "#69511"
