@@ -11,6 +11,7 @@
 #include "TimingConstants.h"
 #include "addons/kodi-dev-kit/include/kodi/c-api/addon-instance/inputstream/demux_packet.h"
 
+#include <cstdint>
 #include <memory>
 
 struct BlurayPipClip;
@@ -51,6 +52,10 @@ extern "C"
     double m_ptsOffsetCorrection{0};
     //! Seam adjustment added to the clip timestamps by the main demuxer.
     double m_seamTimeOffset{0};
+    //! Source PlayItem epoch for an authored Blu-ray DV pair. Zero means unknown.
+    uint32_t m_blurayClipEpoch{0};
+    //! Player timeline epoch, advanced on correction, blanking or offset reset.
+    uint32_t m_continuityEpoch{0};
     //! PlayItem that supplied a Blu-ray secondary video packet.
     std::shared_ptr<const BlurayPipClip> m_blurayPipClip;
     bool m_keyFrame{false};

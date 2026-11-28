@@ -179,6 +179,12 @@ protected:
     double seamOffset;
   };
   std::vector<PipInputSpan> m_pipInputSpans;
+  struct BlurayClipSpan
+  {
+    int64_t position;
+    uint32_t clipEpoch;
+  };
+  std::vector<BlurayClipSpan> m_blurayClipSpans;
 
   AVIOContext* m_ioContext;
 

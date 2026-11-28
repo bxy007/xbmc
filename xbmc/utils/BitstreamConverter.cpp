@@ -7,7 +7,6 @@
  */
 
 #include "utils/log.h"
-#include "utils/LogThrottle.h"
 
 #include <assert.h>
 #include <cstdint>
@@ -31,6 +30,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <new>
 #include <fmt/format.h>
 
 extern "C"
@@ -561,43 +561,16 @@ std::optional<uint8_t> CBitstreamConverter::hevc_extract_sps_vui_transfer(
 
 static const uint8_t* avc_find_startcode_internal(const uint8_t* p, const uint8_t* end)
 {
-  const uint8_t* a = p + 4 - ((intptr_t)p & 3);
-
-  for (end -= 3; p < a && p < end; p++)
+  while (end - p >= 3)
   {
-    if (p[0] == 0 && p[1] == 0 && p[2] == 1)
+    p = static_cast<const uint8_t*>(memchr(p, 0, end - p - 2));
+    if (!p)
+      break;
+    if (p[1] == 0 && p[2] == 1)
       return p;
+    ++p;
   }
-
-  for (end -= 3; p < end; p += 4)
-  {
-    uint32_t x = *(const uint32_t*)p;
-    if ((x - 0x01010101) & (~x) & 0x80808080) // generic
-    {
-      if (p[1] == 0)
-      {
-        if (p[0] == 0 && p[2] == 1)
-          return p;
-        if (p[2] == 0 && p[3] == 1)
-          return p + 1;
-      }
-      if (p[3] == 0)
-      {
-        if (p[2] == 0 && p[4] == 1)
-          return p + 2;
-        if (p[4] == 0 && p[5] == 1)
-          return p + 3;
-      }
-    }
-  }
-
-  for (end += 3; p < end; p++)
-  {
-    if (p[0] == 0 && p[1] == 0 && p[2] == 1)
-      return p;
-  }
-
-  return end + 3;
+  return end;
 }
 
 static const uint8_t* avc_find_startcode(const uint8_t* p, const uint8_t* end)
@@ -691,6 +664,579 @@ bool CBitstreamParser::CanStartDecode(const uint8_t* buf, int buf_size)
 
 ////////////////////////////////////////////////////////////////////////////////////////////
 /////////////////////////////////////////////////////////////////////////////////////////////
+namespace
+{
+class ElRbspReader
+{
+public:
+  ElRbspReader(const uint8_t* data, size_t size) : m_next(data), m_end(data + size) {}
+
+  bool Read(unsigned count, unsigned& value)
+  {
+    value = 0;
+    for (unsigned i = 0; i < count; ++i)
+    {
+      if (m_bits == 0)
+      {
+        if (m_next == m_end)
+          return false;
+        m_byte = *m_next++;
+        if (m_zeroes == 2)
+        {
+          if (m_byte == 3)
+          {
+            if (m_next == m_end || *m_next > 3)
+              return false;
+            m_zeroes = 0;
+            m_byte = *m_next++;
+          }
+          else if (m_byte < 3)
+          {
+            return false;
+          }
+        }
+        m_zeroes = m_byte == 0 ? m_zeroes + 1 : 0;
+        m_bits = 8;
+      }
+      value = (value << 1) | ((m_byte >> --m_bits) & 1);
+    }
+    return true;
+  }
+
+  bool Skip(unsigned count)
+  {
+    unsigned unused;
+    return Read(count, unused);
+  }
+
+  bool Ue(unsigned maxValue, unsigned& value)
+  {
+    unsigned bit, zeroes = 0;
+    do
+    {
+      if (!Read(1, bit))
+        return false;
+      if (!bit && ++zeroes > 6)
+        return false;
+    } while (!bit);
+
+    unsigned suffix;
+    if (!Read(zeroes, suffix))
+      return false;
+    value = (1U << zeroes) - 1 + suffix;
+    return value <= maxValue;
+  }
+
+private:
+  const uint8_t* m_next;
+  const uint8_t* m_end;
+  unsigned m_byte{0};
+  unsigned m_bits{0};
+  unsigned m_zeroes{0};
+};
+
+bool IsClosedIdr(unsigned type)
+{
+  return type == HEVC_NAL_IDR_W_RADL || type == HEVC_NAL_IDR_N_LP;
+}
+
+bool IsHevcBla(unsigned type)
+{
+  return type >= HEVC_NAL_BLA_W_LP && type <= HEVC_NAL_BLA_N_LP;
+}
+
+bool IsHevcRasl(unsigned type)
+{
+  return type == HEVC_NAL_RASL_N || type == HEVC_NAL_RASL_R;
+}
+
+bool IsElIrap(unsigned type)
+{
+  return type >= HEVC_NAL_BLA_W_LP && type <= HEVC_NAL_CRA_NUT;
+}
+
+struct TinyBlPicture
+{
+  void AddNal(unsigned type, uint32_t size, uint32_t end)
+  {
+    if (type < HEVC_NAL_VPS)
+    {
+      if (bytes == 0)
+        firstType = type;
+      bytes += size;
+      lastVclEnd = end;
+      vclAfterBoundary |= boundarySeen;
+    }
+    else if (type == HEVC_NAL_UNSPEC62 || type == HEVC_NAL_UNSPEC63 ||
+             type == HEVC_NAL_EOS_NUT || type == HEVC_NAL_EOB_NUT)
+      boundarySeen = true;
+  }
+
+  uint32_t FillerSize() const
+  {
+    // Preserve the original NAL order for input with an interleaved boundary.
+    if (bytes == 0 || vclAfterBoundary)
+      return 0;
+    if (IsClosedIdr(firstType) || firstType == HEVC_NAL_CRA_NUT)
+      return bytes < DV_FEL_TINY_IDR_THRESHOLD ? DV_FEL_IDR_FILLER_PAYLOAD : 0;
+    if (firstType <= HEVC_NAL_RASL_R || IsHevcBla(firstType))
+      return bytes < DV_FEL_TINY_SLICE_THRESHOLD ? DV_FEL_SLICE_FILLER_PAYLOAD : 0;
+    return 0;
+  }
+
+  uint64_t bytes{0};
+  uint32_t lastVclEnd{0};
+  unsigned firstType{0};
+  bool boundarySeen{false};
+  bool vclAfterBoundary{false};
+};
+
+bool ValidHevcNalHeader(const uint8_t* data, size_t size)
+{
+  return size >= 2 && (data[0] & 0x80) == 0 && (data[1] & 7) != 0;
+}
+
+const uint8_t* GetWrappedEl(const uint8_t* nal, size_t size)
+{
+  if (size < 4 || !ValidHevcNalHeader(nal, size) ||
+      ((nal[0] >> 1) & 0x3f) != HEVC_NAL_UNSPEC63 ||
+      !ValidHevcNalHeader(nal + 2, size - 2))
+    return nullptr;
+  return nal + 2;
+}
+
+bool IsAnnexbExtraData(const uint8_t* data, int size)
+{
+  if (size == 0)
+    return true;
+  if (!data || size < 3)
+    return false;
+  const uint8_t* const end = data + size;
+  const uint8_t* const sc = avc_find_startcode(data, end);
+  return sc != end && std::all_of(data, sc, [](uint8_t byte) { return byte == 0; });
+}
+
+bool ReadElSpsIds(ElRbspReader& bits, unsigned& id, unsigned& parent)
+{
+  unsigned subLayers;
+  if (!bits.Read(4, parent) || !bits.Read(3, subLayers) || subLayers > 6 ||
+      !bits.Skip(1 + 96))
+    return false;
+
+  std::array<unsigned, 6> profile{}, level{};
+  for (unsigned i = 0; i < subLayers; ++i)
+    if (!bits.Read(1, profile[i]) || !bits.Read(1, level[i]))
+      return false;
+  if (subLayers && !bits.Skip(2 * (8 - subLayers)))
+    return false;
+  for (unsigned i = 0; i < subLayers; ++i)
+    if (!bits.Skip(profile[i] * 88 + level[i] * 8))
+      return false;
+  return bits.Ue(15, id);
+}
+
+bool ReadElIrapPps(const uint8_t* nal, size_t size, unsigned& ppsId)
+{
+  if (size <= 2 || !IsElIrap((nal[0] >> 1) & 63))
+    return false;
+  ElRbspReader bits(nal + 2, size - 2);
+  unsigned first;
+  return bits.Read(1, first) && first && bits.Skip(1) && bits.Ue(63, ppsId);
+}
+
+void AppendWrappedEl(std::vector<uint8_t>& output, const std::vector<uint8_t>& nal)
+{
+  constexpr uint8_t prefix[] = {0, 0, 1, 0x7e, 1};
+  output.insert(output.end(), std::begin(prefix), std::end(prefix));
+  output.insert(output.end(), nal.begin(), nal.end());
+}
+
+class DecodeStartTransaction
+{
+public:
+  DecodeStartTransaction(bool& started, DOVIMode& mode)
+    : m_started(started), m_mode(mode), m_previousStarted(started), m_previousMode(mode)
+  {
+  }
+
+  ~DecodeStartTransaction()
+  {
+    if (!m_committed)
+    {
+      m_started = m_previousStarted;
+      m_mode = m_previousMode;
+    }
+  }
+
+  void Commit() { m_committed = true; }
+
+private:
+  bool& m_started;
+  DOVIMode& m_mode;
+  bool m_previousStarted;
+  DOVIMode m_previousMode;
+  bool m_committed{false};
+};
+
+bool ReadLengthPrefixedNal(const uint8_t*& buf,
+                           const uint8_t* end,
+                           unsigned lengthSize,
+                           unsigned headerSize,
+                           uint32_t& size)
+{
+  if (lengthSize == 0 || lengthSize > 4 || end - buf < static_cast<ptrdiff_t>(lengthSize))
+    return false;
+
+  size = 0;
+  for (unsigned i = 0; i < lengthSize; ++i)
+    size = (size << 8) | buf[i];
+  buf += lengthSize;
+  return size >= headerSize && size <= static_cast<size_t>(end - buf);
+}
+} // namespace
+
+void CBitstreamConverter::ElParameterSets::Store(const uint8_t* nal, size_t size, bool pending)
+{
+  constexpr size_t MAX_PARAMETER_SET_BYTES = 256 * 1024;
+  if (size <= 2)
+    return;
+
+  ElRbspReader bits(nal + 2, size - 2);
+  unsigned id, parent = 0;
+  ElParameterSet* set;
+  switch ((nal[0] >> 1) & 63)
+  {
+    case HEVC_NAL_VPS:
+      if (!bits.Read(4, id))
+        return;
+      set = &vps[id];
+      break;
+    case HEVC_NAL_SPS:
+      if (!ReadElSpsIds(bits, id, parent))
+        return;
+      set = &sps[id];
+      break;
+    case HEVC_NAL_PPS:
+      if (!bits.Ue(63, id) || !bits.Ue(15, parent))
+        return;
+      set = &pps[id];
+      break;
+    default:
+      return;
+  }
+
+  const size_t retainedBytes = bytes - set->nal.size();
+  if (size > MAX_PARAMETER_SET_BYTES - retainedBytes)
+  {
+    // This definition supersedes the old bytes even if it does not fit.
+    bytes -= set->nal.size();
+    *set = {};
+    return;
+  }
+
+  if (set->nal.size() == size && std::equal(set->nal.begin(), set->nal.end(), nal))
+  {
+    if (!pending)
+      set->pending = false;
+    return;
+  }
+
+  set->nal.assign(nal, nal + size);
+  set->parent = parent;
+  set->pending = pending;
+  bytes = retainedBytes + size;
+}
+
+bool CBitstreamConverter::ElParameterSets::Matches(unsigned ppsId) const
+{
+  const auto& p = pps[ppsId];
+  if (p.nal.empty())
+    return false;
+  const auto& s = sps[p.parent];
+  return !s.nal.empty() && !vps[s.parent].nal.empty();
+}
+
+bool CBitstreamConverter::ElParameterSets::HasPending() const
+{
+  return std::any_of(pps.begin(), pps.end(), [](const auto& set) { return set.pending; }) ||
+         std::any_of(sps.begin(), sps.end(), [](const auto& set) { return set.pending; }) ||
+         std::any_of(vps.begin(), vps.end(), [](const auto& set) { return set.pending; });
+}
+
+void CBitstreamConverter::ElParameterSets::EmitPending(std::vector<uint8_t>& output)
+{
+  std::array<bool, 16> neededVps{}, neededSps{};
+  std::array<bool, 64> neededPps{};
+
+  for (unsigned id = 0; id < pps.size(); ++id)
+  {
+    if (!Matches(id))
+      continue;
+    const unsigned spsId = pps[id].parent;
+    const unsigned vpsId = sps[spsId].parent;
+    if (pps[id].pending || sps[spsId].pending || vps[vpsId].pending)
+    {
+      neededPps[id] = true;
+      neededSps[spsId] = true;
+      neededVps[vpsId] = true;
+    }
+  }
+
+  const auto emit = [&output](auto& sets, const auto& needed) {
+    for (unsigned id = 0; id < sets.size(); ++id)
+    {
+      if (!needed[id])
+        continue;
+      AppendWrappedEl(output, sets[id].nal);
+      sets[id].pending = false;
+    }
+  };
+  emit(vps, neededVps);
+  emit(sps, neededSps);
+  emit(pps, neededPps);
+}
+
+bool CBitstreamConverter::UseElStartupGate() const
+{
+  return m_amlElStartupGate && m_codec == AV_CODEC_ID_HEVC &&
+         (m_hints.dovi.dv_profile == 4 || m_hints.dovi.dv_profile == 7) &&
+         m_hints.dovi_el_type != DOVIELType::TYPE_MEL && !m_hints.stills;
+}
+
+void CBitstreamConverter::ResetElStartup()
+{
+  m_elSpsReady = m_elPpsReady = false;
+  m_elReady = m_useElOutput = false;
+  m_elDropLeadingRasl = m_elSequenceStart = false;
+  m_blSeenPic = m_blDropLeadingRasl = m_blSequenceStart = false;
+  m_elParameterSets = {};
+  m_elOutput.clear();
+}
+
+// All input forms reach this check as complete Annex-B AUs. Keep their BL/RPU
+// bytes in place and publish the new EL state only after the output is built.
+bool CBitstreamConverter::FilterElStartup(const uint8_t* data, int size, bool allowEl)
+{
+  const uint8_t* const end = size > 0 ? data + size : data;
+  const uint8_t* const first = size > 0 ? avc_find_startcode(data, end) : end;
+  if (first == end)
+  {
+    if (!allowEl)
+      ResetElStartup();
+    return true;
+  }
+
+  try
+  {
+    const uint8_t* firstVcl = nullptr;
+    const uint8_t* firstPrefixSei = nullptr;
+    const uint8_t* lastAud = nullptr;
+    bool hasEl = false;
+    bool hasBlVcl = false;
+    bool blFirstSegment = false;
+    bool blBeginsSequence = m_blSequenceStart;
+    bool blEndsSequence = false;
+    unsigned blVclType = 0;
+    bool hasParameterSets = false;
+    bool beginsSequence = m_elSequenceStart;
+    bool endsSequence = false;
+    bool firstSegment = false;
+    unsigned vclType = 0;
+    unsigned irapPpsId = 0;
+    bool hasIrapPps = false;
+
+    for (const uint8_t* start = first; start < end;)
+    {
+      const uint8_t* nal = start + (start[2] == 1 ? 3 : 4);
+      const uint8_t* next = avc_find_startcode(nal, end);
+      const size_t nalSize = next - nal;
+      if (!ValidHevcNalHeader(nal, nalSize))
+        return false;
+      const unsigned type = (nal[0] >> 1) & 63;
+      if (type == HEVC_NAL_UNSPEC63)
+      {
+        hasEl = true;
+        const uint8_t* el = GetWrappedEl(nal, nalSize);
+        if (!el)
+          return false;
+        const unsigned elType = (el[0] >> 1) & 63;
+        if (elType == HEVC_NAL_EOS_NUT || elType == HEVC_NAL_EOB_NUT)
+        {
+          if (firstVcl)
+            endsSequence = true;
+          else
+            beginsSequence = true;
+        }
+        else if (elType >= HEVC_NAL_VPS && elType <= HEVC_NAL_PPS)
+          hasParameterSets = true;
+        else if (!firstVcl)
+        {
+          if (elType == HEVC_NAL_AUD)
+            lastAud = start;
+          else if (elType == HEVC_NAL_SEI_PREFIX && !firstPrefixSei)
+            firstPrefixSei = start;
+          else if (elType < HEVC_NAL_VPS)
+          {
+            firstVcl = start;
+            vclType = elType;
+            firstSegment = nalSize > 4 && (el[2] & 0x80);
+            hasIrapPps = ReadElIrapPps(el, nalSize - 2, irapPpsId);
+          }
+        }
+      }
+      else if (type < HEVC_NAL_VPS && !hasBlVcl)
+      {
+        hasBlVcl = true;
+        blVclType = type;
+        blFirstSegment = nalSize > 2 && (nal[2] & 0x80);
+      }
+      else if (type == HEVC_NAL_EOS_NUT || type == HEVC_NAL_EOB_NUT)
+      {
+        if (hasBlVcl)
+          blEndsSequence = true;
+        else
+          blBeginsSequence = true;
+      }
+      start = next;
+    }
+
+    const bool blDropRasl = m_start_decode && hasBlVcl && IsHevcRasl(blVclType) &&
+                            (m_blDropLeadingRasl || !m_blSeenPic || blBeginsSequence);
+    const auto commitBl = [&]() {
+      if (!m_start_decode)
+        return;
+      if (blFirstSegment && !blDropRasl)
+      {
+        if (IsHevcBla(blVclType))
+          m_blDropLeadingRasl = true;
+        else if (blVclType == HEVC_NAL_CRA_NUT)
+          m_blDropLeadingRasl = !m_blSeenPic || blBeginsSequence;
+        else if (blVclType <= HEVC_NAL_STSA_R || IsClosedIdr(blVclType))
+          m_blDropLeadingRasl = false;
+        m_blSeenPic = true;
+        m_blSequenceStart = blEndsSequence;
+      }
+      else
+        m_blSequenceStart = blBeginsSequence || blEndsSequence;
+    };
+
+    if (!hasEl)
+    {
+      if (allowEl)
+        commitBl();
+      else
+        ResetElStartup();
+      return true;
+    }
+
+    const bool dropRasl = m_elDropLeadingRasl && IsHevcRasl(vclType);
+    const bool keepReadyEl = allowEl && !blDropRasl && m_elReady && !m_elNeedsReset &&
+                             (firstVcl ? firstSegment && !dropRasl : !m_elDropLeadingRasl);
+    const bool replayPending = keepReadyEl && firstVcl && m_elParameterSets.HasPending();
+    const bool canStartEl = allowEl && !m_elReady && !m_elNeedsReset && m_start_decode &&
+                            blFirstSegment && !blDropRasl && hasIrapPps;
+    std::optional<ElParameterSets> sets;
+    if (allowEl && (hasParameterSets || canStartEl || replayPending))
+      sets.emplace(m_elParameterSets);
+
+    // Parameter sets after the first slice can only configure a future picture.
+    const auto storeSets = [&](const uint8_t* start, const uint8_t* stop, bool pending) {
+      if (!sets || !hasParameterSets)
+        return;
+      for (; start < stop;)
+      {
+        const uint8_t* nal = start + (start[2] == 1 ? 3 : 4);
+        const uint8_t* next = avc_find_startcode(nal, end);
+        const uint8_t* el = GetWrappedEl(nal, next - nal);
+        if (el && (el[0] >> 1) >= HEVC_NAL_VPS && (el[0] >> 1) <= HEVC_NAL_PPS)
+          sets->Store(el, next - el, pending);
+        start = next;
+      }
+    };
+    storeSets(first, firstVcl ? firstVcl : end, replayPending || !keepReadyEl);
+
+    const bool startEl = canStartEl && sets->Matches(irapPpsId);
+    const bool keepEl = keepReadyEl || startEl;
+    std::vector<uint8_t> configuration;
+    if (startEl || replayPending)
+      sets->EmitPending(configuration);
+    if (firstVcl)
+      storeSets(firstVcl, end, !keepEl);
+
+    const uint8_t* configurationAt = firstVcl;
+    if (firstPrefixSei && (!lastAud || lastAud < firstPrefixSei))
+      configurationAt = firstPrefixSei;
+
+    if (configuration.size() > static_cast<size_t>(INT_MAX - size))
+      return false;
+
+    if (!keepReadyEl || replayPending)
+    {
+      m_elOutput.assign(data, first);
+      for (const uint8_t* start = first; start < end;)
+      {
+        const uint8_t* nal = start + (start[2] == 1 ? 3 : 4);
+        const uint8_t* next = avc_find_startcode(nal, end);
+        const unsigned type = (nal[0] >> 1) & 63;
+        if (type != HEVC_NAL_UNSPEC63)
+          m_elOutput.insert(m_elOutput.end(), start, next);
+        else if (keepEl)
+        {
+          const unsigned elType = (nal[2] >> 1) & 63;
+          if (start == configurationAt)
+            m_elOutput.insert(m_elOutput.end(), configuration.begin(), configuration.end());
+          const bool replaceSet = start < firstVcl && elType >= HEVC_NAL_VPS &&
+                                  elType <= HEVC_NAL_PPS;
+          if (!replaceSet &&
+              (keepReadyEl || start >= firstVcl || elType == HEVC_NAL_AUD ||
+               elType == HEVC_NAL_SEI_PREFIX))
+            m_elOutput.insert(m_elOutput.end(), start, next);
+        }
+        start = next;
+      }
+      if (m_elOutput.size() > INT_MAX)
+        return false;
+    }
+
+    if (!allowEl)
+    {
+      // Preserve this AU's filtered bytes until the caller consumes them.
+      m_elSpsReady = m_elPpsReady = false;
+      m_elParameterSets = {};
+      m_elReady = m_elDropLeadingRasl = m_elSequenceStart = false;
+      m_blSeenPic = m_blDropLeadingRasl = m_blSequenceStart = false;
+    }
+    else
+    {
+      commitBl();
+      // The active EL DPB can depend on a picture blocked by BL. Only a paired
+      // decoder reset can establish a new startup epoch for both layers.
+      m_elNeedsReset |= m_elReady && blDropRasl && firstVcl && !dropRasl;
+      if (sets)
+        m_elParameterSets = std::move(*sets);
+      if (keepEl && firstVcl)
+      {
+        if (IsHevcBla(vclType))
+          m_elDropLeadingRasl = true;
+        else if (vclType == HEVC_NAL_CRA_NUT)
+          m_elDropLeadingRasl = startEl || beginsSequence;
+        else if (vclType <= HEVC_NAL_STSA_R || IsClosedIdr(vclType))
+          m_elDropLeadingRasl = false;
+        m_elSequenceStart = endsSequence;
+      }
+      else
+        m_elSequenceStart = beginsSequence || endsSequence;
+      m_elReady = m_elReady || startEl;
+    }
+    m_useElOutput = !keepReadyEl || replayPending;
+    return true;
+  }
+  catch (const std::bad_alloc&)
+  {
+    return false;
+  }
+}
+
 CBitstreamConverter::CBitstreamConverter(CDVDStreamInfo& hints)
                         : m_hints(hints)
                         , m_dataCacheCore(CServiceBroker::GetDataCacheCore())
@@ -849,8 +1395,15 @@ bool CBitstreamConverter::Open(bool to_annexb)
       return false;
       break;
     case AV_CODEC_ID_HEVC:
+      if (UseElStartupGate() && m_to_annexb && IsAnnexbExtraData(in_extradata, in_extrasize))
+      {
+        if (in_extrasize)
+          m_extraData = FFmpegExtraData(in_extradata, in_extrasize);
+        return true;
+      }
       if (in_extrasize < 23 || in_extradata == NULL)
       {
+        m_invalidHevcConfig = UseElStartupGate();
         CLog::Log(LOGERROR, "CBitstreamConverter::Open hvcC data too small or missing");
         return false;
       }
@@ -870,10 +1423,16 @@ bool CBitstreamConverter::Open(bool to_annexb)
           m_extraData = FFmpegExtraData(in_extradata, in_extrasize);
           m_convert_bitstream =
               BitstreamConvertInitHEVC(m_extraData.GetData(), m_extraData.GetSize());
+          m_invalidHevcConfig = UseElStartupGate() && !m_convert_bitstream;
+          if (m_invalidHevcConfig)
+            return false;
           return true;
         }
         else
+        {
+          m_invalidHevcConfig = UseElStartupGate();
           logM(LOGDEBUG, "Invalid hvcC");
+        }
       }
       else
       {
@@ -950,6 +1509,9 @@ void CBitstreamConverter::Close()
   m_annexbSeenMdcvSei = false;
   m_annexbSeenCllSei = false;
   m_annexbHdrStaticScanCount = 0;
+  m_outputFailed = m_invalidHevcConfig = false;
+  ResetStartDecode();
+  std::vector<uint8_t>().swap(m_elOutput);
 }
 
 bool CBitstreamConverter::Convert(uint8_t* pData, int iSize, double pts)
@@ -957,6 +1519,12 @@ bool CBitstreamConverter::Convert(uint8_t* pData, int iSize, double pts)
   m_inputSize = 0;
   m_convertSize = 0;
   m_inputBuffer = NULL;
+  m_useElOutput = m_outputFailed = false;
+
+  if (!pData || iSize <= 0 || m_invalidHevcConfig)
+    return false;
+
+  DecodeStartTransaction startup(m_start_decode, m_convert_dovi);
 
   if (pData)
   {
@@ -970,22 +1538,19 @@ bool CBitstreamConverter::Convert(uint8_t* pData, int iSize, double pts)
         if (m_convert_bitstream)
         {
           // convert demuxer packet from bitstream to bytestream (AnnexB)
-          BitstreamConvert(demuxer_content, demuxer_bytes, &m_convertBuffer, &m_convertSize, pts);
-          if (m_convertBuffer && (m_convertSize > 0))
-          {
-            return true;
-          }
-          else
+          if (!BitstreamConvert(demuxer_content, demuxer_bytes, &m_convertBuffer,
+                                &m_convertSize, pts))
           {
             m_convertSize = 0;
-            m_convertBuffer = NULL;
-            m_convertBufferCapacity = 0;
-            logComponentM(LOGERROR, LOGVIDEO, "error converting.");
             return false;
           }
+          startup.Commit();
+          return GetConvertSize() > 0;
         }
         else
         {
+          if (UseElStartupGate() && avc_find_startcode(pData, pData + iSize) == pData + iSize)
+            return false;
           m_inputSize = iSize;
           m_inputBuffer = pData;
           ScanAnnexbHdrStaticMetadata(pData, iSize);
@@ -1020,7 +1585,15 @@ bool CBitstreamConverter::Convert(uint8_t* pData, int iSize, double pts)
             if (!m_start_decode && ++m_annexbStartScanCount >= START_DECODE_SCAN_FRAME_LIMIT)
               m_start_decode = true;
           }
-          return true;
+          if (UseElStartupGate() &&
+              !FilterElStartup(m_inputBuffer, m_inputSize,
+                               !ShouldRemoveDovi() && m_convert_dovi == DOVIMode::MODE_NONE))
+          {
+            m_inputSize = 0;
+            return false;
+          }
+          startup.Commit();
+          return GetConvertSize() > 0;
         }
       }
       else
@@ -1088,32 +1661,30 @@ bool CBitstreamConverter::Convert(uint8_t* pData, int iSize, double pts)
   return false;
 }
 
-static uint32_t AnnexbToLenPrefixed(const uint8_t* data, int size, std::vector<uint8_t>& out)
+static bool AnnexbToLenPrefixed(const uint8_t* data,
+                               int size,
+                               std::vector<uint8_t>& out,
+                               uint32_t& written)
 {
-  const uint8_t* p = data;
-  const uint8_t* end = p + size;
-  const uint8_t *nal_start, *nal_end;
-  uint32_t written = 0;
-
-  nal_start = avc_find_startcode(p, end);
-  for (;;)
+  written = 0;
+  const uint8_t* const end = data + size;
+  for (const uint8_t* start = avc_find_startcode(data, end); start < end;)
   {
-    while (nal_start < end && !*(nal_start++))
-      ;
-    if (nal_start == end)
-      break;
-
-    nal_end = avc_find_startcode(nal_start, end);
-    const uint32_t nal_size = nal_end - nal_start;
-    out.push_back((nal_size >> 24) & 0xFF);
-    out.push_back((nal_size >> 16) & 0xFF);
-    out.push_back((nal_size >> 8) & 0xFF);
-    out.push_back(nal_size & 0xFF);
-    out.insert(out.end(), nal_start, nal_end);
-    written += 4 + nal_size;
-    nal_start = nal_end;
+    const uint8_t* nal = start + (start[2] == 1 ? 3 : 4);
+    const uint8_t* next = avc_find_startcode(nal, end);
+    const uint32_t nalSize = next - nal;
+    if (!ValidHevcNalHeader(nal, nalSize) || nalSize + 4 > INT_MAX - written)
+      return false;
+    const uint8_t length[] = {static_cast<uint8_t>(nalSize >> 24),
+                              static_cast<uint8_t>(nalSize >> 16),
+                              static_cast<uint8_t>(nalSize >> 8),
+                              static_cast<uint8_t>(nalSize)};
+    out.insert(out.end(), std::begin(length), std::end(length));
+    out.insert(out.end(), nal, next);
+    written += 4 + nalSize;
+    start = next;
   }
-  return written;
+  return written != 0;
 }
 
 bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pData_el, int iSize_el, double pts)
@@ -1121,8 +1692,13 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
   m_inputSize = 0;
   m_convertSize = 0;
   m_inputBuffer = NULL;
+  m_useElOutput = m_outputFailed = false;
+  if (!pData_bl || iSize_bl <= 0 || !pData_el || iSize_el <= 0 || m_invalidHevcConfig)
+    return false;
+  DecodeStartTransaction startup(m_start_decode, m_convert_dovi);
+  const bool useElGate = UseElStartupGate();
 
-  if (pData_bl && pData_el)
+  try
   {
     uint32_t offset = 0;
     uint8_t *buf=NULL, *end, *start;
@@ -1133,8 +1709,9 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
     if (!m_convert_bitstream)
     {
       m_dtdlBuffer.clear();
-      bl_frame_nal_buf_size = AnnexbToLenPrefixed(pData_bl, iSize_bl, m_dtdlBuffer);
-      el_frame_nal_buf_size = AnnexbToLenPrefixed(pData_el, iSize_el, m_dtdlBuffer);
+      if (!AnnexbToLenPrefixed(pData_bl, iSize_bl, m_dtdlBuffer, bl_frame_nal_buf_size) ||
+          !AnnexbToLenPrefixed(pData_el, iSize_el, m_dtdlBuffer, el_frame_nal_buf_size))
+        return false;
       buf = m_dtdlBuffer.data();
     }
     else
@@ -1151,19 +1728,21 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
     HdrVividStats vivid_stats{};
     bool au_has_rpu = false;
 
+    TinyBlPicture blPicture;
+    const bool padTinyBl = m_hints.dovi.dv_profile == 7 &&
+                           m_hints.dovi_el_type == DOVIELType::TYPE_FEL;
     // process bl frame data
     start = buf;
     end = buf + bl_frame_nal_buf_size;
     bool au_has_inband_sps = false;
-    while (end - buf > static_cast<ptrdiff_t>(lenSize))
+    while (buf < end)
     {
-      uint32_t size = 0;
-      uint8_t  nal_type;
-      for (uint32_t i = 0; i < lenSize; i++)
-        size = (size << 8) | buf[i];
-      size = std::min<uint32_t>(size, end - buf - lenSize);
+      uint32_t size;
+      const uint8_t* nal = buf;
+      if (!ReadLengthPrefixedNal(nal, end, lenSize, 2, size) || !ValidHevcNalHeader(nal, size))
+        return false;
       buf += lenSize;
-      nal_type = (buf[0] >> 1) & 0x3f;
+      const uint8_t nal_type = (buf[0] >> 1) & 0x3f;
 
       switch (nal_type) {
 
@@ -1215,32 +1794,19 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
           }
           BitstreamAllocAndCopy(&m_convertBuffer, &offset, buf, size, nal_type);
 
-          if (m_hints.dovi.dv_profile == 7 &&
-              m_hints.dovi_el_type == DOVIELType::TYPE_FEL && size > 0)
-          {
-            if (IsIDR(nal_type) && size < DV_FEL_TINY_IDR_THRESHOLD)
-            {
-              logComponentM(LOGDEBUG, LOGVIDEO,
-                            "BSC tiny-IDR padding (DT-DL): idr_size={} pad={}",
-                            size, DV_FEL_IDR_FILLER_PAYLOAD);
-              AppendHEVCFillerNAL(&m_convertBuffer, &offset, DV_FEL_IDR_FILLER_PAYLOAD);
-            }
-            else if (IsSlice(nal_type) && size < DV_FEL_TINY_SLICE_THRESHOLD)
-            {
-              LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGVIDEO, 1000,
-                            "BSC tiny-slice padding (DT-DL): slice_size={} pad={}",
-                            size, DV_FEL_SLICE_FILLER_PAYLOAD);
-              AppendHEVCFillerNAL(&m_convertBuffer, &offset, DV_FEL_SLICE_FILLER_PAYLOAD);
-            }
-          }
           break;
       }
+
+      if (padTinyBl)
+        blPicture.AddNal(nal_type, size, offset);
 
       // Make sure bl_present_flag is set.
       m_hints.dovi.bl_present_flag = true;
 
       buf += size;
     }
+
+    InsertHEVCFillerNAL(&m_convertBuffer, offset, blPicture.lastVclEnd, blPicture.FillerSize());
 
     constexpr unsigned int START_DECODE_SCAN_FRAME_LIMIT = 120;
     if (!m_start_decode && ++m_annexbStartScanCount >= START_DECODE_SCAN_FRAME_LIMIT)
@@ -1253,22 +1819,26 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
 
     // process el frame data
     end = buf + el_frame_nal_buf_size;
-    while (end - buf > static_cast<ptrdiff_t>(lenSize))
+    while (buf < end)
     {
-      uint32_t size = 0;
-      uint8_t  nal_type;
-      for (uint32_t i = 0; i < lenSize; i++)
-        size = (size << 8) | buf[i];
-      size = std::min<uint32_t>(size, end - buf - lenSize);
+      uint32_t size;
+      const uint8_t* nal = buf;
+      if (!ReadLengthPrefixedNal(nal, end, lenSize, 2, size) || !ValidHevcNalHeader(nal, size))
+        return false;
       buf += lenSize;
-      nal_type = (buf[0] >> 1) & 0x3f;
+      const bool elAllowed = !ShouldRemoveDovi() && !convert_hdr10plus_meta &&
+                             m_convert_dovi == DOVIMode::MODE_NONE;
+      if (useElGate && elAllowed && m_convert_bitstream &&
+          avc_find_startcode(buf, buf + size) != buf + size)
+        return false;
+      const uint8_t nal_type = (buf[0] >> 1) & 0x3f;
 
       // Annex-B DT-DL seeks can start with EL AUD/SEI/predictive slices before
       // its parameter sets.  Let configuration reach the slave first; starting
       // it on those prefix NALs can make its recovery search skip shared BL data.
       const bool elWasReady = m_elSpsReady && m_elPpsReady;
-      if (nal_type == HEVC_NAL_SPS) m_elSpsReady = true;
-      if (nal_type == HEVC_NAL_PPS) m_elPpsReady = true;
+      if (!useElGate && nal_type == HEVC_NAL_SPS) m_elSpsReady = true;
+      if (!useElGate && nal_type == HEVC_NAL_PPS) m_elPpsReady = true;
       const bool elReady = m_elSpsReady && m_elPpsReady;
       if (!elWasReady && elReady)
         logComponentM(LOGDEBUG, LOGVIDEO, "BSC EL parameter sets ready: enabling native EL NALs");
@@ -1285,9 +1855,8 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
           break;
 
         default: // Package other data into HEVC_NAL_UNSPEC63 DoVi EL
-          if (!ShouldRemoveDovi() && !convert_hdr10plus_meta &&
-              (m_convert_dovi == DOVIMode::MODE_NONE) &&
-              (elReady || m_hints.stills ||
+          if (elAllowed &&
+              (useElGate || elReady || m_hints.stills ||
                (nal_type >= HEVC_NAL_VPS && nal_type <= HEVC_NAL_PPS)))
             BitstreamAllocAndCopy(&m_convertBuffer, &offset, buf, size, HEVC_NAL_UNSPEC63);
           break;
@@ -1329,16 +1898,35 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
       AddDoViRpuNaluFromVividWrap(stats, &m_convertBuffer, offset, pts);
     }
 
+    if (m_outputFailed)
+      return false;
+    if (useElGate)
+    {
+      const bool allowEl = !ShouldRemoveDovi() && !convert_hdr10plus_meta &&
+                           m_convert_dovi == DOVIMode::MODE_NONE;
+      if (!allowEl)
+        ResetElStartup();
+      else if (!FilterElStartup(m_convertBuffer, static_cast<int>(offset), true))
+        return false;
+    }
+
     m_convertSize = offset;
     m_combine = true;
   }
+  catch (const std::bad_alloc&)
+  {
+    return false;
+  }
 
   m_first_frame = false;
-  return true;
+  startup.Commit();
+  return GetConvertSize() > 0;
 }
 
 uint8_t *CBitstreamConverter::GetConvertBuffer() const
 {
+  if (m_useElOutput)
+    return const_cast<uint8_t*>(m_elOutput.data());
   if ((m_convert_bitstream || m_convert_bytestream || m_convert_3byteTo4byteNALSize || m_combine) &&
       m_convertBuffer != NULL)
     return m_convertBuffer;
@@ -1348,6 +1936,8 @@ uint8_t *CBitstreamConverter::GetConvertBuffer() const
 
 int CBitstreamConverter::GetConvertSize() const
 {
+  if (m_useElOutput)
+    return static_cast<int>(m_elOutput.size());
   if ((m_convert_bitstream || m_convert_bytestream || m_convert_3byteTo4byteNALSize || m_combine) &&
       m_convertBuffer != NULL)
     return m_convertSize;
@@ -1380,7 +1970,8 @@ int CBitstreamConverter::GetExtraSize() const
 void CBitstreamConverter::ResetStartDecode()
 {
   m_start_decode = false;
-  m_elSpsReady = m_elPpsReady = false;
+  m_elNeedsReset = false;
+  ResetElStartup();
   m_annexbStartScanCount = 0;
   m_gateFirstReject = {};
   m_lastVividStatsValid = false;
@@ -1601,10 +2192,12 @@ bool CBitstreamConverter::BitstreamConvertInitHEVC(void* in_extradata, int in_ex
 bool CBitstreamConverter::IsDecodeStartPoint(uint8_t unit_type, const uint8_t* nal,
                                              const uint8_t* nal_end)
 {
-  if (IsIDR(unit_type))
+  if (IsIDR(unit_type) || IsHevcIrap(unit_type))
     return true;
 
-  const uint8_t nal_sps = (m_codec == AV_CODEC_ID_HEVC) ? HEVC_NAL_SPS : AVC_NAL_SPS;
+  const uint8_t nal_sps = (m_codec == AV_CODEC_ID_HEVC)
+                              ? static_cast<uint8_t>(HEVC_NAL_SPS)
+                              : static_cast<uint8_t>(AVC_NAL_SPS);
 
   if (m_hints.dovi.dv_profile != 0)
     return unit_type == nal_sps && m_first_frame;
@@ -2036,48 +2629,49 @@ void CBitstreamConverter::ProcessSeiPrefix(uint8_t *buf, int32_t nal_size, uint8
 
 bool CBitstreamConverter::EnsureOutputBufferCapacity(uint8_t** poutbuf, uint32_t requiredSize)
 {
-  if (poutbuf == nullptr) return false;
+  if (m_outputFailed || !poutbuf || requiredSize > INT_MAX)
+  {
+    m_outputFailed = true;
+    return false;
+  }
 
   uint32_t* capacity = (poutbuf == &m_convertBuffer) ? &m_convertBufferCapacity : nullptr;
-  if (capacity != nullptr && *capacity >= requiredSize) return true;
+  if (capacity && *capacity >= requiredSize)
+    return true;
 
   uint32_t newCapacity = requiredSize;
-  if (capacity != nullptr)
+  if (capacity)
   {
-    const uint32_t doubled = (*capacity) * 2;
-    if (doubled > requiredSize) newCapacity = doubled;
-    if (newCapacity < 65536) newCapacity = 65536;
+    const uint32_t grown = *capacity > INT_MAX / 2 ? INT_MAX : *capacity * 2;
+    newCapacity = std::max({requiredSize, grown, 65536U});
   }
 
   void* tmp = av_realloc(*poutbuf, newCapacity);
-  if (!tmp) return false;
+  if (!tmp)
+  {
+    m_outputFailed = true;
+    return false;
+  }
 
   *poutbuf = static_cast<uint8_t*>(tmp);
-  if (capacity != nullptr) *capacity = newCapacity;
-
+  if (capacity)
+    *capacity = newCapacity;
   return true;
 }
 
 #ifdef HAVE_LIBDOVI
-namespace
+// Evaluate the ST-DL MEL fallback when the first EL slice is an IRAP.
+// The two IDR variants share the same random-access class.
+bool CBitstreamConverter::DetectUnstableStdlFel(const uint8_t* pData,
+                                               int iSize,
+                                               int& blFirstSlice,
+                                               int& elFirstSlice,
+                                               bool& elHasInbandSps)
 {
-// Auto-detect unstable heterogeneous ST-DL Profile 7 FEL:
-// When a single-track Profile 7 FEL stream has mismatched BL/EL slice types
-// (e.g. BL is IDR while EL is CRA) or lacks in-band EL SPS, Amlogic's hardware
-// dual-decoder suffers DPB reference loss and stalls at ~1fps.
-// In contrast, well-authored ST-DL FEL streams (e.g. Saw II with IDR/IDR and in-band SPS)
-// decode smoothly in native hardware FEL mode and must NOT be converted.
-bool DetectUnstableStdlFel(const uint8_t* pData,
-                           int iSize,
-                           int lenSize,
-                           int& blFirstSlice,
-                           int& elFirstSlice,
-                           bool& elHasInbandSps)
-{
-  if (lenSize <= 0 || lenSize > 4 || !pData || iSize <= 0)
+  const unsigned lenSize = m_sps_pps_context.length_size;
+  if (lenSize == 0 || lenSize > 4 || !pData || iSize <= 0)
     return false;
 
-  constexpr size_t HEVC_NAL_HEADER_SIZE = 2;
   auto get_nal_type = [](const uint8_t* p) -> uint8_t {
     return (*p >> 1) & 0x3F;
   };
@@ -2086,29 +2680,31 @@ bool DetectUnstableStdlFel(const uint8_t* pData,
     return type <= 9 || (type >= 16 && type <= 21);
   };
 
+  const auto sliceMismatch = [&]() {
+    return blFirstSlice != -1 && elFirstSlice != -1 && blFirstSlice != elFirstSlice &&
+           !(IsClosedIdr(blFirstSlice) && IsClosedIdr(elFirstSlice));
+  };
   bool is_fel = false;
   bool rpu_parsed = false;
   const uint8_t* scan = pData;
   const uint8_t* scan_end = pData + iSize;
 
-  while (scan + lenSize < scan_end)
+  while (scan < scan_end)
   {
-    uint32_t nal_len = 0;
-    for (int k = 0; k < lenSize; ++k)
-      nal_len = (nal_len << 8) | scan[k];
-    scan += lenSize;
-    if (nal_len == 0 || nal_len > static_cast<uint32_t>(scan_end - scan))
-      break;
+    uint32_t nal_len;
+    if (!ReadLengthPrefixedNal(scan, scan_end, lenSize, 2, nal_len))
+      return false;
 
     const uint8_t ntype = get_nal_type(scan);
 
     if (blFirstSlice == -1 && is_slice_nal(ntype))
-    {
       blFirstSlice = ntype;
-    }
-    else if (ntype == HEVC_NAL_UNSPEC63 && nal_len > HEVC_NAL_HEADER_SIZE)
+    else if (ntype == HEVC_NAL_UNSPEC63)
     {
-      const uint8_t inner_ntype = get_nal_type(scan + HEVC_NAL_HEADER_SIZE);
+      const uint8_t* inner = GetWrappedEl(scan, nal_len);
+      if (!inner)
+        return false;
+      const uint8_t inner_ntype = get_nal_type(inner);
       if (inner_ntype == HEVC_NAL_SPS)
         elHasInbandSps = true;
       else if (elFirstSlice == -1 && is_slice_nal(inner_ntype))
@@ -2137,23 +2733,15 @@ bool DetectUnstableStdlFel(const uint8_t* pData,
       if (!is_fel)
         break; // Non-FEL stream (e.g. MEL): conversion never needed, stop scanning immediately
 
-      if (blFirstSlice != -1 && elFirstSlice != -1)
-      {
-        if (blFirstSlice != elFirstSlice)
-          break; // Mismatch confirmed: conversion guaranteed, stop scanning immediately
-        if (elHasInbandSps)
-          break; // Homogeneous + in-band SPS: conversion not needed, stop scanning immediately
-      }
+      if (blFirstSlice != -1 && IsElIrap(elFirstSlice) && (sliceMismatch() || elHasInbandSps))
+        break;
     }
 
     scan += nal_len;
   }
 
-  const bool slice_mismatch = (blFirstSlice != -1 && elFirstSlice != -1 &&
-                               blFirstSlice != elFirstSlice);
-  return is_fel && (!elHasInbandSps || slice_mismatch);
+  return is_fel && IsElIrap(elFirstSlice) && (!elHasInbandSps || sliceMismatch());
 }
-} // namespace
 #endif
 
 bool CBitstreamConverter::BitstreamConvert(uint8_t* pData, int iSize, uint8_t **poutbuf, int *poutbuf_size, double pts)
@@ -2162,12 +2750,10 @@ bool CBitstreamConverter::BitstreamConvert(uint8_t* pData, int iSize, uint8_t **
   // which is Copyright (c) 2007 Benoit Fouet <benoit.fouet@free.fr>
   // and Licensed GPL 2.1 or greater
 
-  int i;
   uint8_t* buf = pData;
-  uint32_t buf_size = iSize;
+  const uint32_t buf_size = iSize;
   uint8_t unit_type, nal_sps, nal_pps;
-  int32_t nal_size;
-  uint32_t cumul_size = 0;
+  uint32_t nal_size;
   const uint8_t* buf_end = buf + buf_size;
 
   Hdr10PlusMetadata hdr10plus_meta;
@@ -2176,7 +2762,10 @@ bool CBitstreamConverter::BitstreamConvert(uint8_t* pData, int iSize, uint8_t **
   HdrVividStats vivid_stats{};
   bool au_has_rpu = false;
 
-  std::vector<uint8_t> finalPrefixSeiNalu;
+  TinyBlPicture blPicture;
+  const bool padTinyBl = m_codec == AV_CODEC_ID_HEVC && m_hints.dovi.dv_profile == 7 &&
+                         m_hints.dovi_el_type == DOVIELType::TYPE_FEL;
+  const bool useElGate = UseElStartupGate();
 
   switch (m_codec)
   {
@@ -2202,30 +2791,31 @@ bool CBitstreamConverter::BitstreamConvert(uint8_t* pData, int iSize, uint8_t **
     int el_first_slice = -1;
     bool el_has_inband_sps = false;
 
-    if (DetectUnstableStdlFel(pData, iSize, m_sps_pps_context.length_size,
-                              bl_first_slice, el_first_slice, el_has_inband_sps))
+    if (DetectUnstableStdlFel(pData, iSize, bl_first_slice, el_first_slice, el_has_inband_sps))
     {
       m_convert_dovi = DOVIMode::MODE_TOMEL;
-      logComponentM(LOGINFO, LOGVIDEO,
-                    "BSC: detected unstable heterogeneous ST-DL FEL (BL_slice={} EL_slice={} inband_sps={}) - "
-                    "auto-converting to MEL for smooth 24fps hardware playback",
-                    bl_first_slice, el_first_slice, el_has_inband_sps);
+      try
+      {
+        logComponentM(LOGINFO, LOGVIDEO,
+                      "BSC: detected unstable heterogeneous ST-DL FEL (BL_slice={} EL_slice={} inband_sps={}) - "
+                      "auto-converting to MEL for smooth 24fps hardware playback",
+                      bl_first_slice, el_first_slice, el_has_inband_sps);
+      }
+      catch (const std::bad_alloc&)
+      {
+        return false;
+      }
     }
   }
 #endif
 
-  do
+  while (buf < buf_end)
   {
-    if (buf + m_sps_pps_context.length_size > buf_end)
-      goto fail;
-
-    for (nal_size = 0, i = 0; i < m_sps_pps_context.length_size; i++)
-      nal_size = (nal_size << 8) | buf[i];
-
+    const uint8_t* nal = buf;
+    if (!ReadLengthPrefixedNal(nal, buf_end, m_sps_pps_context.length_size,
+                               m_codec == AV_CODEC_ID_HEVC ? 2 : 1, nal_size))
+      return false;
     buf += m_sps_pps_context.length_size;
-
-    if (nal_size <= 0 || nal_size > buf_end - buf)
-      goto fail;
 
     if (m_codec == AV_CODEC_ID_H264)
     {
@@ -2275,10 +2865,16 @@ bool CBitstreamConverter::BitstreamConvert(uint8_t* pData, int iSize, uint8_t **
           break;
 
         case HEVC_NAL_UNSPEC63: // DoVi EL
-          if (!ShouldRemoveDovi() && !convert_hdr10plus_meta &&
-              (m_convert_dovi == DOVIMode::MODE_NONE))
+        {
+          const bool elStaticAllowed = !ShouldRemoveDovi() && m_convert_dovi == DOVIMode::MODE_NONE;
+          if (useElGate && elStaticAllowed &&
+              (!GetWrappedEl(buf, nal_size) ||
+               avc_find_startcode(buf + 2, buf + nal_size) != buf + nal_size))
+            return false;
+          if ((useElGate && elStaticAllowed) || (elStaticAllowed && !convert_hdr10plus_meta))
             BitstreamAllocAndCopy(poutbuf, poutbuf_size, nullptr, 0, buf, nal_size, unit_type);
           break;
+        }
 
         default: // Other
           BitstreamAllocAndCopy(poutbuf, poutbuf_size, nullptr, 0, buf, nal_size, unit_type);
@@ -2286,30 +2882,15 @@ bool CBitstreamConverter::BitstreamConvert(uint8_t* pData, int iSize, uint8_t **
       }
     }
 
-    if (m_hints.dovi.dv_profile == 7 &&
-        m_hints.dovi_el_type == DOVIELType::TYPE_FEL &&
-        nal_size > 0)
-    {
-      const uint32_t size = static_cast<uint32_t>(nal_size);
-      if (IsIDR(unit_type) && size < DV_FEL_TINY_IDR_THRESHOLD)
-      {
-        LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGVIDEO, 1000,
-                      "BSC tiny-IDR padding: idr_size={} pad={}", nal_size,
-                      DV_FEL_IDR_FILLER_PAYLOAD);
-        AppendHEVCFillerNAL(poutbuf, poutbuf_size, DV_FEL_IDR_FILLER_PAYLOAD);
-      }
-      else if (IsSlice(unit_type) && size < DV_FEL_TINY_SLICE_THRESHOLD)
-      {
-        LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGVIDEO, 1000,
-                      "BSC tiny-slice padding: slice_size={} pad={}", nal_size,
-                      DV_FEL_SLICE_FILLER_PAYLOAD);
-        AppendHEVCFillerNAL(poutbuf, poutbuf_size, DV_FEL_SLICE_FILLER_PAYLOAD);
-      }
-    }
+    if (padTinyBl)
+      blPicture.AddNal(unit_type, nal_size, *poutbuf_size);
 
     buf += nal_size;
-    cumul_size += nal_size + m_sps_pps_context.length_size;
-  } while (cumul_size < buf_size);
+  }
+
+  uint32_t sizeWithFiller = *poutbuf_size;
+  InsertHEVCFillerNAL(poutbuf, sizeWithFiller, blPicture.lastVclEnd, blPicture.FillerSize());
+  *poutbuf_size = static_cast<int>(sizeWithFiller);
 
   {
     const bool preserveNativeHdr10Plus =
@@ -2343,17 +2924,19 @@ bool CBitstreamConverter::BitstreamConvert(uint8_t* pData, int iSize, uint8_t **
     }
   }
 
+  if (m_outputFailed)
+    return false;
+  if (useElGate)
+  {
+    const bool elStaticAllowed = !ShouldRemoveDovi() && m_convert_dovi == DOVIMode::MODE_NONE;
+    if (!elStaticAllowed)
+      ResetElStartup();
+    else if (!FilterElStartup(*poutbuf, *poutbuf_size, !convert_hdr10plus_meta))
+      return false;
+  }
+
   m_first_frame = false;
-
   return true;
-
-fail:
-  logComponentM(LOGERROR, LOGVIDEO, "BSC fail: cumul_size:{} buf_size:{}", cumul_size, buf_size);
-  av_free(*poutbuf), *poutbuf = NULL;
-  *poutbuf_size = 0;
-  if (poutbuf == &m_convertBuffer)
-    m_convertBufferCapacity = 0;
-  return false;
 }
 
 void CBitstreamConverter::BitstreamAllocAndCopy(uint8_t** poutbuf,
@@ -2376,9 +2959,15 @@ void CBitstreamConverter::BitstreamAllocAndCopy(uint8_t** poutbuf,
   if (nal_type == HEVC_NAL_UNSPEC62)
     nal_header_size = 4;
 
-  *poutbuf_size += sps_pps_size + in_size + nal_header_size;
-  if (!EnsureOutputBufferCapacity(poutbuf, static_cast<uint32_t>(*poutbuf_size)))
+  const uint64_t size = uint64_t{offset} + sps_pps_size + in_size + nal_header_size;
+  if (size > INT_MAX)
+  {
+    m_outputFailed = true;
     return;
+  }
+  if (!EnsureOutputBufferCapacity(poutbuf, static_cast<uint32_t>(size)))
+    return;
+  *poutbuf_size = static_cast<int>(size);
   if (sps_pps)
     memcpy(*poutbuf + offset, sps_pps, sps_pps_size);
 
@@ -2416,9 +3005,15 @@ void CBitstreamConverter::BitstreamAllocAndCopy(uint8_t** poutbuf,
   else if (nal_type == HEVC_NAL_UNSPEC63)
     nal_header_size = 5;
 
-  *poutbuf_size += in_size + nal_header_size;
-  if (!EnsureOutputBufferCapacity(poutbuf, *poutbuf_size))
+  const uint64_t size = uint64_t{offset} + in_size + nal_header_size;
+  if (size > INT_MAX)
+  {
+    m_outputFailed = true;
     return;
+  }
+  if (!EnsureOutputBufferCapacity(poutbuf, static_cast<uint32_t>(size)))
+    return;
+  *poutbuf_size = static_cast<uint32_t>(size);
 
   memcpy(*poutbuf + nal_header_size + offset, in, in_size);
 
@@ -2445,70 +3040,40 @@ void CBitstreamConverter::BitstreamAllocAndCopy(uint8_t** poutbuf,
   }
 }
 
-void CBitstreamConverter::AppendHEVCFillerNAL(uint8_t** poutbuf,
-                                              int* poutbuf_size,
-                                              uint32_t payload_size)
+void CBitstreamConverter::InsertHEVCFillerNAL(uint8_t** poutbuf,
+                                             uint32_t& size,
+                                             uint32_t offset,
+                                             uint32_t payloadSize)
 {
-  if (payload_size == 0)
+  if (payloadSize == 0 || m_outputFailed)
     return;
 
-  const uint32_t offset = static_cast<uint32_t>(*poutbuf_size);
-  const uint8_t start_code_size = offset ? 3 : 4;
-  const uint32_t nal_total = start_code_size + 2 + payload_size;
-
-  *poutbuf_size += static_cast<int>(nal_total);
-  if (!EnsureOutputBufferCapacity(poutbuf, static_cast<uint32_t>(*poutbuf_size)))
+  constexpr uint32_t startCodeSize = 3;
+  const uint32_t fillerSize = startCodeSize + 2 + payloadSize;
+  const uint64_t newSize = uint64_t{size} + fillerSize;
+  if (newSize > INT_MAX)
+  {
+    m_outputFailed = true;
+    return;
+  }
+  if (!EnsureOutputBufferCapacity(poutbuf, static_cast<uint32_t>(newSize)))
     return;
 
+  // The insertion point follows the last BL slice. Any EL, RPU or end marker
+  // already written to this AU keeps its order.
   uint8_t* p = *poutbuf + offset;
-  if (start_code_size == 4)
-  {
-    p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 1;
-  }
-  else
-  {
-    p[0] = 0; p[1] = 0; p[2] = 1;
-  }
-  p[start_code_size] = static_cast<uint8_t>(HEVC_NAL_FD_NUT << 1);
-  p[start_code_size + 1] = 0x01;
+  std::memmove(p + fillerSize, p, size - offset);
+  size = static_cast<uint32_t>(newSize);
+  p[0] = 0;
+  p[1] = 0;
+  p[2] = 1;
+  p[startCodeSize] = static_cast<uint8_t>(HEVC_NAL_FD_NUT << 1);
+  p[startCodeSize + 1] = 0x01;
 
-  uint8_t* payload = p + start_code_size + 2;
-  if (payload_size > 1)
-    memset(payload, 0xFF, payload_size - 1);
-  payload[payload_size - 1] = 0x80;
-}
-
-void CBitstreamConverter::AppendHEVCFillerNAL(uint8_t** poutbuf,
-                                              uint32_t* poutbuf_size,
-                                              uint32_t payload_size)
-{
-  if (payload_size == 0)
-    return;
-
-  const uint32_t offset = *poutbuf_size;
-  const uint8_t start_code_size = offset ? 3 : 4;
-  const uint32_t nal_total = start_code_size + 2 + payload_size;
-
-  *poutbuf_size += nal_total;
-  if (!EnsureOutputBufferCapacity(poutbuf, *poutbuf_size))
-    return;
-
-  uint8_t* p = *poutbuf + offset;
-  if (start_code_size == 4)
-  {
-    p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 1;
-  }
-  else
-  {
-    p[0] = 0; p[1] = 0; p[2] = 1;
-  }
-  p[start_code_size] = static_cast<uint8_t>(HEVC_NAL_FD_NUT << 1);
-  p[start_code_size + 1] = 0x01;
-
-  uint8_t* payload = p + start_code_size + 2;
-  if (payload_size > 1)
-    memset(payload, 0xFF, payload_size - 1);
-  payload[payload_size - 1] = 0x80;
+  uint8_t* payload = p + startCodeSize + 2;
+  if (payloadSize > 1)
+    memset(payload, 0xFF, payloadSize - 1);
+  payload[payloadSize - 1] = 0x80;
 }
 
 int CBitstreamConverter::avc_parse_nal_units(AVIOContext* pb, const uint8_t* buf_in, int size)

@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <atomic>
 #include <chrono>
+#include <list>
 #include <memory>
 #include <set>
 #include <vector>
@@ -36,12 +37,29 @@ class CDVDVideoCodecAmlogic;
 
 struct DLDemuxPacket
 {
+  struct Timeline
+  {
+    int64_t demuxerId{-1};
+    uint32_t blurayClipEpoch{0};
+    uint32_t continuityEpoch{0};
+    double ptsOffsetCorrection{0.0};
+    double seamTimeOffset{0.0};
+
+    bool operator==(const Timeline& other) const
+    {
+      return demuxerId == other.demuxerId && blurayClipEpoch == other.blurayClipEpoch &&
+             continuityEpoch == other.continuityEpoch &&
+             ptsOffsetCorrection == other.ptsOffsetCorrection &&
+             seamTimeOffset == other.seamTimeOffset;
+    }
+  };
+
   FFmpegExtraData buffer;
   uint32_t size{0};
   bool isELPackage{false};
   double dts{0.0};
   double pts{0.0};
-  double m_ptsOffsetCorrection{0.0};
+  Timeline timeline;
 };
 
 class CAMLVideoBuffer : public CVideoBuffer
@@ -151,11 +169,14 @@ private:
     uint32_t el = 0;
     uint32_t paired = 0;
     uint32_t evicted = 0;
+    uint32_t prunedBL = 0;
+    uint32_t prunedEL = 0;
     uint32_t ordered = 0;
     uint32_t untimedBL = 0;
     uint32_t untimedEL = 0;
     uint32_t depthMax = 0;
-    double missDelta = -1.0;
+    double missDtsDelta = -1.0;
+    double missPtsDelta = -1.0;
   };
 
   bool DualLayerConvert(uint8_t *pData, uint32_t iSize, const DemuxPacket &packet);
@@ -163,6 +184,11 @@ private:
   DLDemuxPacket AcquireDualLayerPacket(std::size_t requiredCapacity);
   void RecycleDualLayerPacket(DLDemuxPacket&& packet);
   void ResetDualLayerState();
+  void TrackDualLayerStartup(const DLDemuxPacket& packet);
+  bool CanPruneStartupBl(std::list<DLDemuxPacket>::const_iterator head, double tolerance) const;
+  void PruneStartupEl(std::list<DLDemuxPacket>::iterator match,
+                      const DLDemuxPacket& bl,
+                      double tolerance);
   void ApplyDynamicDoViSettings(bool initialize = false);
   DOVICMv40Mode EffectiveCMv40Mode(DOVICMv40Mode mode);
 
@@ -177,6 +203,10 @@ private:
   double m_dlLastPts{DVD_NOPTS_VALUE};
   double m_dlLastDts{DVD_NOPTS_VALUE};
   bool m_dlDtsHistoryTrusted{false};
+  bool m_dlStartupMonotonic{true};
+  DLDemuxPacket::Timeline m_dlStartupTimeline;
+  double m_dlStartupLastBlDts{DVD_NOPTS_VALUE};
+  double m_dlStartupLastElDts{DVD_NOPTS_VALUE};
   int64_t m_dlStatLastLog = 0;
 
   bool      m_last_added = true;

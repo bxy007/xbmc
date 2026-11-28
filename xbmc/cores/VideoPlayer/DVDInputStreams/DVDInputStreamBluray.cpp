@@ -1408,6 +1408,15 @@ bool CDVDInputStreamBluray::IsClipCodecCompatible(const BLURAY_CLIP_INFO* a,
 
 void CDVDInputStreamBluray::ProcessEvent() {
 
+  if (m_event.event == BD_EVENT_PLAYITEM || m_event.event == BD_EVENT_PLAYLIST ||
+      m_event.event == BD_EVENT_SEEK || m_event.event == BD_EVENT_ANGLE ||
+      m_event.event == BD_EVENT_DISCONTINUITY || m_event.event == BD_EVENT_READ_ERROR)
+  {
+    std::lock_guard lock(m_clipTableMutex);
+    if (++m_clipEpoch == 0)
+      ++m_clipEpoch;
+  }
+
   int pid = -1, ret;
   const bool titleEndWait = m_titleEndWait;
   switch (m_event.event) {
@@ -3813,9 +3822,19 @@ void CDVDInputStreamBluray::LoadPipLayouts(unsigned int playItem)
   m_pipClip = std::move(clip);
 }
 
-std::shared_ptr<const BlurayPipClip> CDVDInputStreamBluray::GetPipClip() const
+std::shared_ptr<const BlurayPipClip> CDVDInputStreamBluray::GetPipClip(uint32_t& clipEpoch) const
 {
   std::lock_guard lock(m_clipTableMutex);
+  clipEpoch = 0;
+#if (BLURAY_VERSION >= BLURAY_VERSION_CODE(1, 5, 0))
+  // The direct reader drains events after each read, and HDMV reports PlayItems
+  // before their data. BD-J can report a PlayItem asynchronously.
+  if ((!m_navmode || (!m_isBdjTitle && m_hold == HOLD_NONE)) && !m_bMVCPlayback &&
+      m_clip && m_clip->video_stream_count == 1 && m_clip->dv_stream_count == 1 &&
+      m_clip->video_streams[0].pid == HDMV_PID_VIDEO &&
+      m_clip->dv_streams[0].pid == HDMV_PID_VIDEO_EL)
+    clipEpoch = m_clipEpoch;
+#endif
   return m_pipClip;
 }
 

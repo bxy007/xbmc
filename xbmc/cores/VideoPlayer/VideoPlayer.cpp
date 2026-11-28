@@ -1208,6 +1208,7 @@ CVideoPlayer::DemuxOpenResult CVideoPlayer::OpenDemuxStream()
     m_pInputStream->SetReadRate(static_cast<uint32_t>(len * 1000 / tim));
 
   m_offset_pts = 0;
+  ++m_continuityEpoch;
   // a playlist stop taken while no demuxer was open left no packets to drop
   if (m_navStop)
     FlushBuffers(DVD_NOPTS_VALUE, true, true, true);
@@ -1485,6 +1486,7 @@ bool CVideoPlayer::ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream)
       return true;
     }
 
+    packet->m_continuityEpoch = m_continuityEpoch;
     UpdateCorrection(packet, m_offset_pts);
 
     if(packet->iStreamId < 0)
@@ -1877,6 +1879,7 @@ void CVideoPlayer::Prepare()
   m_discAudioPick = false;
   m_discSubtitlePending = false;
   m_offset_pts = 0;
+  ++m_continuityEpoch;
   m_CurrentAudio.lastdts = DVD_NOPTS_VALUE;
   m_CurrentVideo.lastdts = DVD_NOPTS_VALUE;
   m_menuPlane->Clear();
@@ -4480,6 +4483,7 @@ bool CVideoPlayer::CheckContinuity(CCurrentStream& current, DemuxPacket* pPacket
   double lastdts = pPacket->dts;
   if(correction != 0.0)
   {
+    pPacket->m_continuityEpoch = ++m_continuityEpoch;
     // we want the dts values of two streams to close, or for one to be invalid (e.g. from a missing audio stream)
     double this_dts = pPacket->dts;
     double that_dts =
@@ -6573,7 +6577,10 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync, bool nav)
     if (m_pSubtitleDemuxer &&
         CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
             CSettings::SETTING_COREELEC_RESET_PTS_ON_SEEK))
+    {
       m_offset_pts = 0.0;
+      ++m_continuityEpoch;
+    }
   }
 
   m_CurrentAudio.dts         = DVD_NOPTS_VALUE;

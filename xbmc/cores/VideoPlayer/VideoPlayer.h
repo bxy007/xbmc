@@ -659,6 +659,7 @@ protected:
   } m_SpeedState;
 
   double m_offset_pts;
+  uint32_t m_continuityEpoch{0};
 
   CDVDMessageQueue m_messenger;
   std::unique_ptr<CJobQueue> m_outboundEvents;

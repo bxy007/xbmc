@@ -10,6 +10,7 @@
 
 #include "cores/FFmpeg.h"
 
+#include <array>
 #include <chrono>
 #include <optional>
 #include <stdint.h>
@@ -200,6 +201,7 @@ public:
   const uint8_t* GetExtraData() const;
   int GetExtraSize() const;
   void ResetStartDecode();
+  void SetAmlogicElStartupGate(bool enabled) { m_amlElStartupGate = enabled; }
   bool CanStartDecode() const;
   void SetConvertDovi(enum DOVIMode value) { 
     if (m_convert_dovi != value) InvalidateDoViCache();
@@ -264,6 +266,34 @@ protected:
   bool BitstreamConvertInitAVC(void* in_extradata, int in_extrasize);
   bool BitstreamConvertInitHEVC(void* in_extradata, int in_extrasize);
   bool BitstreamConvert(uint8_t* pData, int iSize, uint8_t** poutbuf, int* poutbuf_size, double pts);
+  struct ElParameterSet
+  {
+    std::vector<uint8_t> nal;
+    unsigned parent{0};
+    bool pending{false};
+  };
+
+  struct ElParameterSets
+  {
+    std::array<ElParameterSet, 16> vps;
+    std::array<ElParameterSet, 16> sps;
+    std::array<ElParameterSet, 64> pps;
+    size_t bytes{0};
+
+    void Store(const uint8_t* nal, size_t size, bool pending);
+    bool Matches(unsigned ppsId) const;
+    bool HasPending() const;
+    void EmitPending(std::vector<uint8_t>& output);
+  };
+
+  bool UseElStartupGate() const;
+  bool FilterElStartup(const uint8_t* data, int size, bool allowEl);
+  void ResetElStartup();
+  bool DetectUnstableStdlFel(const uint8_t* data,
+                            int size,
+                            int& blFirstSlice,
+                            int& elFirstSlice,
+                            bool& elHasInbandSps);
   bool EnsureOutputBufferCapacity(uint8_t** poutbuf, uint32_t requiredSize);
   void BitstreamAllocAndCopy(uint8_t** poutbuf,
                              int* poutbuf_size,
@@ -277,8 +307,10 @@ protected:
                              const uint8_t* in,
                              uint32_t in_size,
                              uint8_t nal_type);
-  void AppendHEVCFillerNAL(uint8_t** poutbuf, int* poutbuf_size, uint32_t payload_size);
-  void AppendHEVCFillerNAL(uint8_t** poutbuf, uint32_t* poutbuf_size, uint32_t payload_size);
+  void InsertHEVCFillerNAL(uint8_t** poutbuf,
+                          uint32_t& size,
+                          uint32_t offset,
+                          uint32_t payloadSize);
   void ApplyMasteringDisplayColourVolume(const MasteringDisplayColourVolume& metadata, bool& update);
   void ApplyContentLightLevel(const ContentLightLevel& metadata, bool& update);
   void ApplyAlternativeTransferCharacteristics(uint8_t transfer);
@@ -310,6 +342,8 @@ protected:
   uint8_t* m_convertBuffer;
   int m_convertSize;
   uint32_t m_convertBufferCapacity{0};
+  bool m_outputFailed{false};
+  bool m_invalidHevcConfig{false};
   std::vector<uint8_t> m_dtdlBuffer;
   std::vector<uint8_t> m_annexbHdr10PlusBuffer;
   DoviMetaVersionMemo m_doviMetaVerMemo;
@@ -333,6 +367,17 @@ protected:
   CDataCacheCore& m_dataCacheCore;
   StreamHdrType m_initial_hdrType;
   bool m_start_decode;
+  bool m_amlElStartupGate{false};
+  bool m_elReady{false};
+  bool m_elNeedsReset{false};
+  bool m_elDropLeadingRasl{false};
+  bool m_elSequenceStart{false};
+  bool m_blSeenPic{false};
+  bool m_blDropLeadingRasl{false};
+  bool m_blSequenceStart{false};
+  bool m_useElOutput{false};
+  ElParameterSets m_elParameterSets;
+  std::vector<uint8_t> m_elOutput;
   bool m_elSpsReady{false};
   bool m_elPpsReady{false};
   unsigned int m_annexbStartScanCount = 0;

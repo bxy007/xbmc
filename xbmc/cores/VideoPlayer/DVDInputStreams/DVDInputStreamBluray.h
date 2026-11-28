@@ -181,7 +181,7 @@ public:
 
   bool ListsEnhancementLayer(int pid) const;
   bool IsSecondaryVideo(int pid) const;
-  std::shared_ptr<const BlurayPipClip> GetPipClip() const;
+  std::shared_ptr<const BlurayPipClip> GetPipClip(uint32_t& clipEpoch) const;
   BlurayPipSelection GetPipSelection(int speed) const;
   bool GetDemuxerGraphicsPlane(int pid, int& width, int& height) const;
   bool GetDemuxerFrameRate(int pid, int& rate, int& scale) const;
@@ -363,6 +363,7 @@ protected:
   std::atomic_bool m_pqAuthoredGraphics{false};
   std::mutex m_seamOffsetMutex;
   int m_seamGeneration = 0;
+  uint32_t m_clipEpoch{1};
   double m_seamTimeOffset = 0.0;
   double m_seamTimeOffsetPrev = 0.0;
   struct TitleTimeSpan

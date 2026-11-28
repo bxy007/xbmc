@@ -8,6 +8,8 @@
 
 #include <math.h>
 
+#include <iterator>
+#include <limits>
 #include <utility>
 
 #include "DVDCodecs/DVDFactoryCodec.h"
@@ -47,10 +49,19 @@ constexpr const char* VC1_FORCE_FRAMEINT_PATH = "/sys/module/amvdec_vc1/paramete
 constexpr const char* VC1_DROP_FRAME_PATH = "/sys/module/amlvideodri/parameters/drop_frame_enable";
 
 constexpr double MAX_VALID_TIMESTAMP = 100000000000.0;
+constexpr double DL_STARTUP_WINDOW = 5.0 * DVD_TIME_BASE;
 
 inline bool IsValidTimestamp(double ts)
 {
   return ts != DVD_NOPTS_VALUE && ts >= 0.0 && std::isfinite(ts) && ts < MAX_VALID_TIMESTAMP;
+}
+
+bool IsNativeDualLayerMatch(const DLDemuxPacket& bl, const DLDemuxPacket& el, double tolerance)
+{
+  return bl.timeline == el.timeline && IsValidTimestamp(bl.dts) && IsValidTimestamp(el.dts) &&
+         std::abs(bl.dts - el.dts) <= tolerance &&
+         (!IsValidTimestamp(bl.pts) || !IsValidTimestamp(el.pts) ||
+          std::abs(bl.pts - el.pts) <= tolerance);
 }
 }
 
@@ -567,6 +578,8 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
         m_nalLengthSize = (m_hints.extradata.GetData()[21] & 0x3) + 1;
 
       m_bitstream = std::make_unique<CBitstreamConverter>(m_hints);
+      m_bitstream->SetAmlogicElStartupGate(!m_hints.cryptoSession &&
+                                          aml_dv_mode() != DV_MODE_OFF);
       m_bitstream->Open(true);
 
       // check for hevc-hvcC and convert to h265-annex-b - and DV is on.
@@ -775,6 +788,10 @@ void CDVDVideoCodecAmlogic::ResetDualLayerState()
   m_dlLastPts = DVD_NOPTS_VALUE;
   m_dlLastDts = DVD_NOPTS_VALUE;
   m_dlDtsHistoryTrusted = false;
+  m_dlStartupMonotonic = true;
+  m_dlStartupTimeline = {};
+  m_dlStartupLastBlDts = DVD_NOPTS_VALUE;
+  m_dlStartupLastElDts = DVD_NOPTS_VALUE;
 }
 
 DLDemuxPacket CDVDVideoCodecAmlogic::AcquireDualLayerPacket(std::size_t requiredCapacity)
@@ -798,10 +815,96 @@ void CDVDVideoCodecAmlogic::RecycleDualLayerPacket(DLDemuxPacket&& packet)
   packet.isELPackage = false;
   packet.dts = 0.0;
   packet.pts = 0.0;
-  packet.m_ptsOffsetCorrection = 0.0;
+  packet.timeline = {};
 
   if (m_freePackages.size() < MAX_CACHED_DUAL_LAYER_PACKETS)
     m_freePackages.emplace_back(std::move(packet));
+}
+
+void CDVDVideoCodecAmlogic::TrackDualLayerStartup(const DLDemuxPacket& packet)
+{
+  const auto& timeline = packet.timeline;
+  double& lastDts = packet.isELPackage ? m_dlStartupLastElDts : m_dlStartupLastBlDts;
+  if (timeline.demuxerId < 0 || timeline.blurayClipEpoch == 0 || timeline.continuityEpoch == 0 ||
+      !std::isfinite(timeline.ptsOffsetCorrection) || !std::isfinite(timeline.seamTimeOffset) ||
+      (m_dlStartupTimeline.blurayClipEpoch != 0 && !(m_dlStartupTimeline == timeline)) ||
+      !IsValidTimestamp(packet.dts) ||
+      (IsValidTimestamp(lastDts) && packet.dts <= lastDts) ||
+      (packet.pts != DVD_NOPTS_VALUE &&
+       (!IsValidTimestamp(packet.pts) || packet.pts < packet.dts)))
+  {
+    m_dlStartupMonotonic = false;
+    return;
+  }
+
+  m_dlStartupTimeline = timeline;
+  lastDts = packet.dts;
+}
+
+bool CDVDVideoCodecAmlogic::CanPruneStartupBl(std::list<DLDemuxPacket>::const_iterator head,
+                                            double tolerance) const
+{
+  const double deadline = IsValidTimestamp(head->pts) ? std::max(head->dts, head->pts) : head->dts;
+  const double limit = head->dts + DL_STARTUP_WINDOW;
+  if (!IsValidTimestamp(m_dlStartupLastElDts) || m_dlStartupLastElDts <= deadline + tolerance)
+    return false;
+
+  const DLDemuxPacket* previousEl = nullptr;
+
+  for (auto bl = std::next(head); bl != m_packages.cend(); ++bl)
+  {
+    if (bl->isELPackage || bl->dts <= head->dts + tolerance)
+      continue;
+    if (bl->dts > limit)
+      break;
+
+    const DLDemuxPacket* partner = nullptr;
+    for (const auto& el : m_packages)
+    {
+      if (!el.isELPackage)
+        continue;
+      if (el.dts > limit || el.dts > bl->dts + tolerance)
+        break;
+      if (!IsNativeDualLayerMatch(*bl, el, tolerance))
+        continue;
+      if (partner)
+      {
+        partner = nullptr;
+        break;
+      }
+      partner = &el;
+    }
+
+    if (!partner)
+      continue;
+    // With native DTS increasing and PTS >= DTS, the second pair must pass
+    // both of the head BL's possible match times.
+    if (previousEl && previousEl->dts < partner->dts && partner->dts > deadline + tolerance)
+      return true;
+    previousEl = partner;
+  }
+  return false;
+}
+
+void CDVDVideoCodecAmlogic::PruneStartupEl(std::list<DLDemuxPacket>::iterator match,
+                                          const DLDemuxPacket& bl,
+                                          double tolerance)
+{
+  for (auto el = m_packages.begin(); el != match;)
+  {
+    if (!el->isELPackage)
+    {
+      ++el;
+      continue;
+    }
+    if (!(el->timeline == bl.timeline) || !IsValidTimestamp(el->dts) ||
+        el->dts + tolerance >= bl.dts || bl.dts - el->dts > DL_STARTUP_WINDOW)
+      break;
+
+    RecycleDualLayerPacket(std::move(*el));
+    el = m_packages.erase(el);
+    ++m_dlStats.prunedEL;
+  }
 }
 
 bool CDVDVideoCodecAmlogic::DualLayerConvert(uint8_t *pData, uint32_t iSize, const DemuxPacket &packet)
@@ -829,23 +932,31 @@ bool CDVDVideoCodecAmlogic::DualLayerConvert(uint8_t *pData, uint32_t iSize, con
   // Base Layer packets carry inter-frame dependencies and MUST strictly be emitted in arrival
   // order to the hardware decoder. Enqueuing first guarantees that we only ever pair and emit
   // the oldest un-emitted Base Layer packet, never allowing later BL frames to bypass earlier ones.
-  DLDemuxPacket queuedPacket = AcquireDualLayerPacket(packet.iSize + AV_INPUT_BUFFER_PADDING_SIZE);
-  memcpy(queuedPacket.buffer.GetData(), packet.pData, packet.iSize);
-  memset(queuedPacket.buffer.GetData() + packet.iSize, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+  DLDemuxPacket queuedPacket =
+      AcquireDualLayerPacket(static_cast<std::size_t>(iSize) + AV_INPUT_BUFFER_PADDING_SIZE);
+  memcpy(queuedPacket.buffer.GetData(), pData, iSize);
+  memset(queuedPacket.buffer.GetData() + iSize, 0, AV_INPUT_BUFFER_PADDING_SIZE);
   queuedPacket.size = iSize;
   queuedPacket.isELPackage = packet.isELPackage;
   queuedPacket.dts = packet.dts;
   queuedPacket.pts = packet.pts;
-  queuedPacket.m_ptsOffsetCorrection = packet.m_ptsOffsetCorrection;
+  queuedPacket.timeline = {packet.demuxerId, packet.m_blurayClipEpoch, packet.m_continuityEpoch,
+                           packet.m_ptsOffsetCorrection, packet.m_seamTimeOffset};
+  // Convert can open the start gate on the pair whose older ELs we need to retire.
+  const bool preStart = !m_bitstream->CanStartDecode();
+  if (preStart && m_dlStartupMonotonic)
+    TrackDualLayerStartup(queuedPacket);
   m_packages.emplace_back(std::move(queuedPacket));
 
-  // Find the oldest un-emitted Base Layer packet in the queue.
-  const auto oldestBlIt = std::find_if(
-      m_packages.begin(), m_packages.end(),
-      [](const auto& p) { return !p.isELPackage; });
-
-  if (oldestBlIt != m_packages.end())
+  // Retry after an orphan is pruned, while converting at most one pair per call.
+  for (auto oldestBlIt = m_packages.begin(); oldestBlIt != m_packages.end();)
   {
+    if (oldestBlIt->isELPackage)
+    {
+      ++oldestBlIt;
+      continue;
+    }
+
     const bool bl_pts_valid = IsValidTimestamp(oldestBlIt->pts);
     const bool bl_dts_valid = IsValidTimestamp(oldestBlIt->dts);
     // CheckContinuity can blank a BL timestamp while the EL remains timed.
@@ -864,6 +975,7 @@ bool CDVDVideoCodecAmlogic::DualLayerConvert(uint8_t *pData, uint32_t iSize, con
 
     auto matchElIt = m_packages.end();
     bool ordinal_match = false;
+    bool native_dts_match = false;
 
     if (oldestElIt == m_packages.end())
     {
@@ -878,24 +990,22 @@ bool CDVDVideoCodecAmlogic::DualLayerConvert(uint8_t *pData, uint32_t iSize, con
     }
     else
     {
-      auto findBestMatch = [&](double bl_ts, auto get_el_ts, bool record_miss) {
-        double best_delta = match_tolerance + 1.0;
+      auto findBestMatch = [&](double bl_ts, auto get_el_ts, double& miss_delta) {
+        double best_delta = std::numeric_limits<double>::infinity();
         auto best_it = m_packages.end();
-        bool candidate_found = false;
-        const double bl_corr_ts = bl_ts + oldestBlIt->m_ptsOffsetCorrection;
+        const double bl_corr_ts = bl_ts + oldestBlIt->timeline.ptsOffsetCorrection;
 
         for (auto it = m_packages.begin(); it != m_packages.end(); ++it)
         {
           if (!it->isELPackage || !IsValidTimestamp(get_el_ts(*it)))
             continue;
 
-          candidate_found = true;
           const double el_ts = get_el_ts(*it);
           double delta = std::abs(bl_ts - el_ts);
 
           if (delta > match_tolerance)
           {
-            const double rawDelta = std::abs(bl_corr_ts - (el_ts + it->m_ptsOffsetCorrection));
+            const double rawDelta = std::abs(bl_corr_ts - (el_ts + it->timeline.ptsOffsetCorrection));
             if (rawDelta < delta)
               delta = rawDelta;
           }
@@ -911,8 +1021,8 @@ bool CDVDVideoCodecAmlogic::DualLayerConvert(uint8_t *pData, uint32_t iSize, con
 
         if (best_delta > match_tolerance)
         {
-          if (record_miss && candidate_found)
-            m_dlStats.missDelta = best_delta;
+          if (best_it != m_packages.end())
+            miss_delta = best_delta;
           return m_packages.end();
         }
         return best_it;
@@ -920,11 +1030,25 @@ bool CDVDVideoCodecAmlogic::DualLayerConvert(uint8_t *pData, uint32_t iSize, con
 
       // Tier 1: DTS-based nearest-neighbor (native decode causality dependency order).
       if (IsValidTimestamp(bl_match_dts))
-        matchElIt = findBestMatch(bl_match_dts, [](const auto& p) { return p.dts; }, false);
+      {
+        matchElIt = findBestMatch(bl_match_dts, [](const auto& p) { return p.dts; },
+                                  m_dlStats.missDtsDelta);
+        native_dts_match = bl_dts_valid && matchElIt != m_packages.end();
+      }
 
       // Tier 2: PTS-based nearest-neighbor fallback (when DTS is missing or did not match).
       if (matchElIt == m_packages.end() && bl_pts_valid)
-        matchElIt = findBestMatch(oldestBlIt->pts, [](const auto& p) { return p.pts; }, true);
+        matchElIt = findBestMatch(oldestBlIt->pts, [](const auto& p) { return p.pts; },
+                                  m_dlStats.missPtsDelta);
+    }
+
+    if (matchElIt == m_packages.end() && preStart && m_dlStartupMonotonic && bl_dts_valid &&
+        CanPruneStartupBl(oldestBlIt, match_tolerance))
+    {
+      RecycleDualLayerPacket(std::move(*oldestBlIt));
+      oldestBlIt = m_packages.erase(oldestBlIt);
+      ++m_dlStats.prunedBL;
+      continue;
     }
 
     if (matchElIt != m_packages.end())
@@ -948,7 +1072,7 @@ bool CDVDVideoCodecAmlogic::DualLayerConvert(uint8_t *pData, uint32_t iSize, con
 
       // Extrapolate if Base Layer timestamp was blanked by CheckContinuity
       const double matched_el_pts =
-          elPacket.pts + elPacket.m_ptsOffsetCorrection - blPacket.m_ptsOffsetCorrection;
+          elPacket.pts + elPacket.timeline.ptsOffsetCorrection - blPacket.timeline.ptsOffsetCorrection;
       if (!bl_pts_native && IsValidTimestamp(elPacket.pts) &&
           IsValidTimestamp(matched_el_pts))
       {
@@ -1016,12 +1140,16 @@ bool CDVDVideoCodecAmlogic::DualLayerConvert(uint8_t *pData, uint32_t iSize, con
         ++m_dlStats.paired;
         if (ordinal_match)
           ++m_dlStats.ordered;
+        if (preStart && m_dlStartupMonotonic && native_dts_match &&
+            IsNativeDualLayerMatch(blPacket, elPacket, match_tolerance))
+          PruneStartupEl(matchElIt, blPacket, match_tolerance);
         RecycleDualLayerPacket(std::move(*oldestBlIt));
         RecycleDualLayerPacket(std::move(*matchElIt));
         m_packages.erase(oldestBlIt);
         m_packages.erase(matchElIt);
       }
     }
+    break;
   }
 
   while (m_packages.size() > max_queue_depth)
@@ -1040,13 +1168,18 @@ bool CDVDVideoCodecAmlogic::DualLayerConvert(uint8_t *pData, uint32_t iSize, con
     m_dlStatLastLog = now;
     if (m_dlStats.bl > 0 || m_dlStats.el > 0 || m_dlStats.paired > 0)
     {
+      const double miss = m_dlStats.missDtsDelta >= 0.0 ? m_dlStats.missDtsDelta
+                                                       : m_dlStats.missPtsDelta;
       CLog::Log(LOGDEBUG,
                 "dlpair: bl={} el={} paired={} ordinal={} untimedBL={} untimedEL={} evicted={} "
-                "depth={} maxDepth={} missMs={:.1f} tolMs={:.1f}",
+                "prunedBL={} prunedEL={} depth={} maxDepth={} missMs={:.1f} missPtsMs={:.1f} "
+                "tolMs={:.1f}",
                 m_dlStats.bl, m_dlStats.el, m_dlStats.paired, m_dlStats.ordered,
                 m_dlStats.untimedBL, m_dlStats.untimedEL, m_dlStats.evicted,
+                m_dlStats.prunedBL, m_dlStats.prunedEL,
                 m_packages.size(), m_dlStats.depthMax,
-                m_dlStats.missDelta < 0.0 ? -1.0 : m_dlStats.missDelta / 1000.0,
+                miss < 0.0 ? -1.0 : miss / 1000.0,
+                m_dlStats.missPtsDelta < 0.0 ? -1.0 : m_dlStats.missPtsDelta / 1000.0,
                 match_tolerance / 1000.0);
     }
     m_dlStats = {};

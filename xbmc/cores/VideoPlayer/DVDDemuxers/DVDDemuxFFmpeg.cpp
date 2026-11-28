@@ -409,7 +409,8 @@ int CDVDDemuxFFmpeg::ReadInput(uint8_t* buffer, int size)
   if (m_pInput->IsStreamType(DVDSTREAM_TYPE_BLURAY))
   {
     auto& bluray = static_cast<CDVDInputStreamBluray&>(*m_pInput);
-    auto clip = bluray.GetPipClip();
+    uint32_t clipEpoch;
+    auto clip = bluray.GetPipClip(clipEpoch);
     double offset = 0;
     if (clip)
     {
@@ -425,6 +426,8 @@ int CDVDDemuxFFmpeg::ReadInput(uint8_t* buffer, int size)
       // so this is the start of this span in FFmpeg's AVIO byte coordinate system.
       m_pipInputSpans.push_back({m_sourceReadBytes, std::move(clip), offset});
     }
+    if (clipEpoch != (m_blurayClipSpans.empty() ? 0 : m_blurayClipSpans.back().clipEpoch))
+      m_blurayClipSpans.push_back({m_sourceReadBytes, clipEpoch});
   }
 #endif
 
@@ -971,6 +974,7 @@ void CDVDDemuxFFmpeg::Dispose()
 
   DisposeStreams();
   m_pipInputSpans.clear();
+  m_blurayClipSpans.clear();
 
   m_pInput = nullptr;
 }
@@ -1001,6 +1005,7 @@ void CDVDDemuxFFmpeg::Flush()
   m_seekToKeyFrame = false;
   m_seamStreamState.clear();
   m_pipInputSpans.clear();
+  m_blurayClipSpans.clear();
 
   if (m_pSSIF)
     m_pSSIF->Flush();
@@ -1310,6 +1315,19 @@ void CDVDDemuxFFmpeg::ApplySeamTimeOffset(DemuxPacket* pPacket, const AVPacket& 
       pPacket->m_blurayPipClip = span.clip;
       use = span.seamOffset;
     }
+  }
+
+  // Resolve the PES origin by byte position even when probing has read into the next clip.
+  if (!m_blurayClipSpans.empty() && source.pos > 0 && source.pos <= m_sourceReadBytes &&
+      source.dts != AV_NOPTS_VALUE && !(source.flags & (AV_PKT_FLAG_CORRUPT | AV_PKT_FLAG_DISCARD)) &&
+      stream->codecpar->codec_id == AV_CODEC_ID_HEVC &&
+      (stream->id == HDMV_PID_VIDEO || stream->id == HDMV_PID_VIDEO_EL))
+  {
+    const auto next = std::upper_bound(
+        m_blurayClipSpans.begin(), m_blurayClipSpans.end(), source.pos - 1,
+        [](int64_t pos, const BlurayClipSpan& span) { return pos < span.position; });
+    if (next != m_blurayClipSpans.begin())
+      pPacket->m_blurayClipEpoch = std::prev(next)->clipEpoch;
   }
 #endif
 
