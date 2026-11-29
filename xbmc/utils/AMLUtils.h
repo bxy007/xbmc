@@ -601,3 +601,61 @@ int aml_vs10_hlg_default(int type, bool hdrPq, bool hlg);
 void aml_dv_fill_vs10_options(const std::string& settingId,
                               std::vector<std::pair<std::string, int>>& outOptions,
                               int& current);
+
+enum AmlDvOutMetaState : uint8_t
+{
+  AML_DV_OUT_META_INACTIVE = 0,
+  AML_DV_OUT_META_LEGACY_VS10 = 1,
+  AML_DV_OUT_META_SYNTH_ACTIVE = 2,
+  AML_DV_OUT_META_SYNTH_FALLBACK = 3,
+};
+
+enum AmlDvOutMetaFlags : uint32_t
+{
+  AML_DV_OUT_FLAG_L1_VALID = (1U << 0),
+  AML_DV_OUT_FLAG_L5_VALID = (1U << 1),
+  AML_DV_OUT_FLAG_L6_VALID = (1U << 2),
+  AML_DV_OUT_FLAG_RPU_VALID = (1U << 3),
+  AML_DV_OUT_FLAG_CMV40 = (1U << 4),
+  AML_DV_OUT_FLAG_LLDV = (1U << 5),
+  AML_DV_OUT_FLAG_TUNNEL = (1U << 6),
+};
+
+struct AmlDvOutputMetaSnapshot
+{
+  bool active{false};
+  uint8_t state{AML_DV_OUT_META_INACTIVE};
+  uint8_t source_kind{0};
+  uint8_t output_mode{0};
+  uint8_t l1_mode{0};
+  uint8_t profile{8};
+  uint8_t bl_compat_id{1};
+  uint8_t cm_version{0};
+  uint8_t l9_primaries{0};
+  uint8_t full_range{0};
+  uint32_t flags{0};
+  uint32_t output_generation{0};
+  uint32_t meta_seq{0};
+  uint32_t session_id{0};
+  uint64_t frame_id{0};
+  uint16_t video_width{0};
+  uint16_t video_height{0};
+  uint16_t l1_min_pq{0};
+  uint16_t l1_max_pq{0};
+  uint16_t l1_avg_pq{0};
+  uint16_t source_min_pq{0};
+  uint16_t source_max_pq{0};
+  uint16_t l5_left{0};
+  uint16_t l5_right{0};
+  uint16_t l5_top{0};
+  uint16_t l5_bottom{0};
+  uint16_t l6_max_lum{0};
+  uint16_t l6_min_lum{0};
+  uint16_t l6_max_cll{0};
+  uint16_t l6_max_fall{0};
+  std::vector<uint8_t> rpu_rbsp;
+};
+
+bool aml_dv_read_output_meta(AmlDvOutputMetaSnapshot& out);
+std::string aml_dv_output_state_to_string(uint8_t state);
+std::string aml_dv_output_sidedata_json(const AmlDvOutputMetaSnapshot& snap);

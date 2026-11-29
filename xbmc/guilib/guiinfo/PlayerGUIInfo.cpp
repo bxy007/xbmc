@@ -39,6 +39,7 @@
 #include "platform/linux/SysfsPath.h"
 
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <fmt/format.h>
@@ -61,6 +62,64 @@ using namespace KODI::GUILIB::GUIINFO;
 namespace
 {
 constexpr unsigned int AML_CONFIG_THROTTLE_MS = 500;
+
+struct CachedDvOutputMetaFrame
+{
+  unsigned int frameToken{~0u};
+  unsigned int outputGen{~0u};
+  std::chrono::steady_clock::time_point fetchedAt{};
+  bool valid{false};
+  AmlDvOutputMetaSnapshot snap{};
+  std::string sidedataJson;
+  bool sidedataBuilt{false};
+};
+
+std::mutex g_dvOutputMetaCacheMutex;
+CachedDvOutputMetaFrame g_dvOutputMetaCache;
+
+AmlDvOutputMetaSnapshot GetCachedDvOutputMeta(std::string* outSidedataJson = nullptr)
+{
+  const unsigned int frameTime = CTimeUtils::GetFrameTime();
+  const unsigned int outputGen = aml_dv_output_generation();
+  const auto now = std::chrono::steady_clock::now();
+  const bool hasNativeDoviHeader =
+      CServiceBroker::GetDataCacheCore().GetVideoDoViStreamInfo().has_header;
+
+  std::lock_guard<std::mutex> lock(g_dvOutputMetaCacheMutex);
+  const bool expired = !g_dvOutputMetaCache.valid ||
+                       (now - g_dvOutputMetaCache.fetchedAt) >= std::chrono::milliseconds(50);
+  if (expired || g_dvOutputMetaCache.frameToken != frameTime ||
+      g_dvOutputMetaCache.outputGen != outputGen)
+  {
+    g_dvOutputMetaCache.valid = true;
+    g_dvOutputMetaCache.fetchedAt = now;
+    g_dvOutputMetaCache.frameToken = frameTime;
+    g_dvOutputMetaCache.outputGen = outputGen;
+    g_dvOutputMetaCache.sidedataJson.clear();
+    g_dvOutputMetaCache.sidedataBuilt = false;
+    if (hasNativeDoviHeader)
+      g_dvOutputMetaCache.snap = {};
+    else
+      aml_dv_read_output_meta(g_dvOutputMetaCache.snap);
+  }
+  else if (hasNativeDoviHeader && g_dvOutputMetaCache.snap.active)
+  {
+    g_dvOutputMetaCache.snap = {};
+    g_dvOutputMetaCache.sidedataJson.clear();
+    g_dvOutputMetaCache.sidedataBuilt = true;
+  }
+
+  if (outSidedataJson)
+  {
+    if (!g_dvOutputMetaCache.sidedataBuilt)
+    {
+      g_dvOutputMetaCache.sidedataJson = aml_dv_output_sidedata_json(g_dvOutputMetaCache.snap);
+      g_dvOutputMetaCache.sidedataBuilt = true;
+    }
+    *outSidedataJson = g_dvOutputMetaCache.sidedataJson;
+  }
+  return g_dvOutputMetaCache.snap;
+}
 
 bool SameDoViStreamInfo(const DOVIStreamInfo& a, const DOVIStreamInfo& b)
 {
@@ -1257,6 +1316,218 @@ bool CPlayerGUIInfo::GetLabelUncached(std::string& value, const CFileItem *item,
       value = std::to_string(m_frameCache->DoViStreamMeta().level6_max_lum);
       return true;    
 
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_ACTIVE:
+      value = GetCachedDvOutputMeta().active ? "1" : "0";
+      return true;
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_STATE:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = snap.active ? aml_dv_output_state_to_string(snap.state) : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_DYNAMIC_L1:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && snap.state == AML_DV_OUT_META_SYNTH_ACTIVE) ? "1" : "0";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_PROFILE:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      if (snap.active && snap.state == AML_DV_OUT_META_SYNTH_ACTIVE && snap.profile > 0)
+      {
+        value = snap.bl_compat_id > 0
+                    ? (std::to_string(snap.profile) + "." + std::to_string(snap.bl_compat_id))
+                    : std::to_string(snap.profile);
+      }
+      else
+        value = "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_CM_VERSION:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      if (snap.active && snap.state == AML_DV_OUT_META_SYNTH_ACTIVE)
+        value = ((snap.flags & AML_DV_OUT_FLAG_CMV40) || snap.cm_version == 40) ? "CM v4.0"
+                                                                                : "CM v2.9";
+      else
+        value = "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_HAS_L1:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L1_VALID)) ? "1" : "0";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_L1_MIN_PQ:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L1_VALID))
+                  ? std::to_string(snap.l1_min_pq)
+                  : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_L1_MAX_PQ:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L1_VALID))
+                  ? std::to_string(snap.l1_max_pq)
+                  : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_L1_AVG_PQ:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L1_VALID))
+                  ? std::to_string(snap.l1_avg_pq)
+                  : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_L1_MIN_NITS:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L1_VALID))
+                  ? StringUtils::FormatNumber(pq_to_nits(snap.l1_min_pq), 4)
+                  : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_L1_MAX_NITS:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L1_VALID))
+                  ? std::to_string(static_cast<int>(pq_to_nits(snap.l1_max_pq)))
+                  : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_L1_AVG_NITS:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L1_VALID))
+                  ? std::to_string(static_cast<int>(pq_to_nits(snap.l1_avg_pq)))
+                  : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_HAS_L5:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L5_VALID)) ? "1" : "0";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_L5_LEFT:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L5_VALID))
+                  ? std::to_string(snap.l5_left)
+                  : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_L5_RIGHT:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L5_VALID))
+                  ? std::to_string(snap.l5_right)
+                  : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_L5_TOP:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L5_VALID))
+                  ? std::to_string(snap.l5_top)
+                  : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_L5_BOTTOM:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L5_VALID))
+                  ? std::to_string(snap.l5_bottom)
+                  : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_SOURCE_MIN_PQ:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L1_VALID))
+                  ? std::to_string(snap.source_min_pq)
+                  : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_SOURCE_MAX_PQ:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L1_VALID))
+                  ? std::to_string(snap.source_max_pq)
+                  : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_SOURCE_MIN_NITS:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L1_VALID))
+                  ? StringUtils::FormatNumber(pq_to_nits(snap.source_min_pq), 4)
+                  : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_SOURCE_MAX_NITS:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L1_VALID))
+                  ? std::to_string(static_cast<int>(pq_to_nits(snap.source_max_pq)))
+                  : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_HAS_L6:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L6_VALID)) ? "1" : "0";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_L6_MAX_CLL:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L6_VALID))
+                  ? std::to_string(snap.l6_max_cll)
+                  : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_L6_MAX_FALL:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L6_VALID))
+                  ? std::to_string(snap.l6_max_fall)
+                  : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_L6_MIN_LUM:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L6_VALID))
+                  ? StringUtils::FormatNumber((snap.l6_min_lum * 0.0001), 4)
+                  : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_L6_MAX_LUM:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = (snap.active && (snap.flags & AML_DV_OUT_FLAG_L6_VALID))
+                  ? std::to_string(snap.l6_max_lum)
+                  : "";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_META_SEQ:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = snap.active ? std::to_string(snap.meta_seq) : "0";
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_SIDEDATA:
+    {
+      GetCachedDvOutputMeta(&value);
+      return !value.empty();
+    }
+
     case PLAYER_PROCESS_VIDEO_HDR_HAS_CLL:
       value = std::to_string(m_frameCache->HdrStatic().has_cll_metadata);
       return true;
@@ -1606,6 +1877,33 @@ bool CPlayerGUIInfo::GetBool(bool& value, const CGUIListItem *gitem, int context
       value = m_frameCache->Vs10Actions().IsAvailable(static_cast<AmlVs10Action>(
           info.m_info - PLAYER_PROCESS_AML_VS10_ORIGINAL_AVAILABLE));
       return true;
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_ACTIVE:
+      value = GetCachedDvOutputMeta().active;
+      return true;
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_DYNAMIC_L1:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = snap.active && snap.state == AML_DV_OUT_META_SYNTH_ACTIVE;
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_HAS_L1:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = snap.active && (snap.flags & AML_DV_OUT_FLAG_L1_VALID) != 0;
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_HAS_L5:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = snap.active && (snap.flags & AML_DV_OUT_FLAG_L5_VALID) != 0;
+      return true;
+    }
+    case PLAYER_PROCESS_VIDEO_DOVI_OUT_HAS_L6:
+    {
+      const auto snap = GetCachedDvOutputMeta();
+      value = snap.active && (snap.flags & AML_DV_OUT_FLAG_L6_VALID) != 0;
+      return true;
+    }
 
     ///////////////////////////////////////////////////////////////////////////////////////////////
     // LISTITEM_*

@@ -727,6 +727,11 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
     m_streamMeta.doviConfig = AMLSerializeDoviConfig(hints.dovi);
   m_dualLayer = hints.dovi.el_present_flag;
 
+  m_av1HintMdcv = m_streamMeta.hdrMdcv;
+  m_av1HintCll = m_streamMeta.hdrCll;
+  m_av1HdrStaticMetadataInfo = {};
+  SyncStreamHdrStaticMetadata(true);
+
   m_pendingMeta = m_streamMeta;
   m_lastMeta = m_streamMeta;
   m_metadataToken = CAMLFrameMetadataStore::GetInstance().Register();
@@ -1314,23 +1319,16 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
       m_pendingMeta.structure = m_streamMeta.structure;
     }
 
-    if (!packet.isDualStream && m_hints.hdrType != StreamHdrType::HDR_TYPE_NONE)
+    if (!packet.isDualStream)
     {
-      switch (m_hints.codec)
+      if (m_hints.codec == AV_CODEC_ID_HEVC && m_hints.hdrType != StreamHdrType::HDR_TYPE_NONE)
       {
-        case AV_CODEC_ID_HEVC:
-          AMLLatchHevcDoviRpu(pData, iSize, m_nalLengthSize, m_pendingMeta);
-          AMLLatchHevcSei(pData, iSize, m_nalLengthSize, m_pendingMeta);
-          if (!m_pendingMeta.hdrMdcv.empty())
-            m_streamMeta.hdrMdcv = m_pendingMeta.hdrMdcv;
-          if (!m_pendingMeta.hdrCll.empty())
-            m_streamMeta.hdrCll = m_pendingMeta.hdrCll;
-          break;
-        case AV_CODEC_ID_AV1:
-          AMLLatchAv1Metadata(pData, iSize, m_pendingMeta);
-          break;
-        default:
-          break;
+        AMLLatchHevcDoviRpu(pData, iSize, m_nalLengthSize, m_pendingMeta);
+        AMLLatchHevcSei(pData, iSize, m_nalLengthSize, m_pendingMeta);
+      }
+      else if (m_hints.codec == AV_CODEC_ID_AV1)
+      {
+        AMLLatchAv1Metadata(pData, iSize, m_pendingMeta);
       }
     }
 
@@ -1468,6 +1466,11 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
 
   if (m_last_added && packet.pData)
   {
+    if (!m_pendingMeta.hdrMdcv.empty())
+      m_streamMeta.hdrMdcv = m_pendingMeta.hdrMdcv;
+    if (!m_pendingMeta.hdrCll.empty())
+      m_streamMeta.hdrCll = m_pendingMeta.hdrCll;
+    SyncStreamHdrStaticMetadata(false);
     if (!sideDataMeta.hdr10pSei.empty())
       m_pendingMeta.hdr10pSei = sideDataMeta.hdr10pSei;
     m_pendingMeta.Inherit(m_lastMeta);
@@ -1513,6 +1516,30 @@ double CDVDVideoCodecAmlogic::RenderDisplayLatency()
                           static_cast<double>(winSystem->GetFrameLatencyAdjustment()));
 }
 
+void CDVDVideoCodecAmlogic::SyncStreamHdrStaticMetadata(bool sendToDvDriver)
+{
+  if (m_bitstream)
+    return;
+
+  HDRStaticMetadataInfo info{};
+  AMLDecodeHdrStaticMetadata(m_streamMeta.hdrMdcv, m_streamMeta.hdrCll, info);
+  const bool changed =
+      info.has_mdcv_metadata != m_av1HdrStaticMetadataInfo.has_mdcv_metadata ||
+      info.max_lum != m_av1HdrStaticMetadataInfo.max_lum ||
+      info.min_lum != m_av1HdrStaticMetadataInfo.min_lum ||
+      info.colour_primaries != m_av1HdrStaticMetadataInfo.colour_primaries ||
+      info.has_cll_metadata != m_av1HdrStaticMetadataInfo.has_cll_metadata ||
+      info.max_cll != m_av1HdrStaticMetadataInfo.max_cll ||
+      info.max_fall != m_av1HdrStaticMetadataInfo.max_fall;
+  if (changed)
+  {
+    m_av1HdrStaticMetadataInfo = info;
+    CServiceBroker::GetDataCacheCore().SetVideoHDRStaticMetadataInfo(m_av1HdrStaticMetadataInfo);
+    if (sendToDvDriver && (info.has_mdcv_metadata || info.has_cll_metadata))
+      aml_dv_send_hdr10_data();
+  }
+}
+
 void CDVDVideoCodecAmlogic::DrainMetadataToClock()
 {
   if (!m_hints.pClock || m_metadataSequencer.Empty())
@@ -1544,8 +1571,17 @@ void CDVDVideoCodecAmlogic::Reset(void)
 
   m_mpeg2_sequence_pts = 0;
   m_has_keyframe = false;
+  if (!m_bitstream)
+  {
+    m_streamMeta.hdrMdcv = m_av1HintMdcv;
+    m_streamMeta.hdrCll = m_av1HintCll;
+    SyncStreamHdrStaticMetadata(false);
+  }
   m_metadataSequencer.Reset();
   m_pendingMeta = m_streamMeta;
+  m_lastMeta = m_streamMeta;
+  if (m_metadataToken)
+    CAMLFrameMetadataStore::GetInstance().Publish(m_metadataToken, m_streamMeta);
   ResetDualLayerState();
   if (m_bitstream && (m_hints.codec == AV_CODEC_ID_H264 || m_hints.codec == AV_CODEC_ID_HEVC))
     m_bitstream->ResetStartDecode();

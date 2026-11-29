@@ -65,12 +65,99 @@
 #include "settings/DisplaySettings.h"
 #include "settings/AdvancedSettings.h"
 #include "HDR10PlusConvert.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/AMLFrameMetadata.h"
 
 #include "platform/linux/SysfsPath.h"
 
 #include "linux/fb.h"
+#include <linux/ioctl.h>
+#include <linux/types.h>
 #include <sys/ioctl.h>
 #include <amcodec/codec.h>
+
+#if __has_include(<linux/amlogic/amdolby_vision_uapi.h>)
+#include <linux/amlogic/amdolby_vision_uapi.h>
+#else
+#define AMDV_IOC_MAGIC 'D'
+
+#define AMDV_OUTPUT_META_VERSION 1U
+#define AMDV_SYNTH_RPU_MAX_BYTES 192U
+
+#define AMDV_OUT_META_F_DV_ACTIVE (1U << 0)
+#define AMDV_OUT_META_F_SYNTH_ACTIVE (1U << 1)
+#define AMDV_OUT_META_F_LEGACY_VS10 (1U << 2)
+#define AMDV_OUT_META_F_SYNTH_FALLBACK (1U << 3)
+#define AMDV_OUT_META_F_HAS_L1 (1U << 4)
+#define AMDV_OUT_META_F_HAS_L5 (1U << 5)
+#define AMDV_OUT_META_F_HAS_L6 (1U << 6)
+#define AMDV_OUT_META_F_HAS_SOURCE_PQ (1U << 7)
+#define AMDV_OUT_META_F_HAS_L9 (1U << 8)
+#define AMDV_OUT_META_F_LLDV (1U << 9)
+#define AMDV_OUT_META_F_TUNNEL (1U << 10)
+#define AMDV_OUT_META_F_SCENE_REFRESH (1U << 11)
+#define AMDV_OUT_META_F_HAS_RPU_RBSP (1U << 12)
+
+enum amdv_meta_source_kind
+{
+  AMDV_META_SRC_NONE = 0,
+  AMDV_META_SRC_NATIVE_DV = 1,
+  AMDV_META_SRC_HDR10_SYNTH = 2,
+  AMDV_META_SRC_HDR10_LEGACY_VS10 = 3,
+  AMDV_META_SRC_HDR10PLUS_VS10 = 4,
+  AMDV_META_SRC_VIVID_VS10 = 5,
+  AMDV_META_SRC_SDR_VS10 = 6,
+  AMDV_META_SRC_HLG_VS10 = 7,
+};
+
+enum amdv_cm_version_kind
+{
+  AMDV_CM_VERSION_NONE = 0,
+  AMDV_CM_VERSION_29 = 1,
+  AMDV_CM_VERSION_40 = 2,
+};
+
+struct amdv_output_meta_snapshot
+{
+  __u32 version;
+  __u32 struct_size;
+  __u32 flags;
+  __u32 output_generation;
+  __u32 meta_seq;
+  __u32 session_id;
+  __aligned_u64 frame_id;
+  __u8 source_kind;
+  __u8 output_mode;
+  __u8 dv_profile;
+  __u8 dv_bl_compat_id;
+  __u8 cm_version;
+  __u8 l1_mode;
+  __u8 l9_primaries;
+  __u8 full_range;
+  __u16 l1_min_pq;
+  __u16 l1_max_pq;
+  __u16 l1_avg_pq;
+  __u16 source_min_pq;
+  __u16 source_max_pq;
+  __u16 l5_left_offset;
+  __u16 l5_right_offset;
+  __u16 l5_top_offset;
+  __u16 l5_bottom_offset;
+  __u16 l6_max_lum;
+  __u16 l6_min_lum;
+  __u16 l6_max_cll;
+  __u16 l6_max_fall;
+  __u16 video_width;
+  __u16 video_height;
+  __u16 rpu_rbsp_len;
+  __u8 rpu_rbsp[AMDV_SYNTH_RPU_MAX_BYTES];
+};
+
+#define AMDV_IOC_GET_OUTPUT_META \
+  _IOR(AMDV_IOC_MAGIC, 0x01, struct amdv_output_meta_snapshot)
+#endif
+
+static_assert(sizeof(struct amdv_output_meta_snapshot) == 264,
+              "amdv_output_meta_snapshot size mismatch");
 
 static std::atomic<bool> vs10_conversion{false};
 static std::atomic<unsigned int> s_activeDvVpMode{0};
@@ -6349,4 +6436,158 @@ void aml_restore_governors_after_playback()
   }
   s_savedGovernors.clear();
   s_governorsSet = false;
+}
+
+std::string aml_dv_output_state_to_string(uint8_t state)
+{
+  switch (state)
+  {
+    case AML_DV_OUT_META_LEGACY_VS10:
+      return "legacy";
+    case AML_DV_OUT_META_SYNTH_ACTIVE:
+      return "synth";
+    case AML_DV_OUT_META_SYNTH_FALLBACK:
+      return "fallback";
+    default:
+      return "inactive";
+  }
+}
+
+bool aml_dv_read_output_meta(AmlDvOutputMetaSnapshot& out)
+{
+  out = {};
+  if (!aml_dv_playback_active() || !aml_is_dv_enable())
+    return false;
+
+  const unsigned int effMode = aml_dv_effective_output_mode();
+  if (effMode != DOLBY_VISION_OUTPUT_MODE_IPT && effMode != DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)
+    return false;
+
+  static std::mutex s_fdMutex;
+  static int s_fd = -1;
+  int fd = -1;
+  {
+    std::lock_guard<std::mutex> lock(s_fdMutex);
+    if (s_fd < 0)
+      s_fd = open("/dev/amdolby_vision", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    fd = s_fd;
+  }
+  if (fd < 0)
+    return false;
+
+  struct amdv_output_meta_snapshot raw{};
+  raw.version = AMDV_OUTPUT_META_VERSION;
+  raw.struct_size = sizeof(raw);
+  if (ioctl(fd, AMDV_IOC_GET_OUTPUT_META, &raw) < 0)
+    return false;
+
+  if (raw.struct_size < sizeof(raw) || raw.version != AMDV_OUTPUT_META_VERSION ||
+      (raw.flags & AMDV_OUT_META_F_DV_ACTIVE) == 0)
+    return false;
+
+  uint8_t state = AML_DV_OUT_META_INACTIVE;
+  if (raw.flags & AMDV_OUT_META_F_SYNTH_ACTIVE)
+    state = AML_DV_OUT_META_SYNTH_ACTIVE;
+  else if (raw.flags & AMDV_OUT_META_F_LEGACY_VS10)
+    state = AML_DV_OUT_META_LEGACY_VS10;
+  else if (raw.flags & AMDV_OUT_META_F_SYNTH_FALLBACK)
+    state = AML_DV_OUT_META_SYNTH_FALLBACK;
+  else
+    return false;
+
+  uint32_t outFlags = 0;
+  if (raw.flags & AMDV_OUT_META_F_HAS_L1)
+    outFlags |= AML_DV_OUT_FLAG_L1_VALID;
+  if (raw.flags & AMDV_OUT_META_F_HAS_L5)
+    outFlags |= AML_DV_OUT_FLAG_L5_VALID;
+  if (raw.flags & AMDV_OUT_META_F_HAS_L6)
+    outFlags |= AML_DV_OUT_FLAG_L6_VALID;
+  if (raw.flags & AMDV_OUT_META_F_HAS_RPU_RBSP)
+    outFlags |= AML_DV_OUT_FLAG_RPU_VALID;
+  if (raw.cm_version == AMDV_CM_VERSION_40)
+    outFlags |= AML_DV_OUT_FLAG_CMV40;
+  if (raw.flags & AMDV_OUT_META_F_LLDV)
+    outFlags |= AML_DV_OUT_FLAG_LLDV;
+  if (raw.flags & AMDV_OUT_META_F_TUNNEL)
+    outFlags |= AML_DV_OUT_FLAG_TUNNEL;
+
+  out.active = true;
+  out.state = state;
+  out.source_kind = raw.source_kind;
+  out.output_mode = raw.output_mode;
+  out.l1_mode = raw.l1_mode;
+  out.profile = raw.dv_profile;
+  out.bl_compat_id = raw.dv_bl_compat_id;
+  out.cm_version = (raw.cm_version == AMDV_CM_VERSION_40)
+                       ? 40
+                       : ((raw.cm_version == AMDV_CM_VERSION_29) ? 29 : 0);
+  out.l9_primaries = raw.l9_primaries;
+  out.full_range = raw.full_range;
+  out.flags = outFlags;
+  out.output_generation = raw.output_generation;
+  out.meta_seq = raw.meta_seq;
+  out.session_id = raw.session_id;
+  out.frame_id = raw.frame_id;
+  out.video_width = raw.video_width;
+  out.video_height = raw.video_height;
+  out.l1_min_pq = raw.l1_min_pq;
+  out.l1_max_pq = raw.l1_max_pq;
+  out.l1_avg_pq = raw.l1_avg_pq;
+  out.source_min_pq = raw.source_min_pq;
+  out.source_max_pq = raw.source_max_pq;
+  out.l5_left = raw.l5_left_offset;
+  out.l5_right = raw.l5_right_offset;
+  out.l5_top = raw.l5_top_offset;
+  out.l5_bottom = raw.l5_bottom_offset;
+  out.l6_max_lum = raw.l6_max_lum;
+  out.l6_min_lum = raw.l6_min_lum;
+  out.l6_max_cll = raw.l6_max_cll;
+  out.l6_max_fall = raw.l6_max_fall;
+
+  if ((outFlags & AML_DV_OUT_FLAG_RPU_VALID) && raw.rpu_rbsp_len > 0)
+  {
+    const size_t n = std::min<size_t>(raw.rpu_rbsp_len, AMDV_SYNTH_RPU_MAX_BYTES);
+    out.rpu_rbsp.assign(raw.rpu_rbsp, raw.rpu_rbsp + n);
+  }
+  return true;
+}
+
+std::string aml_dv_output_sidedata_json(const AmlDvOutputMetaSnapshot& snap)
+{
+  if (!snap.active || snap.state == AML_DV_OUT_META_INACTIVE)
+    return {};
+
+  const bool hasL1 = (snap.flags & AML_DV_OUT_FLAG_L1_VALID) != 0;
+  const bool hasL5 = (snap.flags & AML_DV_OUT_FLAG_L5_VALID) != 0;
+  const bool hasL6 = (snap.flags & AML_DV_OUT_FLAG_L6_VALID) != 0;
+  const bool hasRpu = (snap.flags & AML_DV_OUT_FLAG_RPU_VALID) != 0 && !snap.rpu_rbsp.empty();
+  const bool isCmv40 = (snap.flags & AML_DV_OUT_FLAG_CMV40) != 0 || snap.cm_version == 40;
+  const bool isLldv = (snap.flags & AML_DV_OUT_FLAG_LLDV) != 0;
+  const bool isTunnel = (snap.flags & AML_DV_OUT_FLAG_TUNNEL) != 0;
+
+  const std::string stateStr = aml_dv_output_state_to_string(snap.state);
+  const std::string cmVerStr =
+      snap.state == AML_DV_OUT_META_SYNTH_ACTIVE ? (isCmv40 ? "CM v4.0" : "CM v2.9") : "";
+  const std::string rpuB64 =
+      hasRpu ? AMLEncodeSynthesizedUnSpec62Base64(snap.rpu_rbsp.data(), snap.rpu_rbsp.size())
+             : std::string();
+
+  return fmt::format(
+      "{{\"active\":true,\"state\":\"{}\",\"meta_seq\":{},\"output_generation\":{},"
+      "\"session_id\":{},\"frame_id\":{},\"source_kind\":{},\"output_mode\":{},"
+      "\"l1_mode\":{},\"lldv\":{},\"tunnel\":{},\"profile\":{},\"bl_compat_id\":{},"
+      "\"cm_version\":\"{}\",\"video_width\":{},\"video_height\":{},\"has_l1\":{},"
+      "\"l1_min_pq\":{},\"l1_max_pq\":{},\"l1_avg_pq\":{},\"source_min_pq\":{},\"source_max_pq\":{},"
+      "\"has_l5\":{},\"l5_left\":{},\"l5_right\":{},\"l5_top\":{},\"l5_bottom\":{},"
+      "\"has_l6\":{},\"l6_max_lum\":{},\"l6_min_lum\":{},\"l6_max_cll\":{},\"l6_max_fall\":{},"
+      "\"rpu\":\"{}\"}}",
+      stateStr, snap.meta_seq, snap.output_generation, snap.session_id, snap.frame_id,
+      snap.source_kind, snap.output_mode, snap.l1_mode, isLldv ? "true" : "false",
+      isTunnel ? "true" : "false", snap.profile, snap.bl_compat_id, cmVerStr, snap.video_width,
+      snap.video_height, hasL1 ? "true" : "false", hasL1 ? snap.l1_min_pq : 0,
+      hasL1 ? snap.l1_max_pq : 0, hasL1 ? snap.l1_avg_pq : 0, hasL1 ? snap.source_min_pq : 0,
+      hasL1 ? snap.source_max_pq : 0, hasL5 ? "true" : "false", hasL5 ? snap.l5_left : 0,
+      hasL5 ? snap.l5_right : 0, hasL5 ? snap.l5_top : 0, hasL5 ? snap.l5_bottom : 0,
+      hasL6 ? "true" : "false", hasL6 ? snap.l6_max_lum : 0, hasL6 ? snap.l6_min_lum : 0,
+      hasL6 ? snap.l6_max_cll : 0, hasL6 ? snap.l6_max_fall : 0, rpuB64);
 }

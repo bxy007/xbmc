@@ -7,12 +7,16 @@
 
 #pragma once
 
+#include "cores/VideoPlayer/DVDStreamInfo.h"
 #include "utils/Base64.h"
+#include "utils/HDR10.h"
 #include "utils/TimeUtils.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <string>
@@ -455,19 +459,104 @@ inline void AMLLatchAv1Metadata(const uint8_t* data, size_t size, AMLFrameMetada
       const size_t obuEnd = pos + obuSize;
       size_t p = pos;
       uint64_t metadataType = 0;
-      if (AMLReadLeb128(data, obuEnd, p, metadataType) &&
-          metadataType == OBU_METADATA_TYPE_ITUT_T35)
+      if (AMLReadLeb128(data, obuEnd, p, metadataType))
       {
         const size_t len = obuEnd - p;
-        if (len >= 34 && data[p] == 0xb5 && data[p + 1] == 0x00 && data[p + 2] == 0x3b &&
-            data[p + 3] == 0x00 && data[p + 4] == 0x00 && data[p + 5] == 0x08 &&
-            data[p + 6] == 0x00)
+        if (metadataType == OBU_METADATA_TYPE_ITUT_T35)
         {
-          meta.doviRpu = Base64::Encode(reinterpret_cast<const char*>(data + p),
-                                        static_cast<unsigned int>(len));
+          if (len >= 34 && data[p] == 0xb5 && data[p + 1] == 0x00 && data[p + 2] == 0x3b &&
+              data[p + 3] == 0x00 && data[p + 4] == 0x00 && data[p + 5] == 0x08 &&
+              data[p + 6] == 0x00)
+          {
+            meta.doviRpu = Base64::Encode(reinterpret_cast<const char*>(data + p),
+                                          static_cast<unsigned int>(len));
+          }
+          else
+            AMLLatchHdr10PlusT35(data + p, AMLAv1T35PayloadLength(data + p, len), meta);
         }
-        else
-          AMLLatchHdr10PlusT35(data + p, AMLAv1T35PayloadLength(data + p, len), meta);
+        else if (metadataType == OBU_METADATA_TYPE_HDR_CLL && len >= 4)
+        {
+          const uint16_t maxCll = (static_cast<uint16_t>(data[p]) << 8) | data[p + 1];
+          const uint16_t maxFall = (static_cast<uint16_t>(data[p + 2]) << 8) | data[p + 3];
+          if (maxCll > 0 || maxFall > 0)
+            meta.hdrCll = Base64::Encode(reinterpret_cast<const char*>(data + p), 4);
+        }
+        else if (metadataType == OBU_METADATA_TYPE_HDR_MDCV && len >= 24)
+        {
+          const auto read16 = [data](size_t off) -> uint16_t
+          {
+            return (static_cast<uint16_t>(data[off]) << 8) | data[off + 1];
+          };
+          const auto read32 = [data](size_t off) -> uint32_t
+          {
+            return (static_cast<uint32_t>(data[off]) << 24) |
+                   (static_cast<uint32_t>(data[off + 1]) << 16) |
+                   (static_cast<uint32_t>(data[off + 2]) << 8) |
+                   static_cast<uint32_t>(data[off + 3]);
+          };
+          const auto toSeiCoord = [](uint16_t v) -> uint16_t
+          {
+            return static_cast<uint16_t>((static_cast<uint32_t>(v) * 50000U + 32768U) >> 16);
+          };
+
+          // AV1 OBU_METADATA_TYPE_HDR_MDCV stores primaries as R, G, B in u0.16.
+          // Rec. ITU-T H.265 D.3.27 SEI orders primaries as G, B, R in 0.00002 (1/50000) units.
+          uint16_t av1Prim[3][2]{};
+          bool hasAny = false;
+          for (int c = 0; c < 3; ++c)
+          {
+            av1Prim[c][0] = toSeiCoord(read16(p + c * 4));
+            av1Prim[c][1] = toSeiCoord(read16(p + c * 4 + 2));
+            if (av1Prim[c][0] != 0 || av1Prim[c][1] != 0)
+              hasAny = true;
+          }
+          const uint16_t wpX = toSeiCoord(read16(p + 12));
+          const uint16_t wpY = toSeiCoord(read16(p + 14));
+          if (wpX != 0 || wpY != 0)
+            hasAny = true;
+
+          // AV1 max luminance is u24.8 cd/m^2; min luminance is u18.14 cd/m^2.
+          // H.265 SEI stores both in 0.0001 cd/m^2 units.
+          const uint32_t rawMaxLum = read32(p + 16);
+          const uint32_t rawMinLum = read32(p + 20);
+          const uint64_t maxLum10000 = (static_cast<uint64_t>(rawMaxLum) * 10000ULL + 128ULL) >> 8;
+          const uint64_t minLum10000 = (static_cast<uint64_t>(rawMinLum) * 10000ULL + 8192ULL) >> 14;
+          const uint32_t seiMaxLum = static_cast<uint32_t>(
+              std::min<uint64_t>(maxLum10000, std::numeric_limits<uint32_t>::max()));
+          const uint32_t seiMinLum = static_cast<uint32_t>(
+              std::min<uint64_t>(minLum10000, std::numeric_limits<uint32_t>::max()));
+          if (seiMaxLum != 0 || seiMinLum != 0)
+            hasAny = true;
+
+          if (hasAny)
+          {
+            uint8_t out[24]{};
+            size_t outPos = 0;
+            const auto put16 = [&out, &outPos](uint16_t v)
+            {
+              out[outPos++] = static_cast<uint8_t>((v >> 8) & 0xff);
+              out[outPos++] = static_cast<uint8_t>(v & 0xff);
+            };
+            const auto put32 = [&out, &outPos](uint32_t v)
+            {
+              out[outPos++] = static_cast<uint8_t>((v >> 24) & 0xff);
+              out[outPos++] = static_cast<uint8_t>((v >> 16) & 0xff);
+              out[outPos++] = static_cast<uint8_t>((v >> 8) & 0xff);
+              out[outPos++] = static_cast<uint8_t>(v & 0xff);
+            };
+            static constexpr int seiOrder[3] = {1, 2, 0};
+            for (const int c : seiOrder)
+            {
+              put16(av1Prim[c][0]);
+              put16(av1Prim[c][1]);
+            }
+            put16(wpX);
+            put16(wpY);
+            put32(seiMaxLum);
+            put32(seiMinLum);
+            meta.hdrMdcv = Base64::Encode(reinterpret_cast<const char*>(out), sizeof(out));
+          }
+        }
       }
     }
     pos += obuSize;
@@ -530,4 +619,109 @@ inline std::string AMLSerializeContentLight(const AVContentLightMetadata& light)
       static_cast<uint8_t>(light.MaxCLL >> 8), static_cast<uint8_t>(light.MaxCLL & 0xff),
       static_cast<uint8_t>(light.MaxFALL >> 8), static_cast<uint8_t>(light.MaxFALL & 0xff)};
   return Base64::Encode(reinterpret_cast<const char*>(out), sizeof(out));
+}
+
+inline bool AMLDecodeHdrStaticMetadata(const std::string& hdrMdcvB64,
+                                       const std::string& hdrCllB64,
+                                       HDRStaticMetadataInfo& out)
+{
+  out = {};
+  if (!hdrMdcvB64.empty())
+  {
+    const std::string raw = Base64::Decode(hdrMdcvB64);
+    if (raw.size() >= 24)
+    {
+      const auto* b = reinterpret_cast<const uint8_t*>(raw.data());
+      const auto read16 = [b](size_t off) -> uint16_t
+      {
+        return (static_cast<uint16_t>(b[off]) << 8) | b[off + 1];
+      };
+      const auto read32 = [b](size_t off) -> uint32_t
+      {
+        return (static_cast<uint32_t>(b[off]) << 24) |
+               (static_cast<uint32_t>(b[off + 1]) << 16) |
+               (static_cast<uint32_t>(b[off + 2]) << 8) |
+               static_cast<uint32_t>(b[off + 3]);
+      };
+
+      MasteringDisplayColourVolume mdcv{};
+      bool hasPrimaries = false;
+      for (int c = 0; c < 3; ++c)
+      {
+        mdcv.displayPrimaries[c].x = read16(c * 4);
+        mdcv.displayPrimaries[c].y = read16(c * 4 + 2);
+        if (mdcv.displayPrimaries[c].x != 0 || mdcv.displayPrimaries[c].y != 0)
+          hasPrimaries = true;
+      }
+      mdcv.whitePoint.x = read16(12);
+      mdcv.whitePoint.y = read16(14);
+      if (mdcv.whitePoint.x != 0 || mdcv.whitePoint.y != 0)
+        hasPrimaries = true;
+
+      const uint32_t seiMaxLum = read32(16);
+      const uint32_t seiMinLum = read32(20);
+      const bool hasLum = (seiMaxLum != 0 || seiMinLum != 0);
+      mdcv.maxLuminance = (seiMaxLum + 5000U) / 10000U;
+      mdcv.minLuminance = seiMinLum;
+
+      if (hasPrimaries || hasLum)
+      {
+        out.has_mdcv_metadata = true;
+        out.max_lum = mdcv.maxLuminance;
+        out.min_lum = mdcv.minLuminance;
+        if (hasPrimaries)
+          out.colour_primaries = MasteringDisplayColourVolumeText(mdcv);
+      }
+    }
+  }
+
+  if (!hdrCllB64.empty())
+  {
+    const std::string raw = Base64::Decode(hdrCllB64);
+    if (raw.size() >= 4)
+    {
+      const auto* b = reinterpret_cast<const uint8_t*>(raw.data());
+      const uint16_t maxCll = (static_cast<uint16_t>(b[0]) << 8) | b[1];
+      const uint16_t maxFall = (static_cast<uint16_t>(b[2]) << 8) | b[3];
+      if (maxCll > 0 || maxFall > 0)
+      {
+        out.has_cll_metadata = true;
+        out.max_cll = maxCll;
+        out.max_fall = maxFall;
+      }
+    }
+  }
+
+  return out.has_mdcv_metadata || out.has_cll_metadata;
+}
+
+inline std::string AMLEncodeSynthesizedUnSpec62Base64(const uint8_t* rbsp, size_t rbspLen)
+{
+  if (!rbsp || rbspLen == 0)
+    return {};
+
+  std::vector<uint8_t> nal;
+  nal.reserve(rbspLen + 16);
+  // 2-byte HEVC UNSPEC62 (nal_unit_type = 62) header: (62 << 1) = 0x7C, nuh_temporal_id_plus1 = 1
+  nal.push_back(0x7C);
+  nal.push_back(0x01);
+
+  int zeroCount = 0;
+  for (size_t i = 0; i < rbspLen; ++i)
+  {
+    const uint8_t b = rbsp[i];
+    if (zeroCount == 2 && b <= 0x03)
+    {
+      nal.push_back(0x03);
+      zeroCount = 0;
+    }
+    nal.push_back(b);
+    if (b == 0x00)
+      ++zeroCount;
+    else
+      zeroCount = 0;
+  }
+
+  return Base64::Encode(reinterpret_cast<const char*>(nal.data()),
+                        static_cast<unsigned int>(nal.size()));
 }

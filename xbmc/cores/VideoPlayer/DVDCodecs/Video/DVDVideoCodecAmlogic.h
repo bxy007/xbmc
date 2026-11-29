@@ -231,6 +231,7 @@ private:
 
   void DrainMetadataToClock();
   double RenderDisplayLatency();
+  void SyncStreamHdrStaticMetadata(bool sendToDvDriver);
 
   uint32_t m_metadataToken{0};
   bool m_metaLeadLogged{false};
@@ -238,6 +239,9 @@ private:
   bool m_stripHdr10Plus{false};
   int m_nalLengthSize{0};
   double m_lastCommitPts{0.0};
+  std::string m_av1HintMdcv;
+  std::string m_av1HintCll;
+  HDRStaticMetadataInfo m_av1HdrStaticMetadataInfo;
   AMLFrameMetadata m_streamMeta;
   AMLFrameMetadata m_pendingMeta;
   AMLFrameMetadata m_lastMeta;
