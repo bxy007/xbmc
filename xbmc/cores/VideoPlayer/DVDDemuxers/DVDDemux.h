@@ -174,6 +174,7 @@ public:
 
   std::string stereo_mode; // expected stereo mode
   StreamHdrType hdr_type = StreamHdrType::HDR_TYPE_NONE; // type of HDR for this stream (hdr10, etc)
+  uint8_t dynamicHdrFormats = 0;
   AVDOVIDecoderConfigurationRecord dovi{};
   bool is_dual_track = false;
   bool bInterlaced; // progressive/interlaced flag

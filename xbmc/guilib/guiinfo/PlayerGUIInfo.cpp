@@ -82,9 +82,6 @@ AmlDvOutputMetaSnapshot GetCachedDvOutputMeta(std::string* outSidedataJson = nul
   const unsigned int frameTime = CTimeUtils::GetFrameTime();
   const unsigned int outputGen = aml_dv_output_generation();
   const auto now = std::chrono::steady_clock::now();
-  const bool hasNativeDoviHeader =
-      CServiceBroker::GetDataCacheCore().GetVideoDoViStreamInfo().has_header;
-
   std::lock_guard<std::mutex> lock(g_dvOutputMetaCacheMutex);
   const bool expired = !g_dvOutputMetaCache.valid ||
                        (now - g_dvOutputMetaCache.fetchedAt) >= std::chrono::milliseconds(50);
@@ -97,16 +94,7 @@ AmlDvOutputMetaSnapshot GetCachedDvOutputMeta(std::string* outSidedataJson = nul
     g_dvOutputMetaCache.outputGen = outputGen;
     g_dvOutputMetaCache.sidedataJson.clear();
     g_dvOutputMetaCache.sidedataBuilt = false;
-    if (hasNativeDoviHeader)
-      g_dvOutputMetaCache.snap = {};
-    else
-      aml_dv_read_output_meta(g_dvOutputMetaCache.snap);
-  }
-  else if (hasNativeDoviHeader && g_dvOutputMetaCache.snap.active)
-  {
-    g_dvOutputMetaCache.snap = {};
-    g_dvOutputMetaCache.sidedataJson.clear();
-    g_dvOutputMetaCache.sidedataBuilt = true;
+    aml_dv_read_output_meta(g_dvOutputMetaCache.snap);
   }
 
   if (outSidedataJson)
@@ -207,6 +195,7 @@ struct CPlayerGUIInfoFrameCache
     HDR_STATIC = 1u << 4,
     DOVI_FOURCC = 1u << 5,
     VS10_ACTIONS = 1u << 6,
+    HDR_POLICY = 1u << 7,
   };
 
   unsigned int token{~0u};
@@ -224,12 +213,13 @@ struct CPlayerGUIInfoFrameCache
   unsigned int amlReadMs{0};
   bool amlReadValid{false};
   unsigned int amlOutputGeneration{0};
+  uint32_t amlRouteGeneration{0};
   unsigned int amlCapsGeneration{0};
   unsigned int dvMode{0};
   unsigned int vpMode{0};
   unsigned int vs10OutputMode{DOLBY_VISION_OUTPUT_MODE_BYPASS};
   AmlVs10Actions vs10Actions;
-  std::optional<std::pair<StreamHdrType, StreamHdrType>> vs10InputTypes;
+  AmlHdrPolicyState hdrPolicy;
 
   void Tick()
   {
@@ -305,8 +295,10 @@ struct CPlayerGUIInfoFrameCache
     const unsigned int now = CTimeUtils::GetFrameTime();
     const unsigned int outputGeneration = aml_dv_output_generation();
     const unsigned int capsGeneration = aml_dv_display_caps_generation();
+    const uint32_t routeGeneration = HdrPolicy().outputGeneration;
     if (!amlReadValid || (now - amlReadMs) >= AML_CONFIG_THROTTLE_MS ||
-        outputGeneration != amlOutputGeneration || capsGeneration != amlCapsGeneration)
+        outputGeneration != amlOutputGeneration || capsGeneration != amlCapsGeneration ||
+        routeGeneration != amlRouteGeneration)
     {
       CSysfsPath config{"/sys/class/amhdmitx/amhdmitx0/config"};
       amlConfig = config.Exists() ? config.Get<std::string>().value_or("") : std::string();
@@ -325,9 +317,10 @@ struct CPlayerGUIInfoFrameCache
       dvMode = aml_dv_dolby_vision_mode();
       vpMode = aml_dv_video_processor_mode();
       vs10OutputMode = aml_dv_effective_output_mode();
-      vs10InputTypes.reset();
+      valid &= ~VS10_ACTIONS;
       amlOutputGeneration = outputGeneration;
       amlCapsGeneration = capsGeneration;
+      amlRouteGeneration = routeGeneration;
       amlReadMs = now;
       amlReadValid = true;
     }
@@ -359,6 +352,9 @@ struct CPlayerGUIInfoFrameCache
   }
   unsigned int Vs10OutputMode()
   {
+    const auto& policy = HdrPolicy();
+    if (policy.sessionCookie && policy.committedMode <= DOLBY_VISION_OUTPUT_MODE_BYPASS)
+      return policy.committedMode;
     RefreshDisplayState();
     return vs10OutputMode;
   }
@@ -366,18 +362,22 @@ struct CPlayerGUIInfoFrameCache
   {
     RefreshDisplayState();
     Tick();
-    if (!(valid & VS10_ACTIONS) || !vs10InputTypes)
+    if (!(valid & VS10_ACTIONS))
     {
-      auto& cache = CServiceBroker::GetDataCacheCore();
-      const auto inputTypes = std::make_pair(cache.GetVideoHdrType(), cache.GetVideoSourceHdrType());
-      if (vs10InputTypes != inputTypes)
-      {
-        vs10Actions = aml_dv_get_vs10_actions(vs10OutputMode);
-        vs10InputTypes = inputTypes;
-      }
+      vs10Actions = aml_dv_get_vs10_actions(vs10OutputMode);
       valid |= VS10_ACTIONS;
     }
     return vs10Actions;
+  }
+  const AmlHdrPolicyState& HdrPolicy()
+  {
+    Tick();
+    if (!(valid & HDR_POLICY))
+    {
+      aml_dv_read_hdr_state(hdrPolicy);
+      valid |= HDR_POLICY;
+    }
+    return hdrPolicy;
   }
   const std::string& Eotf()
   {
@@ -1116,6 +1116,36 @@ bool CPlayerGUIInfo::GetLabelUncached(std::string& value, const CFileItem *item,
     case PLAYER_PROCESS_VIDEO_HDR_TYPE:
       value = HdrTypeToString(CServiceBroker::GetDataCacheCore().GetVideoHdrType());
       return true;
+    case PLAYER_PROCESS_VIDEO_HDR_DYNAMIC_DETECTED:
+      value = aml_dv_hdr_formats_label(m_frameCache->HdrPolicy(), false);
+      return true;
+    case PLAYER_PROCESS_VIDEO_HDR_DYNAMIC_SELECTED:
+      value = aml_dv_hdr_formats_label(m_frameCache->HdrPolicy(), true);
+      return true;
+    case PLAYER_PROCESS_VIDEO_HDR_DYNAMIC_FALLBACK:
+      value = aml_dv_hdr_fallback_label(m_frameCache->HdrPolicy());
+      return true;
+    case PLAYER_PROCESS_VIDEO_HDR_DYNAMIC_OUTPUT:
+    {
+      const auto& policy = m_frameCache->HdrPolicy();
+      if (!policy.sessionCookie || policy.committedMode == 255)
+        return false;
+      if (policy.nativePassthrough)
+        value = aml_dv_hdr_formats_label(policy, true);
+      else
+      {
+        switch (policy.committedMode)
+        {
+          case DOLBY_VISION_OUTPUT_MODE_IPT: value = "DV-LL"; break;
+          case DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL: value = "DV-Std"; break;
+          case DOLBY_VISION_OUTPUT_MODE_HDR10: value = "HDR10"; break;
+          case DOLBY_VISION_OUTPUT_MODE_SDR10:
+          case DOLBY_VISION_OUTPUT_MODE_SDR8: value = "SDR"; break;
+          default: value = m_frameCache->Eotf(); break;
+        }
+      }
+      return !value.empty();
+    }
     case PLAYER_PROCESS_VIDEO_HDR_TYPE_RAW:
       value = std::to_string(static_cast<int>(CServiceBroker::GetDataCacheCore().GetVideoHdrType()));
       return true;

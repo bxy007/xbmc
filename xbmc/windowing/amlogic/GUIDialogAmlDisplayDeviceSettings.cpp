@@ -440,10 +440,10 @@ void CGUIDialogAmlDisplayDeviceSettings::InitializeSettings()
   }
 
   // Target peak luminance
-  const int maxLumUpper = (m_mode == AmlDisplayProfileMode::SDR) ? 500 : 10000;
+  const int maxLumUpper = (m_mode == AmlDisplayProfileMode::SDR) ? AML_SDR_DISPLAY_PEAK_MAX_NITS : 10000;
   if (auto sMax = AddEdit(groupParams, ID_MAX_LUM, 69427, SettingLevel::Basic,
                           eff.maxLumNits,
-                          96, 10, maxLumUpper, false, 69427))
+                          AML_DISPLAY_PEAK_MIN_NITS, 10, maxLumUpper, false, 69427))
   {
     sMax->SetHelp(69502);
     sMax->SetEnabled(editable);
@@ -507,10 +507,10 @@ void CGUIDialogAmlDisplayDeviceSettings::InitializeSettings()
                                           g_localizeStrings.Get(curveLabel)))
     curveInfo->SetEnabled(false);
 
-  // SDR OSD/subtitle brightness (nits, capped at SDR display peak luminance)
+  // SDR OSD/subtitle brightness in absolute nits.
   if (m_mode == AmlDisplayProfileMode::SDR)
   {
-    const int osdMax = std::clamp(eff.maxLumNits, 96, 500);
+    const int osdMax = aml_sdr_osd_limit_nits(eff.maxLumNits);
     if (auto sOsd = AddSlider(groupParams, ID_SDR_OSD, 69434, SettingLevel::Basic,
                               std::clamp(eff.sdrOsdNits, 20, osdMax),
                               "{:d} nit", 20, 10, osdMax, 69434))
@@ -539,10 +539,10 @@ void CGUIDialogAmlDisplayDeviceSettings::UpdateSdrOsdSliderBoundsInPlace(
     return;
 
   ScopedBoolFlag guard(m_syncingControls);
-  const int newMax = std::clamp(eff.maxLumNits, 96, 500);
+  const int newMax = aml_sdr_osd_limit_nits(eff.maxLumNits);
   const int newVal = std::clamp(eff.sdrOsdNits, 20, newMax);
   if (m_draft.overrideEnabled)
-    m_draft.sdrOsdNits = std::clamp(m_draft.sdrOsdNits, 20, std::clamp(m_draft.maxLumNits, 96, 500));
+    m_draft.sdrOsdNits = std::clamp(m_draft.sdrOsdNits, 20, aml_sdr_osd_limit_nits(m_draft.maxLumNits));
 
   if (auto sOsd = std::dynamic_pointer_cast<CSettingInt>(GetSetting(ID_SDR_OSD)))
   {
@@ -698,13 +698,11 @@ void CGUIDialogAmlDisplayDeviceSettings::OnSettingChanged(const std::shared_ptr<
   else if (id == ID_PRIM_BY) { m_draft.customPrimaries[5] = std::static_pointer_cast<const CSettingNumber>(setting)->GetValue(); RefreshReadOnlySummaries(); }
   else if (id == ID_MAX_LUM)
   {
-    const int maxUpper = (m_mode == AmlDisplayProfileMode::SDR) ? 500 : 10000;
-    m_draft.maxLumNits = std::clamp(std::static_pointer_cast<const CSettingInt>(setting)->GetValue(), 96, maxUpper);
+    const int maxUpper = (m_mode == AmlDisplayProfileMode::SDR) ? AML_SDR_DISPLAY_PEAK_MAX_NITS : 10000;
+    m_draft.maxLumNits = std::clamp(std::static_pointer_cast<const CSettingInt>(setting)->GetValue(),
+                                   AML_DISPLAY_PEAK_MIN_NITS, maxUpper);
     if (m_mode == AmlDisplayProfileMode::SDR)
-    {
-      m_draft.sdrOsdNits = std::clamp(m_draft.sdrOsdNits, 20, m_draft.maxLumNits);
       UpdateSdrOsdSliderBoundsInPlace(EffectiveDisplayConfig());
-    }
   }
   else if (id == ID_MIN_LUM)
   {
@@ -718,7 +716,9 @@ void CGUIDialogAmlDisplayDeviceSettings::OnSettingChanged(const std::shared_ptr<
   }
   else if (id == ID_WP_X) { m_draft.wpX = std::clamp(static_cast<double>(std::static_pointer_cast<const CSettingNumber>(setting)->GetValue()), 0.20, 0.45); RefreshReadOnlySummaries(); }
   else if (id == ID_WP_Y) { m_draft.wpY = std::clamp(static_cast<double>(std::static_pointer_cast<const CSettingNumber>(setting)->GetValue()), 0.20, 0.45); RefreshReadOnlySummaries(); }
-  else if (id == ID_SDR_OSD) { m_draft.sdrOsdNits = std::clamp(std::static_pointer_cast<const CSettingInt>(setting)->GetValue(), 20, std::clamp(m_draft.maxLumNits, 96, 500)); }
+  else if (id == ID_SDR_OSD)
+    m_draft.sdrOsdNits = std::clamp(std::static_pointer_cast<const CSettingInt>(setting)->GetValue(),
+                                   20, aml_sdr_osd_limit_nits(m_draft.maxLumNits));
 }
 
 void CGUIDialogAmlDisplayDeviceSettings::OnSettingAction(const std::shared_ptr<const CSetting>& setting)
@@ -733,8 +733,7 @@ void CGUIDialogAmlDisplayDeviceSettings::OnSettingAction(const std::shared_ptr<c
     if (CGUIDialogAmlProjectorCalc::Show(appliedNits))
     {
       m_draft.overrideEnabled = true;
-      m_draft.maxLumNits = std::clamp(appliedNits, 96, 500);
-      m_draft.sdrOsdNits = std::clamp(m_draft.sdrOsdNits, 20, m_draft.maxLumNits);
+      m_draft.maxLumNits = std::clamp(appliedNits, AML_DISPLAY_PEAK_MIN_NITS, AML_SDR_DISPLAY_PEAK_MAX_NITS);
       SyncControlsFromDraft(true);
       if (const auto ctrl = GetSettingControl(ID_MAX_LUM))
         SET_CONTROL_FOCUS(ctrl->GetID(), 0);

@@ -41,6 +41,11 @@ enum class StreamHdrType
   HDR_TYPE_HDR_VIVID
 };
 
+// Keep the masks aligned with the Amlogic dynamic HDR policy ABI.
+constexpr uint8_t STREAM_DYN_HDR_DOVI = 1 << 0;
+constexpr uint8_t STREAM_DYN_HDR_HDR10PLUS = 1 << 1;
+constexpr uint8_t STREAM_DYN_HDR_VIVID = 1 << 2;
+
 struct StreamInfo
 {
   bool valid = false;

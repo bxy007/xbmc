@@ -24909,7 +24909,7 @@ msgstr ""
 #. "Dolby Vision VS10"
 #: system/settings/settings.xml
 msgctxt "#60056"
-msgid "Convert HDR10 video using VS10 to the selected output format (also applies to PQ HDR Vivid when not converted to DV and no native output is used)."
+msgid "Convert HDR10 video using VS10 to the selected output format (also applies to PQ HDR Vivid when not converted to Dolby Vision and no native output is used)."
 msgstr ""
 
 #. "Dolby Vision VS10"
@@ -24933,7 +24933,7 @@ msgstr ""
 #. "Dolby Vision VS10"
 #: system/settings/settings.xml
 msgctxt "#60060"
-msgid "Convert HLG video using VS10 to the selected output format (processed by VS10 as SDR; also applies to HLG HDR Vivid when not converted to DV and no native output is used)."
+msgid "Convert HLG video using VS10 to the selected output format (processed by VS10 as SDR; also applies to HLG HDR Vivid when not converted to Dolby Vision and no native output is used)."
 msgstr ""
 
 #. "Dolby Vision VS10"
@@ -25341,7 +25341,7 @@ msgstr ""
 #. Help text for setting "CMv4.0 append setting" of label #60320
 #: system/settings/settings.xml
 msgctxt "#60321"
-msgid "Controls when CMv4.0 is appended to the Dolby Vision RPU during playback."
+msgid "Adds default CMv4.0 data to Dolby Vision sources that lack it. Compatible devices may map the picture differently.[CR]Skipped with an external video processor or when VS10 converts Dolby Vision to HDR10 or SDR."
 msgstr ""
 
 #. "CMv4.0 append"
@@ -25401,13 +25401,13 @@ msgstr ""
 #. Help text for setting "CMv4.0 auto trigger" of label #60330
 #: system/settings/settings.xml
 msgctxt "#60331"
-msgid "Only applies when [CMv4.0 append] is set to [Auto]. Selects the condition that triggers appending CMv4.0 to the Dolby Vision RPU, based on the content's source mastering brightness. [Source] appends when the display's peak luminance is at or above the source's maximum brightness. [1000 nits], [2000 nits], [4000 nits] and [10000 nits] append when the source's maximum brightness is at or below the selected value. In all cases CMv4.0 is also appended whenever the RPU carries no L2 trim."
+msgid "Append when the mastering peak is at or below the threshold. Missing L2 trims also trigger append.[CR]Display peak uses the detected peak. A number sets a fixed threshold in nits."
 msgstr ""
 
 #. "CMv4.0 auto trigger"
 #: system/settings/settings.xml
 msgctxt "#60332"
-msgid "Source"
+msgid "Display peak"
 msgstr ""
 
 #. "CMv4.0 auto trigger"
@@ -25449,7 +25449,7 @@ msgstr ""
 #. Help text for setting "CMv4.0 Auto 2 headroom" of label #60338
 #: system/settings/settings.xml
 msgctxt "#60339"
-msgid "Only applies when [CMv4.0 append] is set to [Auto 2]. Auto 2 decides per frame whether to append CMv4.0: it appends while the frame's own peak brightness (Level 1) is at or below the display's peak luminance plus this headroom, and falls back to native CMv2.9 on brighter frames that exceed it. At 0% the frame peak must not exceed the display peak; at 20% it may exceed it by up to 20% (e.g. 1200 nits on a 1000-nit display). CMv4.0 is also always appended when the frame carries no L2 trim. Unlike [Auto], which decides once per file from the stream mastering peak, Auto 2 re-evaluates every frame."
+msgid "Compare each frame peak to the display peak plus headroom. A 1000-nit display with 20% headroom gives 1200 nits.[CR]Append at or below the threshold or when L2 is missing. In LLDV, Auto 2 acts as Always."
 msgstr ""
 
 #. Toast heading shown when VS10 conversion is refused for software-decoded video
@@ -26272,7 +26272,7 @@ msgstr ""
 #. Dolby Vision VS10 SDR brightness boost
 #: system/settings/settings.xml
 msgctxt "#60639"
-msgid "Brightens DV and HDR10 content converted to SDR via VS10, which otherwise looks dim next to the GUI and native SDR files. Off keeps the stock tone mapping. Auto assumes the source peaks at its actual content peak brightness (MaxCLL) instead of its mastering display peak - the strongest boost that cannot clip; does nothing when that metadata is missing. Manual sets a ceiling on the assumed source peak: titles below the ceiling get the Auto boost, brighter titles are treated as peaking at the ceiling and their content above it clips; the ceiling is also used for titles without metadata. HLG sources are not affected."
+msgid "Brighten Dolby Vision and HDR10 mapped to SDR. Auto uses MaxCLL if present. Off keeps the original mapping.[CR]Manual sets a source peak cap even without metadata. Highlights above it clip. HLG is unaffected."
 msgstr ""
 
 #. Spinner option for the VS10 SDR brightness boost: disabled
@@ -27350,7 +27350,7 @@ msgid "Generate dynamic RPU before VS10 for HDR10 (L1/L5)"
 msgstr ""
 
 msgctxt "#69477"
-msgid "Analyze static HDR10 frames in real time (HEVC/AV1) and synthesize per-frame Dolby Vision L1/L5 RPU metadata before VS10 conversion. Applies when converting HDR10 to Dolby Vision, HDR10, or SDR. Enabling this from Off during playback requires re-initializing the video decoder (reopening the video) to take effect; if already enabled while set to Do not convert, frames are pre-analyzed in the background so mid-playback VS10 switching takes effect immediately. Whether L5 active-area metadata is forwarded to the display still follows the Display-Led (STD-DV/TV-LED) Level 5 setting."
+msgid "Generate per-frame L1/L5 for HEVC/AV1 HDR10 mapped to Dolby Vision, HDR10 or SDR.[CR]Reopen the video after enabling. With it enabled at startup, switching works live. L5 follows Display-Led settings."
 msgstr ""
 
 msgctxt "#69478"
@@ -27470,7 +27470,7 @@ msgid "CIE 1931 chromaticity coordinate (0.20–0.45) for the custom display whi
 msgstr ""
 
 msgctxt "#69507"
-msgid "Peak brightness (in nits, capped at SDR display peak luminance) for Kodi OSD and subtitles when VS10 outputs SDR."
+msgid "Peak brightness in nits for Kodi OSD and subtitles when VS10 outputs SDR. The limit is 500 nits or the SDR display peak luminance if it is lower."
 msgstr ""
 
 msgctxt "#69508"
@@ -27487,4 +27487,176 @@ msgstr ""
 
 msgctxt "#69511"
 msgid "Independent HDMI chroma subsampling and bit depth for SDR output (separate from System -> Display). 4:4:4 10/12-bit automatically falls back to 4:2:2 at 4K 50/60Hz; choose 4:4:4 8-bit for HDMI 1.4 or bandwidth-limited SDR displays."
+msgstr ""
+
+msgctxt "#69512"
+msgid "HDR Vivid"
+msgstr ""
+
+msgctxt "#69513"
+msgid "HDR Vivid (PQ)"
+msgstr ""
+
+msgctxt "#69514"
+msgid "HDR Vivid (HLG)"
+msgstr ""
+
+msgctxt "#69515"
+msgid "Choose the output for this HDR Vivid base layer. Original requires display support for its PQ or HLG signal."
+msgstr ""
+
+msgctxt "#69516"
+msgid "Prefer native Vivid, otherwise follow the base HDR setting"
+msgstr ""
+
+msgctxt "#69517"
+msgid "Dynamic HDR Priority"
+msgstr ""
+
+msgctxt "#69518"
+msgid "Priority 1"
+msgstr ""
+
+msgctxt "#69519"
+msgid "Priority 2"
+msgstr ""
+
+msgctxt "#69520"
+msgid "Use this order when multiple dynamic HDR formats are available. The remaining format has third priority."
+msgstr ""
+
+msgctxt "#69521"
+msgid "Choose an output for HDR10+ video. VS10 uses the source dynamic metadata when converting."
+msgstr ""
+
+msgctxt "#69522"
+msgid "Using static HDR10. Dynamic signaling is unavailable"
+msgstr ""
+
+msgctxt "#69523"
+msgid "Using static HLG. Dynamic signaling is unavailable"
+msgstr ""
+
+msgctxt "#69524"
+msgid "Profile 8.4 unavailable. Processing HLG base layer"
+msgstr ""
+
+msgctxt "#69525"
+msgid "Dynamic metadata unavailable. Processing base layer"
+msgstr ""
+
+msgctxt "#69526"
+msgid "Original output unavailable"
+msgstr ""
+
+msgctxt "#69527"
+msgid "Requested output unavailable"
+msgstr ""
+
+msgctxt "#69528"
+msgid "Choose how VS10 estimates peak brightness from HDR10+ metadata during conversion."
+msgstr ""
+
+msgctxt "#69529"
+msgid "Convert HDR10+ video to"
+msgstr ""
+
+msgctxt "#69530"
+msgid "HDR10+"
+msgstr ""
+
+msgctxt "#69531"
+msgid "Dolby Vision"
+msgstr ""
+
+msgctxt "#69532"
+msgid "Original"
+msgstr ""
+
+msgctxt "#69533"
+msgid "Original (unavailable)"
+msgstr ""
+
+msgctxt "#69534"
+msgid "Non-10-bit SDR video output mode"
+msgstr ""
+
+msgctxt "#69535"
+msgid "10-bit SDR video output mode"
+msgstr ""
+
+msgctxt "#69536"
+msgid "HDR10 video output mode"
+msgstr ""
+
+msgctxt "#69537"
+msgid "HLG video output mode"
+msgstr ""
+
+msgctxt "#69538"
+msgid "Dolby Vision video output mode"
+msgstr ""
+
+msgctxt "#69539"
+msgid "HDR10+ video output mode"
+msgstr ""
+
+msgctxt "#69540"
+msgid "HDR Vivid (PQ) video output mode"
+msgstr ""
+
+msgctxt "#69541"
+msgid "HDR Vivid (HLG) video output mode"
+msgstr ""
+
+msgctxt "#69542"
+msgid "Original format"
+msgstr ""
+
+msgctxt "#69543"
+msgid "Map to SDR"
+msgstr ""
+
+msgctxt "#69544"
+msgid "Map to HDR10"
+msgstr ""
+
+msgctxt "#69545"
+msgid "Map to Dolby Vision"
+msgstr ""
+
+msgctxt "#69546"
+msgid "Discard RPU and process as HDR10"
+msgstr ""
+
+msgctxt "#69547"
+msgid "Discard RPU and process as HLG"
+msgstr ""
+
+msgctxt "#69548"
+msgid "Generate dynamic RPU before HDR10 enters VS10 (L1/L5)"
+msgstr ""
+
+msgctxt "#69549"
+msgid "Original format requires display support for this dynamic HDR format. Discarding the metadata uses the HDR10 or HLG output setting for the base layer. Mapping uses the source dynamic metadata when available."
+msgstr ""
+
+msgctxt "#69550"
+msgid "Use the source mapping data, including native CMv4.0."
+msgstr ""
+
+msgctxt "#69551"
+msgid "Only append to CMv2.9 with no L2 trims.[CR]L2 stores brightness and color adjustments."
+msgstr ""
+
+msgctxt "#69552"
+msgid "Append whenever CMv4.0 is missing, even if L2 is present."
+msgstr ""
+
+msgctxt "#69553"
+msgid "Append when the mastering peak fits the limit.[CR]Display peak or fixed nits set the limit. Missing L2 also triggers."
+msgstr ""
+
+msgctxt "#69554"
+msgid "Append if frame peak ≤ display peak + headroom.[CR]Missing L2 also triggers append. LLDV uses Always."
 msgstr ""

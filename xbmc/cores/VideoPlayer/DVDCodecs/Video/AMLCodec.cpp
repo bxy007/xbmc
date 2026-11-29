@@ -31,8 +31,10 @@
 #include "platform/linux/SysfsPath.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
+#include <limits>
 #include <unistd.h>
 #include <queue>
 #include <vector>
@@ -53,6 +55,89 @@ namespace
 {
 std::mutex pollSyncMutex;
 std::atomic<bool> pollDeviceClosing{false};
+
+// amstream frame-port ABI. The older libamcodec headers omit these commands.
+constexpr unsigned int HDR_SESSION_COOKIE = 0x870;
+constexpr unsigned int HDR_SESSION_EPOCH = 0x871;
+constexpr unsigned int SET_HDR10PLUS_DATA = 0x302;
+constexpr unsigned int SET_DYNAMIC_HDR_DATA = 0x303;
+constexpr uint32_t DYNAMIC_HDR_MAGIC = 0x44484452;
+constexpr uint32_t DYNAMIC_HDR_VERSION = 1;
+constexpr size_t DYNAMIC_HDR_MAX_PAYLOAD = 512;
+
+struct AmlDynamicHdrHeader
+{
+  uint32_t magic{DYNAMIC_HDR_MAGIC};
+  uint32_t version{DYNAMIC_HDR_VERSION};
+  uint32_t epoch{0};
+  uint32_t expectedSize{0};
+  uint8_t transfer{0};
+  uint8_t mask{0};
+  uint16_t hdr10plusSize{0};
+  uint16_t vividSize{0};
+  uint8_t presentationIndex{0};
+  uint8_t reserved{0};
+};
+
+static_assert(sizeof(AmlDynamicHdrHeader) == 24);
+
+struct AmlFrameHdrData
+{
+  const uint8_t* data;
+  size_t size;
+  uint32_t epoch;
+  bool unambiguous{false};
+  bool armed{false};
+};
+
+uint32_t ReadDecoderHdrProperty(int fd, unsigned int command)
+{
+  am_ioctl_parm parm{};
+  parm.cmd = command;
+  int result;
+  do
+    result = ioctl(fd, AMSTREAM_IOC_GET, &parm);
+  while (result < 0 && errno == EINTR);
+  return result == 0 ? parm.data_32 : 0;
+}
+
+int SetDecoderHdrData(int fd, unsigned int command, const void* data, size_t size)
+{
+  am_ioctl_parm_ptr parm{};
+  parm.cmd = command;
+  parm.pointer = const_cast<void*>(data);
+  parm.len = static_cast<unsigned int>(size);
+  int result;
+  do
+    result = ioctl(fd, AMSTREAM_IOC_SET_PTR, &parm);
+  while (result < 0 && errno == EINTR);
+  return result;
+}
+
+bool SubmitDynamicHdrData(int fd, const AmlFrameHdrData& data, int size)
+{
+  AmlDynamicHdrHeader header;
+  header.epoch = data.epoch;
+  if (!data.unambiguous || !data.data || !data.size ||
+      data.size > DYNAMIC_HDR_MAX_PAYLOAD || size <= 0)
+    return SetDecoderHdrData(fd, SET_DYNAMIC_HDR_DATA, &header, sizeof(header)) == 0;
+
+  header.expectedSize = static_cast<uint32_t>(size);
+  header.transfer = AVCOL_TRC_SMPTE2084;
+  header.mask = 1U << 1; // VFRAME_DYN_HDR_HDR10P
+  header.hdr10plusSize = static_cast<uint16_t>(data.size);
+  std::array<uint8_t, sizeof(header) + DYNAMIC_HDR_MAX_PAYLOAD> bytes;
+  memcpy(bytes.data(), &header, sizeof(header));
+  memcpy(bytes.data() + sizeof(header), data.data, data.size);
+  return SetDecoderHdrData(fd, SET_DYNAMIC_HDR_DATA, bytes.data(), sizeof(header) + data.size) == 0;
+}
+
+void CancelDynamicHdrData(int fd, uint32_t epoch)
+{
+  AmlDynamicHdrHeader header;
+  header.epoch = epoch;
+  SetDecoderHdrData(fd, SET_DYNAMIC_HDR_DATA, &header, sizeof(header));
+}
 }
 
 CEvent g_aml_sync_event;
@@ -552,7 +637,7 @@ static int write_header(am_private_t *para, am_packet_t& pkt)
     return PLAYER_SUCCESS;
 }
 
-int write_av_packet(am_private_t *para, am_packet_t& pkt)
+static int write_av_packet(am_private_t* para, am_packet_t& pkt, AmlFrameHdrData* hdrData = nullptr)
 {
     int write_bytes = 0, len = 0, ret;
     unsigned char *buf;
@@ -586,6 +671,24 @@ int write_av_packet(am_private_t *para, am_packet_t& pkt)
         if (pkt.hdr)
           pkt.hdr->size = 0;
         pkt.newflag = 0;
+
+        if (hdrData && pkt.isvalid && pkt.data_size > 0)
+        {
+            if (hdrData->epoch)
+            {
+                if (!SubmitDynamicHdrData(pkt.codec->handle, *hdrData, pkt.data_size))
+                    return PLAYER_WR_FAILED;
+                hdrData->armed = hdrData->unambiguous && hdrData->data && hdrData->size &&
+                                 hdrData->size <= DYNAMIC_HDR_MAX_PAYLOAD;
+            }
+            else if (hdrData->data && hdrData->size &&
+                     SetDecoderHdrData(pkt.codec->handle, SET_HDR10PLUS_DATA,
+                                       hdrData->data, hdrData->size) < 0)
+            {
+                LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGVIDEO, 1000,
+                    "CAMLCodec: HDR10+ side data ioctl failed, size {}", hdrData->size);
+            }
+        }
     }
 
     buf = pkt.data;
@@ -617,6 +720,8 @@ int write_av_packet(am_private_t *para, am_packet_t& pkt)
             // in case we get hit with EAGAIN.
             len += write_bytes;
             if (len == pkt.data_size) {
+                if (hdrData)
+                    hdrData->armed = false;
                 pkt.isvalid = 0;
                 pkt.data_size = 0;
                 break;
@@ -1095,7 +1200,27 @@ int av1_add_frame_dec_info(am_private_t *para)
   return PLAYER_SUCCESS;
 }
 
-int vp9_update_frame_header(am_packet_t& pkt)
+static bool VP9PacketHasOnePresentation(const uint8_t* data, const int* sizes, int count)
+{
+  int visible = 0;
+  for (int i = 0; i < count; ++i)
+  {
+    const uint8_t header = *data;
+    if ((header >> 6) != 2)
+      return false;
+
+    // Profile 3 has one additional reserved bit before show_existing_frame.
+    const bool profile3 = (header & 0x30) == 0x30;
+    const unsigned int showExistingBit = profile3 ? 2 : 3;
+    const unsigned int showFrameBit = profile3 ? 0 : 1;
+    if (header & ((1U << showExistingBit) | (1U << showFrameBit)))
+      ++visible;
+    data += sizes[i];
+  }
+  return visible == 1;
+}
+
+int vp9_update_frame_header(am_packet_t& pkt, bool* singlePresentation)
 {
   int dsize = pkt.data_size;
   unsigned char *buf = pkt.data;
@@ -1107,7 +1232,7 @@ int vp9_update_frame_header(am_packet_t& pkt)
   unsigned char *old_header = nullptr;
   int total_datasize = 0;
 
-  if (buf == nullptr)
+  if (buf == nullptr || dsize <= 0 || dsize > std::numeric_limits<int>::max() - 8 * 16)
     return PLAYER_SUCCESS; /*something error. skip add header*/
 
   marker = buf[dsize - 1];
@@ -1119,10 +1244,10 @@ int vp9_update_frame_header(am_packet_t& pkt)
     index_sz = 2 + mag * frame_number;
     CLog::Log(LOGDEBUG, " frame_number : {:d}, mag : {:d}; index_sz : {:d}", frame_number, mag, index_sz);
     offset[0] = 0;
-    mag_ptr = dsize - mag * frame_number - 2;
-    if (buf[mag_ptr] != marker)
+    mag_ptr = dsize - index_sz;
+    if (mag_ptr <= 0 || buf[mag_ptr] != marker)
     {
-      CLog::Log(LOGDEBUG, " Wrong marker2 : 0x{:X} --> 0x{:X}", marker, buf[mag_ptr]);
+      CLog::Log(LOGDEBUG, "VP9 packet has an invalid superframe index");
       return PLAYER_SUCCESS;
     }
 
@@ -1130,13 +1255,16 @@ int vp9_update_frame_header(am_packet_t& pkt)
 
     for (cur_frame = 0; cur_frame < frame_number; cur_frame++)
     {
-      size[cur_frame] = 0; // or size[0] = bytes_in_buffer - 1; both OK
+      uint32_t frameSize = 0;
 
       for (cur_mag = 0; cur_mag < mag; cur_mag++)
       {
-        size[cur_frame] = size[cur_frame]|(buf[mag_ptr] << (cur_mag*8));
+        frameSize |= static_cast<uint32_t>(buf[mag_ptr]) << (cur_mag * 8);
         mag_ptr++;
       }
+      if (frameSize == 0 || frameSize > static_cast<uint32_t>(dsize - index_sz - total_datasize))
+        return PLAYER_SUCCESS;
+      size[cur_frame] = static_cast<int>(frameSize);
 
       offset[cur_frame+1] = offset[cur_frame] + size[cur_frame];
 
@@ -1147,6 +1275,8 @@ int vp9_update_frame_header(am_packet_t& pkt)
 
       total_datasize += size[cur_frame];
     }
+    if (total_datasize != dsize - index_sz)
+      return PLAYER_SUCCESS;
   }
   else
   {
@@ -1162,6 +1292,9 @@ int vp9_update_frame_header(am_packet_t& pkt)
     CLog::Log(LOGDEBUG, "DATA overflow : 0x{:X} --> 0x{:X}", total_datasize, dsize);
     return PLAYER_SUCCESS;
   }
+
+  if (singlePresentation)
+    *singlePresentation = VP9PacketHasOnePresentation(buf, size, frame_number);
 
   if (frame_number >= 1)
   {
@@ -1420,7 +1553,7 @@ int divx3_prefix(am_packet_t& pkt)
     return PLAYER_SUCCESS;
 }
 
-int set_header_info(am_private_t *para)
+int set_header_info(am_private_t* para, bool* singleVp9Presentation)
 {
   am_packet_t& pkt = para->am_pkt;
 
@@ -1536,7 +1669,7 @@ int set_header_info(am_private_t *para)
       }
   }
   else if (para->video_format == VFORMAT_VP9)
-    vp9_update_frame_header(pkt);
+    return vp9_update_frame_header(pkt, singleVp9Presentation);
   else if (para->vcodec.dec_mode == STREAM_TYPE_FRAME && para->video_format == VFORMAT_AV1)
     av1_add_frame_dec_info(para);
   else if (para->vcodec.dec_mode == STREAM_TYPE_FRAME && para->video_format == VFORMAT_MPEG12)
@@ -1568,8 +1701,9 @@ static inline int calc_chunk_size(int size)
 }
 
 /*************************************************************************/
-CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDStreamInfo &hints)
+CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDStreamInfo &hints, bool manageHdr)
   : m_opened(false)
+  , m_manageHdr(manageHdr)
   , m_speed(DVD_PLAYSPEED_NORMAL)
   , m_cur_pts(DVD_NOPTS_VALUE)
   , m_last_pts(DVD_NOPTS_VALUE)
@@ -1889,7 +2023,9 @@ bool CAMLCodec::OpenDecoder(bool restart)
     aml_dv_open(m_hints.hdrType, m_hints.bitdepth, m_hints.colorPrimaries);
 
   // Setup Codec for DV Content
-  if ((hints.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION) && aml_dv_decoder_enabled())
+  const bool dolbySource = hints.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION ||
+                           (m_manageHdr && (hints.dynamicHdrFormats & STREAM_DYN_HDR_DOVI));
+  if (dolbySource && (m_manageHdr || aml_dv_decoder_enabled()))
   {
     am_private->gcodec.dv_enable = 1;
     if (!hints.interlaced && !m_dvblpathVfmMap.empty())
@@ -2014,6 +2150,7 @@ bool CAMLCodec::OpenDecoder(bool restart)
     return false;
   }
 
+  RefreshHdrSession();
   am_private->dumpdemux = false;
   dumpfile_open(am_private);
 
@@ -2192,6 +2329,12 @@ void CAMLCodec::CloseDecoder(bool restart)
     m_dll->codec_set_cntl_mode(&am_private->vcodec, TRICKMODE_NONE);
 
   m_dll->codec_close(&am_private->vcodec);
+  if (m_hdrSessionCookie)
+  {
+    aml_dv_hdr_session_end(m_hdrSessionCookie);
+    m_hdrSessionCookie = 0;
+    m_hdrSessionEpoch = 0;
+  }
   dumpfile_close(am_private);
   m_opened = false;
 
@@ -2277,6 +2420,7 @@ void CAMLCodec::Reset()
 
   // reset the decoder
   m_dll->codec_reset(&am_private->vcodec);
+  RefreshHdrSession();
   m_dll->codec_set_video_delay_limited_ms(&am_private->vcodec, 1000);
 
   dumpfile_close(am_private);
@@ -2306,26 +2450,38 @@ void CAMLCodec::Reset()
   SetPollDevice(am_private->vcodec.cntl_handle);
 }
 
-#ifndef AMSTREAM_SET_PTR_HDR10P_DATA
-#define AMSTREAM_SET_PTR_HDR10P_DATA 0x302
-#endif
-
-int CAMLCodec::AddHDR10PData(const uint8_t *pData, size_t iSize)
+void CAMLCodec::RefreshHdrSession()
 {
-  if (!m_opened || !am_private || am_private->vcodec.handle < 0 || !pData || iSize == 0)
-    return -1;
-  if (am_private->gcodec.dec_mode != STREAM_TYPE_FRAME)
-    return 0;
+  if (!m_manageHdr)
+    return;
 
-  struct am_ioctl_parm_ptr parm;
-  memset(&parm, 0, sizeof(parm));
-  parm.cmd = AMSTREAM_SET_PTR_HDR10P_DATA;
-  parm.pointer = const_cast<uint8_t*>(pData);
-  parm.len = static_cast<unsigned int>(iSize);
-  return ioctl(am_private->vcodec.handle, AMSTREAM_IOC_SET_PTR, &parm);
+  const int fd = am_private->vcodec.handle;
+  const uint32_t cookie = ReadDecoderHdrProperty(fd, HDR_SESSION_COOKIE);
+  const uint32_t epoch = cookie ? ReadDecoderHdrProperty(fd, HDR_SESSION_EPOCH) : 0;
+  const uint32_t previousCookie = m_hdrSessionCookie;
+  if (cookie && epoch &&
+      (cookie == previousCookie ||
+       aml_dv_hdr_session_start(cookie, m_hints.dynamicHdrFormats, previousCookie)))
+  {
+    m_hdrSessionCookie = cookie;
+    m_hdrSessionEpoch = epoch;
+  }
+  else
+  {
+    m_hdrSessionCookie = 0;
+    m_hdrSessionEpoch = 0;
+    logM(LOGWARNING, "CAMLCodec: cannot register decoder HDR policy for cookie {}", cookie);
+  }
+  if (previousCookie && m_hdrSessionCookie != previousCookie)
+    aml_dv_hdr_session_end(previousCookie);
 }
 
-bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts)
+bool CAMLCodec::AddData(uint8_t* pData,
+                        size_t iSize,
+                        double dts,
+                        double pts,
+                        const uint8_t* hdr10plus,
+                        size_t hdr10plusSize)
 {
   int data_len, free_len;
   int chunk_size = calc_chunk_size(iSize);
@@ -2343,7 +2499,7 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts)
                                : m_decoder_minimum_buffer;
   }
 
-  if (!m_opened || !pData || free_len == 0 || new_buffer_level >= 100.0f)
+  if (!m_opened || !pData || !iSize || free_len == 0 || new_buffer_level >= 100.0f)
   {
     LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGVIDEO, 1000,
       "skip add data dl:{:d} fl:{:d} sz:{:d}({:d}) lv:{:.1f}% dts:{:.3f} pts:{:.3f}",
@@ -2424,7 +2580,21 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts)
   // some formats need header/data tweaks.
   // the actual write occurs once in write_av_packet
   // and is controlled by am_pkt.newflag.
-  set_header_info(am_private);
+  const bool frameMode = am_private->gcodec.dec_mode == STREAM_TYPE_FRAME;
+  const bool managedVp9 = m_hdrSessionEpoch && am_private->video_format == VFORMAT_VP9;
+  AmlFrameHdrData hdrData{hdr10plus, hdr10plusSize, managedVp9 ? m_hdrSessionEpoch : 0};
+  const bool canAttachHdr10plus =
+      managedVp9 && hdr10plus && m_hints.colorTransferCharacteristic != AVCOL_TRC_ARIB_STD_B67;
+  if (set_header_info(am_private, canAttachHdr10plus ? &hdrData.unambiguous : nullptr) !=
+      PLAYER_SUCCESS)
+    return false;
+  if (managedVp9 && hdr10plus && !hdrData.unambiguous)
+  {
+    LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGVIDEO, 1000,
+        "CAMLCodec: VP9 HDR10+ metadata has no unique visible frame in this packet");
+  }
+  const bool legacyHdrData = !m_hdrSessionCookie && hdr10plus;
+  AmlFrameHdrData* sideData = frameMode && (managedVp9 || legacyHdrData) ? &hdrData : nullptr;
 
   // loop until we write all into codec, am_pkt.isvalid
   // will get set to zero once everything is consumed.
@@ -2435,12 +2605,14 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts)
   {
     if (m_abort)
     {
+      if (hdrData.armed)
+        CancelDynamicHdrData(am_private->vcodec.handle, hdrData.epoch);
       logComponentM(LOGDEBUG, LOGVIDEO, "CAMLCodec::{}: write loop aborted by flush", __FUNCTION__);
       return false;
     }
 
     // abort on any errors.
-    if (write_av_packet(am_private, am_private->am_pkt) != PLAYER_SUCCESS)
+    if (write_av_packet(am_private, am_private->am_pkt, sideData) != PLAYER_SUCCESS)
     {
       write_failed = true;
       break;
@@ -2448,6 +2620,8 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts)
 
     loop++;
   }
+  if (hdrData.armed)
+    CancelDynamicHdrData(am_private->vcodec.handle, hdrData.epoch);
   if (loop > 1)
     LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGVIDEO, 1000, "CAMLCodec::{} Decode: write_av_packet looped {:d} times", __FUNCTION__, loop);
   if (loop == 100)
@@ -3314,7 +3488,9 @@ static bool ScaleHdrChromaticity(const AVRational (&xy)[2], int (&scaled)[2])
          static_cast<int64_t>(xy[0].den) * xy[1].den;
 }
 
-static void AppendHdrStaticMetadata(std::ostream& stream, const CDVDStreamInfo& hints)
+static void AppendHdrStaticMetadata(std::ostream& stream,
+                                    const CDVDStreamInfo& hints,
+                                    bool sendBaseCicp = false)
 {
   if (hints.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
     return;
@@ -3338,10 +3514,9 @@ static void AppendHdrStaticMetadata(std::ostream& stream, const CDVDStreamInfo& 
   const unsigned int maxCll = light && light->MaxCLL <= 65535 ? light->MaxCLL : 0;
   const unsigned int maxFall = light && light->MaxFALL <= 65535 ? light->MaxFALL : 0;
 
-  if (!hasMastering && !maxCll && !maxFall)
-    return;
-
-  stream << "HDRStaticInfo:1;";
+  const bool hasStaticHdr = hasMastering || maxCll || maxFall;
+  if (hasStaticHdr)
+    stream << "HDRStaticInfo:1;";
   if (hasMastering)
   {
     static constexpr char names[] = "RGB";
@@ -3353,9 +3528,16 @@ static void AppendHdrStaticMetadata(std::ostream& stream, const CDVDStreamInfo& 
   }
   if (maxCll || maxFall)
     stream << "mCLLPresent:1;mMaxCLL:" << maxCll << ";mMaxFALL:" << maxFall << ';';
-  if (!hints.transferInferred && hints.colorTransferCharacteristic == AVCOL_TRC_SMPTE2084 &&
-      hints.colorPrimaries == AVCOL_PRI_BT2020 && hints.colorSpace == AVCOL_SPC_BT2020_NCL)
-    stream << "mTransfer:16;mPrimaries:9;mMatrix:9;";
+  const bool pq = hints.colorTransferCharacteristic == AVCOL_TRC_SMPTE2084;
+  const bool hlg = hints.colorTransferCharacteristic == AVCOL_TRC_ARIB_STD_B67;
+  if (!hints.transferInferred && (hasStaticHdr || sendBaseCicp) && (pq || (sendBaseCicp && hlg)) &&
+      hints.colorPrimaries == AVCOL_PRI_BT2020 &&
+      (hints.colorSpace == AVCOL_SPC_BT2020_NCL ||
+       (sendBaseCicp && hints.colorSpace == AVCOL_SPC_BT2020_CL)))
+  {
+    stream << "mTransfer:" << static_cast<int>(hints.colorTransferCharacteristic)
+           << ";mPrimaries:9;mMatrix:" << static_cast<int>(hints.colorSpace) << ';';
+  }
 }
 
 std::string CAMLCodec::GetHDRStaticMetadata() const
@@ -3404,11 +3586,16 @@ std::string CAMLCodec::GetHDRStaticMetadata() const
           stream << ";mTransfer:" << static_cast<int>(m_hints.colorTransferCharacteristic);
         config_data = stream.str();
       }
+      else if (m_manageHdr)
+      {
+        AppendHdrStaticMetadata(stream, m_hints, true);
+        config_data = stream.str();
+      }
       break;
     case VFORMAT_AV1:
       stream << "av1_max_pic_w:" << m_hints.width;
       stream << ";av1_max_pic_h:" << m_hints.height << ';';
-      AppendHdrStaticMetadata(stream, m_hints);
+      AppendHdrStaticMetadata(stream, m_hints, m_manageHdr);
       config_data = stream.str();
       break;
     case VFORMAT_H264:

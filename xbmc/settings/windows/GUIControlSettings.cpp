@@ -44,6 +44,10 @@
 #include "utils/Variant.h"
 #include "utils/log.h"
 
+#if defined(HAS_LIBAMCODEC)
+#include "utils/AMLUtils.h"
+#endif
+
 #include <set>
 #include <utility>
 
@@ -124,7 +128,11 @@ static bool GetIntegerOptions(const SettingConstPtr& setting,
       const TranslatableIntegerSettingOptions& settingOptions =
           pSettingInt->GetTranslatableOptions();
       for (const auto& option : settingOptions)
+      {
         options.emplace_back(Localize(option.label, localizer, option.addonId), option.value);
+        if (option.label2 > 0)
+          options.back().label2 = Localize(option.label2, localizer, option.addonId);
+      }
       break;
     }
 
@@ -760,11 +768,21 @@ bool CGUIControlListSetting::OnClick()
   switch (m_pSetting->GetType())
   {
     case SettingType::Integer:
+    {
       if (values.size() > 1)
         return false;
-      ret = std::static_pointer_cast<CSettingInt>(m_pSetting)
-                ->SetValue((int)values.at(0).asInteger());
+      const auto value = static_cast<int>(values.at(0).asInteger());
+#if defined(HAS_LIBAMCODEC)
+      const auto& id = m_pSetting->GetId();
+      if (aml_is_dynamic_hdr_priority_setting(id))
+      {
+        ret = aml_set_dynamic_hdr_priority(id, value);
+        break;
+      }
+#endif
+      ret = std::static_pointer_cast<CSettingInt>(m_pSetting)->SetValue(value);
       break;
+    }
 
     case SettingType::String:
       if (values.size() > 1)

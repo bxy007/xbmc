@@ -140,6 +140,7 @@ public:
   int bitdepth;
   int pixelFormat{AV_PIX_FMT_NONE};
   StreamHdrType hdrType;
+  uint8_t dynamicHdrFormats = 0;
   AVColorSpace colorSpace;
   AVColorRange colorRange;
   AVColorPrimaries colorPrimaries;

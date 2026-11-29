@@ -130,7 +130,8 @@ void CGUIDialogAmlProjectorCalc::ComputeResult(double& widthM,
   const double lumens = std::clamp(m_lumens, 50, 10000);
   rawNits = (areaM2 > 1e-6) ? ((lumens * gain) / (kPi * areaM2)) : 100.0;
   rawFl = rawNits / kNitsPerFl;
-  appliedNits = std::clamp(static_cast<int>(std::lround(rawNits)), 96, 500);
+  appliedNits = std::clamp(static_cast<int>(std::lround(rawNits)), AML_DISPLAY_PEAK_MIN_NITS,
+                          AML_SDR_DISPLAY_PEAK_MAX_NITS);
 }
 
 std::string CGUIDialogAmlProjectorCalc::FormatAreaText() const
@@ -148,10 +149,10 @@ std::string CGUIDialogAmlProjectorCalc::FormatResultText() const
   double w = 0, h = 0, a = 0, nits = 0, fl = 0;
   int applied = 100;
   ComputeResult(w, h, a, nits, fl, applied);
-  if (nits < 96.0)
+  if (nits < AML_DISPLAY_PEAK_MIN_NITS)
     return StringUtils::Format("{:.1f} nit ({:.1f} fL) -> {} nit ({})",
                                nits, fl, applied, g_localizeStrings.Get(69508));
-  if (nits > 500.0)
+  if (nits > AML_SDR_DISPLAY_PEAK_MAX_NITS)
     return StringUtils::Format("{:.1f} nit ({:.1f} fL) -> {} nit ({})",
                                nits, fl, applied, g_localizeStrings.Get(69509));
   return StringUtils::Format("{:.1f} nit ({:.1f} fL) -> {} nit", nits, fl, applied);

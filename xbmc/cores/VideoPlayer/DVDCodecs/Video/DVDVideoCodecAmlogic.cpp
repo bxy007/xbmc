@@ -322,8 +322,16 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
   m_hints = hints;
   m_hints.pClock = hints.pClock;
 
+  const bool manageHdr = !m_hints.cryptoSession && !m_hints.interlaced &&
+                         (m_hints.codec == AV_CODEC_ID_HEVC ||
+                          m_hints.codec == AV_CODEC_ID_AV1 || m_hints.codec == AV_CODEC_ID_VP9) &&
+                         aml_dv_mode() != DV_MODE_OFF &&
+                         CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+                             CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR) == 0 &&
+                         aml_dv_hdr_policy_supported();
   m_nalLengthSize = 0;
   m_stripHdr10Plus = false;
+  m_hdr10PlusUpgraded = false;
   m_streamMeta = {};
   m_metadataSequencer.Reset();
   ResetDualLayerState();
@@ -582,8 +590,29 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
                                           aml_dv_mode() != DV_MODE_OFF);
       m_bitstream->Open(true);
 
-      // check for hevc-hvcC and convert to h265-annex-b - and DV is on.
-      if (!m_hints.cryptoSession && m_bitstream && (aml_dv_mode() != DV_MODE_OFF))
+      if (!m_hints.cryptoSession && aml_dv_mode() != DV_MODE_OFF && m_hints.extradata &&
+          m_hints.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
+      {
+        const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+        aml_dv_refresh_vs10_converting(m_hints.hdrType, m_hints.bitdepth);
+        ApplyDynamicDoViSettings(true);
+
+        if (m_hints.dovi.dv_profile == 7)
+        {
+          const auto convertDovi = static_cast<DOVIMode>(
+              settings->GetInt(CSettings::SETTING_VIDEOPLAYER_CONVERTDOVI));
+          if (convertDovi)
+          {
+            CLog::Log(LOGINFO, "{}::{} - DV HEVC bitstream - user chooses to convert to mode [{:d}]",
+                      __MODULE_NAME__, __FUNCTION__, convertDovi);
+            m_bitstream->SetConvertDovi(convertDovi);
+            m_streamMeta.flags.push_back("converted");
+          }
+        }
+      }
+
+      // The managed decoder receives the original dynamic HDR SEI messages.
+      if (!manageHdr && !m_hints.cryptoSession && aml_dv_mode() != DV_MODE_OFF)
       {
         auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
 
@@ -595,24 +624,6 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
         {
           if (dualPriority == 1)
             m_bitstream->SetDualPriorityHdr10Plus(true);
-
-          if (m_hints.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
-          {
-            aml_dv_refresh_vs10_converting(m_hints.hdrType, m_hints.bitdepth);
-            ApplyDynamicDoViSettings(true);
-
-            if (m_hints.dovi.dv_profile == 7)
-            {
-              DOVIMode convertDovi = static_cast<DOVIMode>(settings->GetInt(CSettings::SETTING_VIDEOPLAYER_CONVERTDOVI));
-              if (convertDovi)
-              {
-                CLog::Log(LOGINFO, "{}::{} - DV HEVC bitstream - user chooses to convert to mode [{:d}]",
-                          __MODULE_NAME__, __FUNCTION__, convertDovi);
-                m_bitstream->SetConvertDovi(convertDovi);
-                m_streamMeta.flags.push_back("converted");
-              }
-            }
-          }
 
           // Apply HDR10+ priority for every HEVC stream that also carries dynamic metadata.
           if (dualPriority == 1)
@@ -681,7 +692,7 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
 
   m_aspect_ratio = m_hints.aspect;
 
-  m_Codec = std::make_shared<CAMLCodec>(m_processInfo, m_hints);
+  m_Codec = std::make_shared<CAMLCodec>(m_processInfo, m_hints, manageHdr);
   if (!m_Codec)
   {
     CLog::Log(LOGERROR, "{}: Failed to create Amlogic Codec", __MODULE_NAME__);
@@ -1419,17 +1430,19 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
   }
 
   AMLFrameMetadata sideDataMeta;
+  uint8_t t35[6 + AV_HDR_PLUS_MAX_PAYLOAD_SIZE] = {0xb5, 0x00, 0x3c, 0x00, 0x01, 0x04};
+  const uint8_t* hdr10plus = nullptr;
+  size_t hdr10plusSize = 0;
 
   if (packet.pSideData && packet.iSideDataElems > 0)
   {
     const AVPacketSideData* rawSideData = av_packet_side_data_get(static_cast<AVPacketSideData*>(packet.pSideData),
                                                                   packet.iSideDataElems,
                                                                   AV_PKT_DATA_DYNAMIC_HDR10_PLUS_RAW);
-    if (rawSideData && rawSideData->size >= 6)
+    if (rawSideData && AMLIsHdr10PlusT35(rawSideData->data, rawSideData->size))
     {
-      AMLLatchHdr10PlusT35(rawSideData->data, rawSideData->size, sideDataMeta);
-      if (!m_stripHdr10Plus && m_Codec->AddHDR10PData(rawSideData->data, rawSideData->size) < 0)
-        LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGVIDEO, 1000, "CDVDVideoCodecAmlogic::{}: hdr10p raw side data ioctl failed, size {}", __FUNCTION__, rawSideData->size);
+      hdr10plus = rawSideData->data;
+      hdr10plusSize = rawSideData->size;
     }
     else
     {
@@ -1438,20 +1451,23 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
                                                                  AV_PKT_DATA_DYNAMIC_HDR10_PLUS);
       if (sideData && sideData->size >= sizeof(AVDynamicHDRPlus))
       {
-        uint8_t t35[6 + AV_HDR_PLUS_MAX_PAYLOAD_SIZE] = {0xb5, 0x00, 0x3c, 0x00, 0x01, 0x04};
         uint8_t* payload = t35 + 6;
         size_t payloadSize = sizeof(t35) - 6;
         if (av_dynamic_hdr_plus_to_t35(reinterpret_cast<const AVDynamicHDRPlus*>(sideData->data), &payload, &payloadSize) >= 0)
         {
-          AMLLatchHdr10PlusT35(t35, payloadSize + 6, sideDataMeta);
-          if (!m_stripHdr10Plus && m_Codec->AddHDR10PData(t35, payloadSize + 6) < 0)
-            LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGVIDEO, 1000, "CDVDVideoCodecAmlogic::{}: hdr10p side data ioctl failed, size {}", __FUNCTION__, payloadSize + 6);
+          hdr10plus = t35;
+          hdr10plusSize = payloadSize + 6;
         }
       }
     }
   }
 
-  m_last_added = m_Codec->AddData(pData, iSize, effectiveDts, m_hints.ptsinvalid ? DVD_NOPTS_VALUE : effectivePts);
+  if (hdr10plus)
+    AMLLatchHdr10PlusT35(hdr10plus, hdr10plusSize, sideDataMeta);
+  m_last_added = m_Codec->AddData(pData, iSize, effectiveDts,
+                                m_hints.ptsinvalid ? DVD_NOPTS_VALUE : effectivePts,
+                                m_stripHdr10Plus ? nullptr : hdr10plus,
+                                m_stripHdr10Plus ? 0 : hdr10plusSize);
 
   if (m_stripHdr10Plus &&
       (!m_pendingMeta.hdr10pSei.empty() || !sideDataMeta.hdr10pSei.empty()) &&

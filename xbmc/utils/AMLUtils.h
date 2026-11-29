@@ -15,6 +15,7 @@ extern "C" {
 #include <libavutil/pixfmt.h>
 }
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -182,6 +183,34 @@ struct AmlVs10Actions
 
 AmlVs10Actions aml_dv_get_vs10_actions(unsigned int outputMode);
 void aml_dv_set_vs10_mode(AmlVs10Action action);
+bool aml_dv_hdr_policy_supported();
+constexpr int AML_DYN_HDR_DISCARD_METADATA = 7;
+bool aml_dv_hdr_discard_metadata_supported();
+bool aml_dv_hdr_session_start(uint32_t cookie, uint8_t sourceFormats, uint32_t previousCookie);
+void aml_dv_hdr_session_end(uint32_t cookie);
+void aml_dv_refresh_hdr_policy();
+void aml_dv_service_hdr_route();
+
+struct AmlHdrPolicyState
+{
+  uint32_t sessionCookie{0};
+  uint32_t sessionEpoch{0};
+  uint32_t outputGeneration{0};
+  uint32_t outputMetaSeq{0};
+  uint8_t detectedFormats{0};
+  uint8_t transfer{0};
+  uint8_t selectedFormat{0};
+  uint8_t pendingMode{255};
+  uint8_t committedMode{255};
+  uint8_t availableActions{0};
+  uint8_t selectedAction{0};
+  uint8_t fallback{0};
+  bool nativePassthrough{false};
+};
+
+bool aml_dv_read_hdr_state(AmlHdrPolicyState& out);
+std::string aml_dv_hdr_formats_label(const AmlHdrPolicyState& state, bool selected);
+std::string aml_dv_hdr_fallback_label(const AmlHdrPolicyState& state);
 unsigned int aml_dv_effective_output_mode();
 unsigned int aml_dv_output_generation();
 void aml_dv_wait_video_off(int timeout);
@@ -379,6 +408,15 @@ enum class AmlDisplayProfileMode : int
   SDR = 2
 };
 
+constexpr int AML_DISPLAY_PEAK_MIN_NITS = 96;
+constexpr int AML_SDR_DISPLAY_PEAK_MAX_NITS = 4000;
+constexpr int AML_SDR_OSD_PEAK_MAX_NITS = 500;
+
+constexpr int aml_sdr_osd_limit_nits(int displayPeakNits)
+{
+  return std::clamp(displayPeakNits, AML_DISPLAY_PEAK_MIN_NITS, AML_SDR_OSD_PEAK_MAX_NITS);
+}
+
 enum AmlDisplayGamut : int
 {
   AML_GAMUT_P3 = 0,
@@ -473,6 +511,8 @@ uint64_t aml_setting_field_version(const std::string& id);
 uint64_t aml_bump_setting_field_version(const std::string& id);
 bool aml_is_projector_setting(const std::string& id);
 bool aml_is_vs10_setting(const std::string& id);
+bool aml_is_dynamic_hdr_priority_setting(const std::string& id);
+bool aml_set_dynamic_hdr_priority(const std::string& id, int value);
 bool aml_is_serialized_setting(const std::string& settingId);
 bool aml_can_set_display_resolution(const RESOLUTION_INFO& res, bool force_mode_switch);
 void aml_resolve_whitepoint_xy(int preset, double customX, double customY, double& outX, double& outY);

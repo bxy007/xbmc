@@ -39,11 +39,15 @@ private:
   std::string m_loadedSkinId;
   bool m_syncingControls{false};
   bool m_wasReset{false};
+  bool m_managedHdr{false};
   int m_sdr8{5};
   int m_sdr10{5};
   int m_hdr10{5};
   bool m_hdr10DynamicL1{false};
   int m_hdr10plus{5};
+  int m_hdr10PlusPeak{4};
+  int m_vividPq{5};
+  int m_vividHlg{5};
   int m_hdrhlg{5};
   int m_dv{0};
   int m_sdrBoost{0};
@@ -54,6 +58,9 @@ private:
   int m_initHdr10{5};
   bool m_initHdr10DynamicL1{false};
   int m_initHdr10plus{5};
+  int m_initHdr10PlusPeak{4};
+  int m_initVividPq{5};
+  int m_initVividHlg{5};
   int m_initHdrhlg{5};
   int m_initDv{0};
   int m_initSdrBoost{0};

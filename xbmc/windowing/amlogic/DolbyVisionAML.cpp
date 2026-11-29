@@ -473,12 +473,14 @@ static AmlDisplayProfileConfig aml_read_display_profile_from_settings(const CSet
     cfg.hdmiFormat = std::clamp(s->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_HDMI_FORMAT), 0, 5);
     cfg.gamut = std::clamp(s->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_CS), 0, 6);
     aml_parse_custom_primaries(s->GetString(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_CUSTOM_PRIMARIES), cfg.customPrimaries);
-    cfg.maxLumNits = std::clamp(s->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_MAX_LUM), 96, 500);
+    cfg.maxLumNits = std::clamp(s->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_MAX_LUM),
+                               AML_DISPLAY_PEAK_MIN_NITS, AML_SDR_DISPLAY_PEAK_MAX_NITS);
     cfg.minLumNits = std::clamp(s->GetNumber(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_MIN_LUM), 0.0, 0.5);
     cfg.wpPreset = std::clamp(s->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_WP_PRESET), 0, 4);
     cfg.wpX = std::clamp(s->GetNumber(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_WP_X), 0.20, 0.45);
     cfg.wpY = std::clamp(s->GetNumber(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_WP_Y), 0.20, 0.45);
-    cfg.sdrOsdNits = std::clamp(s->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_OSD_NITS), 20, cfg.maxLumNits);
+    cfg.sdrOsdNits = std::clamp(s->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_OSD_NITS),
+                               20, aml_sdr_osd_limit_nits(cfg.maxLumNits));
   }
   return cfg;
 }
@@ -607,13 +609,14 @@ static void aml_write_display_profile_settings(const std::shared_ptr<CSettings>&
     s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_HDMI_FORMAT, std::clamp(cfg.hdmiFormat, 0, 5));
     s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_CS, std::clamp(cfg.gamut, 0, 6));
     s->SetString(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_CUSTOM_PRIMARIES, aml_format_custom_primaries(cfg.customPrimaries));
-    const int maxNits = std::clamp(cfg.maxLumNits, 96, 500);
+    const int maxNits = std::clamp(cfg.maxLumNits, AML_DISPLAY_PEAK_MIN_NITS, AML_SDR_DISPLAY_PEAK_MAX_NITS);
     s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_MAX_LUM, maxNits);
     s->SetNumber(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_MIN_LUM, std::clamp(cfg.minLumNits, 0.0, 0.5));
     s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_WP_PRESET, std::clamp(cfg.wpPreset, 0, 4));
     s->SetNumber(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_WP_X, std::clamp(cfg.wpX, 0.20, 0.45));
     s->SetNumber(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_WP_Y, std::clamp(cfg.wpY, 0.20, 0.45));
-    s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_OSD_NITS, std::clamp(cfg.sdrOsdNits, 20, maxNits));
+    s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_OSD_NITS,
+              std::clamp(cfg.sdrOsdNits, 20, aml_sdr_osd_limit_nits(maxNits)));
   }
 }
 
@@ -797,7 +800,7 @@ bool aml_commit_display_profile_dialog(
         merged.sdrOsdNits = draft.sdrOsdNits;
     }
     if (mode == AmlDisplayProfileMode::SDR)
-      merged.sdrOsdNits = std::clamp(merged.sdrOsdNits, 20, std::clamp(merged.maxLumNits, 96, 500));
+      merged.sdrOsdNits = std::clamp(merged.sdrOsdNits, 20, aml_sdr_osd_limit_nits(merged.maxLumNits));
 
     if (!aml_validate_display_profile(mode, merged, errStringId))
       return false;
@@ -907,7 +910,52 @@ bool aml_is_vs10_setting(const std::string& id)
          id == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10_DYNAMIC_L1 ||
          id == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10PLUS ||
          id == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRHLG ||
+         id == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRVIVID_PQ ||
+         id == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRVIVID_HLG ||
+         id == CSettings::SETTING_COREELEC_AMLOGIC_DV_HDR10PLUS_PEAK_BRIGHTNESS_SOURCE ||
          id == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_DV;
+}
+
+bool aml_is_dynamic_hdr_priority_setting(const std::string& id)
+{
+  return id == CSettings::SETTING_COREELEC_AMLOGIC_DV_DYNAMIC_PRIORITY_1 ||
+         id == CSettings::SETTING_COREELEC_AMLOGIC_DV_DYNAMIC_PRIORITY_2;
+}
+
+bool aml_set_dynamic_hdr_priority(const std::string& id, int value)
+{
+  constexpr auto firstId = CSettings::SETTING_COREELEC_AMLOGIC_DV_DYNAMIC_PRIORITY_1;
+  constexpr auto secondId = CSettings::SETTING_COREELEC_AMLOGIC_DV_DYNAMIC_PRIORITY_2;
+  if (!aml_is_dynamic_hdr_priority_setting(id) || value < 1 || value > 3)
+    return false;
+
+  const char* otherId = id == firstId ? secondId : firstId;
+  const auto s = settings();
+  std::lock_guard<std::recursive_mutex> lock(aml_settings_commit_mutex());
+  const auto priority = std::static_pointer_cast<CSettingInt>(s->GetSetting(id));
+  const auto other = std::static_pointer_cast<CSettingInt>(s->GetSetting(otherId));
+  if (!priority || !other)
+    return false;
+
+  const int previous = priority->GetValue();
+  if (previous == value)
+    return true;
+
+  auto* manager = s->GetSettingsManager();
+  manager->BeginTransaction();
+  bool changed = priority->SetValue(value);
+  if (changed && value == other->GetValue())
+  {
+    changed = other->SetValue(previous);
+    if (changed)
+      aml_bump_setting_field_version(otherId);
+    else
+      priority->SetValue(previous);
+  }
+  if (changed)
+    aml_bump_setting_field_version(id);
+  manager->EndTransaction();
+  return changed;
 }
 
 bool aml_is_serialized_setting(const std::string& id)
@@ -915,6 +963,7 @@ bool aml_is_serialized_setting(const std::string& id)
   return aml_is_display_profile_setting(id) ||
          aml_is_projector_setting(id) ||
          aml_is_vs10_setting(id) ||
+         aml_is_dynamic_hdr_priority_setting(id) ||
          id == CSettings::SETTING_COREELEC_AMLOGIC_DV_ENABLED ||
          id == CSettings::SETTING_COREELEC_AMLOGIC_DV_GUI_MODE ||
          id == CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE ||
@@ -1010,7 +1059,7 @@ bool aml_rpc_apply_display_profile_setting(const std::string& id,
                            : (mode == AmlDisplayProfileMode::HDR
                                   ? static_cast<int>(AML_HDMI_FMT_422_10BIT)
                                   : static_cast<int>(AML_HDMI_FMT_444_8BIT));
-    const int maxLumUpper = (mode == AmlDisplayProfileMode::SDR) ? 500 : 10000;
+    const int maxLumUpper = (mode == AmlDisplayProfileMode::SDR) ? AML_SDR_DISPLAY_PEAK_MAX_NITS : 10000;
     const double minLumUpper = (mode == AmlDisplayProfileMode::SDR) ? 0.50 : 1.00;
 
     bool parsedOk = false;
@@ -1037,9 +1086,9 @@ bool aml_rpc_apply_display_profile_setting(const std::string& id,
              id == CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_MAX_LUM ||
              id == CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_MAX_LUM)
     {
-      parsedOk = readInt(96, maxLumUpper, cfg.maxLumNits, def.maxLumNits);
+      parsedOk = readInt(AML_DISPLAY_PEAK_MIN_NITS, maxLumUpper, cfg.maxLumNits, def.maxLumNits);
       if (parsedOk && mode == AmlDisplayProfileMode::SDR)
-        cfg.sdrOsdNits = std::clamp(cfg.sdrOsdNits, 20, cfg.maxLumNits);
+        cfg.sdrOsdNits = std::clamp(cfg.sdrOsdNits, 20, aml_sdr_osd_limit_nits(cfg.maxLumNits));
     }
     else if (id == CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_DV_MIN_LUM ||
              id == CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_MIN_LUM ||
@@ -1058,7 +1107,7 @@ bool aml_rpc_apply_display_profile_setting(const std::string& id,
              id == CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_WP_Y)
       parsedOk = readNum(0.20, 0.45, cfg.wpY, def.wpY);
     else if (id == CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_SDR_OSD_NITS)
-      parsedOk = readInt(20, std::clamp(cfg.maxLumNits, 96, 500), cfg.sdrOsdNits, def.sdrOsdNits);
+      parsedOk = readInt(20, aml_sdr_osd_limit_nits(cfg.maxLumNits), cfg.sdrOsdNits, def.sdrOsdNits);
 
     if (!parsedOk || !aml_validate_display_profile(mode, cfg))
       return false;
@@ -2309,6 +2358,8 @@ static void sync_legacy_dv_mode(const std::shared_ptr<CSettings>& s)
 
 static bool repair_vs10_bypass_settings(int hlgMode, const std::shared_ptr<CSettings>& s)
 {
+  if (aml_dv_hdr_policy_supported())
+    return false;
   std::lock_guard<std::recursive_mutex> amlLock(aml_settings_commit_mutex());
   bool changed = false;
   if (display_supports_native_dv() &&
@@ -2595,7 +2646,9 @@ static void migrate_output_layout()
     else if (oldType == DV_TYPE_VS10_ONLY)
     {
       s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10, DOLBY_VISION_OUTPUT_MODE_SDR10);
-      s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10PLUS, DOLBY_VISION_OUTPUT_MODE_SDR10);
+      if (!s->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_UNIFIED_MIGRATED))
+        s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10PLUS,
+                  DOLBY_VISION_OUTPUT_MODE_SDR10);
       s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRHLG, DOLBY_VISION_OUTPUT_MODE_SDR10);
       s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_DV, DOLBY_VISION_OUTPUT_MODE_SDR10);
       for (const char* sdrKey : {CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR8,
@@ -2730,8 +2783,9 @@ void CDolbyVisionAML::ValidateOutputSettings()
   s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_GUI_MODE, guiMode);
   s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10,
             hdrPq ? DOLBY_VISION_OUTPUT_MODE_BYPASS : DOLBY_VISION_OUTPUT_MODE_SDR10);
-  s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10PLUS,
-            hdrPq ? DOLBY_VISION_OUTPUT_MODE_BYPASS : DOLBY_VISION_OUTPUT_MODE_SDR10);
+  if (!s->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_UNIFIED_MIGRATED))
+    s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10PLUS,
+              hdrPq ? DOLBY_VISION_OUTPUT_MODE_BYPASS : DOLBY_VISION_OUTPUT_MODE_SDR10);
   s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRHLG, hlgMode);
   s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_DV,
             dvCap ? DOLBY_VISION_OUTPUT_MODE_IPT
@@ -3007,7 +3061,8 @@ bool CDolbyVisionAML::Setup()
   settingsManager->RegisterSettingOptionsFiller("DolbyVisionVS10DV", vs10_dv_filler);
 
   migrate_gui_luminance_nits();
-  migrate_vs10_preferences();
+  if (!aml_dv_hdr_policy_supported())
+    migrate_vs10_preferences();
   migrate_display_profiles();
   migrate_output_layout();
   ValidateOutputSettings();
@@ -3046,11 +3101,14 @@ bool CDolbyVisionAML::Setup()
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10PLUS, false);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRHLG, false);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_DV, false);
-  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_DUAL_PRIORITY, true);
-  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_HDR10PLUS_CONVERT, true);
-  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_HDRVIVID_CONVERT, true);
-  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_HDR10PLUS_PREFER_CONVERT, true);
-  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_HDR10PLUS_PEAK_BRIGHTNESS_SOURCE, true);
+  const bool legacyDynamicHdr = !aml_dv_hdr_policy_supported();
+  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_DYNAMIC_PRIORITY_1, !legacyDynamicHdr);
+  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_DYNAMIC_PRIORITY_2, !legacyDynamicHdr);
+  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_DUAL_PRIORITY, legacyDynamicHdr);
+  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_HDR10PLUS_CONVERT, legacyDynamicHdr);
+  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_HDRVIVID_CONVERT, legacyDynamicHdr);
+  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_HDR10PLUS_PREFER_CONVERT, legacyDynamicHdr);
+  set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_HDR10PLUS_PEAK_BRIGHTNESS_SOURCE, legacyDynamicHdr);
   set_visible(CSettings::SETTING_VIDEOPLAYER_CONVERTDOVI, true);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_CMV40_APPEND, true);
   set_visible(CSettings::SETTING_COREELEC_AMLOGIC_DV_CMV40_AUTO_TRIGGER, true);
@@ -3117,7 +3175,13 @@ bool CDolbyVisionAML::Setup()
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST);
   settingSet.insert(CSettings::SETTING_SUBTITLES_DOLBYVISION_L5_SIGNAL_MODE);
-// settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_HDR10PLUS_PEAK_BRIGHTNESS_SOURCE);
+  settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRVIVID_PQ);
+  settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRVIVID_HLG);
+  settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_DYNAMIC_PRIORITY_1);
+  settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_DYNAMIC_PRIORITY_2);
+  settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_HDR10PLUS_PEAK_BRIGHTNESS_SOURCE);
+  settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR8);
+  settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR10);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_LIMITER);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_LUMINANCE);
   settingSet.insert(CSettings::SETTING_COREELEC_AMLOGIC_HDR10_MAX_CLL);
@@ -3189,6 +3253,7 @@ void ProcessPendingSettingEvents(void*)
   bool needReconcile = false;
   bool forceReapply = false;
   bool needPushL1 = false;
+  bool needHdrPolicy = false;
   bool needSyncVsvdb = false;
   bool needStdDirty = false;
 
@@ -3204,6 +3269,12 @@ void ProcessPendingSettingEvents(void*)
       needSyncVsvdb = true;
       continue;
     }
+
+    if (aml_is_vs10_setting(id) || aml_is_dynamic_hdr_priority_setting(id) ||
+        id == CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE ||
+        id == CSettings::SETTING_COREELEC_AMLOGIC_DV_ENABLED ||
+        id == CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR)
+      needHdrPolicy = true;
 
     if (id == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10_DYNAMIC_L1)
     {
@@ -3414,6 +3485,8 @@ void ProcessPendingSettingEvents(void*)
     }
   }
 
+  if (needHdrPolicy)
+    aml_dv_refresh_hdr_policy();
   if (needStdDirty)
     MarkInstanceStdOutputDirty();
   if (needPushL1)

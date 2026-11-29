@@ -4985,7 +4985,7 @@
           <default>100</default>
           <constraints>
             <minimum>96</minimum>
-            <maximum>500</maximum>
+            <maximum>4000</maximum>
           </constraints>
           <control type="edit" format="integer" />
         </setting>
@@ -5135,7 +5135,7 @@
           <control type="button" format="action" />
         </setting>
 
-        <setting id="coreelec.amlogic.dolbyvision.vs10.sdr8" type="integer" label="60051" help="60052">
+        <setting id="coreelec.amlogic.dolbyvision.vs10.sdr8" type="integer" label="69534" help="60052">
           <requirement>HAVE_AMCODEC</requirement>
           <visible>false</visible>
           <level>2</level>
@@ -5148,7 +5148,7 @@
           </constraints>
           <control type="list" format="string" />
         </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vs10.sdr10" type="integer" label="60053" help="60054">
+        <setting id="coreelec.amlogic.dolbyvision.vs10.sdr10" type="integer" label="69535" help="60054">
           <requirement>HAVE_AMCODEC</requirement>
           <visible>false</visible>
           <level>2</level>
@@ -5161,7 +5161,7 @@
           </constraints>
           <control type="list" format="string" />
         </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vs10.hdr10" type="integer" label="60055" help="60056">
+        <setting id="coreelec.amlogic.dolbyvision.vs10.hdr10" type="integer" label="69536" help="60056">
           <requirement>HAVE_AMCODEC</requirement>
           <visible>false</visible>
           <level>2</level>
@@ -5171,14 +5171,14 @@
           </constraints>
           <control type="list" format="string" />
         </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vs10.hdr10.dynamicl1" type="boolean" label="69476" help="69477">
+        <setting id="coreelec.amlogic.dolbyvision.vs10.hdr10.dynamicl1" type="boolean" label="69548" help="69477">
           <requirement>HAVE_AMCODEC</requirement>
           <visible>false</visible>
           <level>2</level>
           <default>false</default>
           <control type="toggle" />
         </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vs10.hdr10plus" type="integer" label="60057" help="60058">
+        <setting id="coreelec.amlogic.dolbyvision.vs10.hdr10plus" type="integer" label="69539" help="69549">
           <requirement>HAVE_AMCODEC</requirement>
           <visible>false</visible>
           <level>2</level>
@@ -5188,7 +5188,49 @@
           </constraints>
           <control type="list" format="string" />
         </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vs10.hdrhlg" type="integer" label="60059" help="60060">
+        <setting id="coreelec.amlogic.dolbyvision.vs10.hdrvivid.pq" type="integer" label="69540" help="69549">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>5</default>
+          <constraints>
+            <options>
+              <option label="69545">0</option>
+              <option label="69545">1</option>
+              <option label="69544">2</option>
+              <option label="69543">3</option>
+              <option label="69543">4</option>
+              <option label="69542">5</option>
+              <option label="69546">7</option>
+            </options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.vs10.hdrvivid.hlg" type="integer" label="69541" help="69549">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>5</default>
+          <constraints>
+            <options>
+              <option label="69545">0</option>
+              <option label="69545">1</option>
+              <option label="69544">2</option>
+              <option label="69543">3</option>
+              <option label="69543">4</option>
+              <option label="69542">5</option>
+              <option label="69547">7</option>
+            </options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.vs10.unified.migrated" type="boolean">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>4</level>
+          <default>false</default>
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.vs10.hdrhlg" type="integer" label="69537" help="60060">
           <requirement>HAVE_AMCODEC</requirement>
           <visible>false</visible>
           <level>2</level>
@@ -5201,7 +5243,7 @@
           </constraints>
           <control type="list" format="string" />
         </setting>
-        <setting id="coreelec.amlogic.dolbyvision.vs10.dv" type="integer" label="60061" help="60062">
+        <setting id="coreelec.amlogic.dolbyvision.vs10.dv" type="integer" label="69538" help="60062">
           <requirement>HAVE_AMCODEC</requirement>
           <visible>false</visible>
           <level>2</level>
@@ -5252,6 +5294,44 @@
             <maximum>4000</maximum>
           </constraints>
           <control type="slider" format="integer" />
+        </setting>
+      </group>
+
+      <!-- Dynamic HDR Priority -->
+      <group id="6" label="69517">
+        <setting id="coreelec.amlogic.dolbyvision.dynamic.priority1" type="integer" label="69518" help="69520">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>1</default>
+          <dependencies>
+            <dependency type="enable" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+          </dependencies>
+          <constraints>
+            <options>
+              <option label="69531">1</option>
+              <option label="69530">2</option>
+              <option label="69512">3</option>
+            </options>
+          </constraints>
+          <control type="list" format="string" />
+        </setting>
+        <setting id="coreelec.amlogic.dolbyvision.dynamic.priority2" type="integer" label="69519" help="69520">
+          <requirement>HAVE_AMCODEC</requirement>
+          <visible>false</visible>
+          <level>2</level>
+          <default>2</default>
+          <dependencies>
+            <dependency type="enable" setting="coreelec.amlogic.dolbyvision.enabled" operator="is">true</dependency>
+          </dependencies>
+          <constraints>
+            <options>
+              <option label="69531">1</option>
+              <option label="69530">2</option>
+              <option label="69512">3</option>
+            </options>
+          </constraints>
+          <control type="list" format="string" />
         </setting>
       </group>
 
@@ -5356,14 +5436,16 @@
           </dependencies>
           <constraints>
             <options>
-              <option label="60322">0</option> <!-- None (off) -->
-              <option label="60323">1</option> <!-- No L2 -->
-              <option label="60324">2</option> <!-- Always -->
-              <option label="60325">3</option> <!-- Auto -->
-              <option label="60337">4</option> <!-- Auto 2 -->
+              <option label="60322" label2="69550">0</option> <!-- None (off) -->
+              <option label="60323" label2="69551">1</option> <!-- No L2 -->
+              <option label="60324" label2="69552">2</option> <!-- Always -->
+              <option label="60325" label2="69553">3</option> <!-- Auto -->
+              <option label="60337" label2="69554">4</option> <!-- Auto 2 -->
             </options>
           </constraints>
-          <control type="list" format="string" />
+          <control type="list" format="string">
+            <details>true</details>
+          </control>
         </setting>
         <setting id="coreelec.amlogic.dolbyvision.cmv40.auto.trigger" type="integer" label="60330" help="60331" parent="coreelec.amlogic.dolbyvision.cmv40.append">
           <requirement>HAVE_AMCODEC</requirement>

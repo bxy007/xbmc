@@ -1250,7 +1250,7 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
 
   int videoStreamPref = m_processInfo->GetVideoSettings().m_VideoStream;
   int preferredVideoId = m_pDemuxer ? m_pDemuxer->GetPreferredVideoStream() : -1;
-  if (preferredVideoId >= 0)
+  if (videoStreamPref < 0 && preferredVideoId >= 0)
   {
     for (const auto& s : m_SelectionStreams.Get(STREAM_VIDEO))
     {
@@ -2680,7 +2680,8 @@ void CVideoPlayer::ProcessPacket(CDemuxStream* pStream, DemuxPacket* pPacket)
     ProcessRadioRDSData(pStream, pPacket);
   else if (CheckIsCurrent(m_CurrentAudioID3, pStream, pPacket))
     ProcessAudioID3Data(pStream, pPacket);
-  else if (pPacket->isELPackage)
+  else if (pPacket->isELPackage && pPacket->demuxerId == m_CurrentVideo.demuxerId &&
+           pPacket->m_doviBaseStreamId == m_CurrentVideo.id)
   {
     LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGVIDEO, 1000, "packet from enhancement layer: size:{:d} dts:{:.3f} pts:{:.3f} dur:{:.3f}ms",
       pPacket->iSize, pPacket->dts/DVD_TIME_BASE, pPacket->pts/DVD_TIME_BASE, pPacket->duration/1000.0);

@@ -566,6 +566,16 @@ public:
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10_DYNAMIC_L1 =
       "coreelec.amlogic.dolbyvision.vs10.hdr10.dynamicl1";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10PLUS = "coreelec.amlogic.dolbyvision.vs10.hdr10plus";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VS10_HDRVIVID_PQ =
+      "coreelec.amlogic.dolbyvision.vs10.hdrvivid.pq";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VS10_HDRVIVID_HLG =
+      "coreelec.amlogic.dolbyvision.vs10.hdrvivid.hlg";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DYNAMIC_PRIORITY_1 =
+      "coreelec.amlogic.dolbyvision.dynamic.priority1";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_DYNAMIC_PRIORITY_2 =
+      "coreelec.amlogic.dolbyvision.dynamic.priority2";
+  static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VS10_UNIFIED_MIGRATED =
+      "coreelec.amlogic.dolbyvision.vs10.unified.migrated";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VS10_HDRHLG = "coreelec.amlogic.dolbyvision.vs10.hdrhlg";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VS10_DV = "coreelec.amlogic.dolbyvision.vs10.dv";
   static constexpr auto SETTING_COREELEC_AMLOGIC_DV_VS10_PREFERENCES_MIGRATED =
@@ -680,6 +690,7 @@ public:
   // implementations of CSettingsBase
   bool Load() override;
   bool Save() override;
+  bool SaveForProfileGeneration(uint64_t loadGeneration);
 
   /*!
    \brief Loads setting values from the given (XML) file.

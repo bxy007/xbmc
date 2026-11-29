@@ -51,6 +51,7 @@
 #define SETTING_XML_ATTR_ID "id"
 #define SETTING_XML_ATTR_REFERENCE "ref"
 #define SETTING_XML_ATTR_LABEL "label"
+#define SETTING_XML_ATTR_LABEL2 "label2"
 #define SETTING_XML_ATTR_HELP "help"
 #define SETTING_XML_ATTR_TYPE "type"
 #define SETTING_XML_ATTR_PARENT "parent"
@@ -110,6 +111,7 @@ struct TranslatableIntegerSettingOption
   }
 
   int label = 0;
+  int label2 = 0;
   int value = 0;
   std::string addonId; // Leaved empty for Kodi labels
 };

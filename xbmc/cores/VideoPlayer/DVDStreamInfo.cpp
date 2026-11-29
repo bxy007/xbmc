@@ -63,6 +63,7 @@ void CDVDStreamInfo::Clear()
   forced_aspect = false;
   bitsperpixel = 0;
   hdrType = StreamHdrType::HDR_TYPE_NONE;
+  dynamicHdrFormats = 0;
   colorSpace = AVCOL_SPC_UNSPECIFIED;
   colorRange = AVCOL_RANGE_UNSPECIFIED;
   colorPrimaries = AVCOL_PRI_UNSPECIFIED;
@@ -72,6 +73,7 @@ void CDVDStreamInfo::Clear()
   contentLightMetadata = nullptr;
   stereo_mode.clear();
   dovi = {};
+  is_dual_track = false;
 
   channels   = 0;
   samplerate = 0;
@@ -160,7 +162,8 @@ bool CDVDStreamInfo::Equal(const CDVDStreamInfo& right, int compare) const {
   else if (contentLightMetadata || right.contentLightMetadata)
     return false;
 
-  if (0 != std::memcmp(&dovi, &right.dovi, sizeof(AVDOVIDecoderConfigurationRecord)))
+  if (is_dual_track != right.is_dual_track ||
+      0 != std::memcmp(&dovi, &right.dovi, sizeof(AVDOVIDecoderConfigurationRecord)))
     return false;
 
   // AUDIO
@@ -240,6 +243,7 @@ void CDVDStreamInfo::Assign(const CDVDStreamInfo& right, bool withextradata)
   vfr = right.vfr;
   codecOptions = right.codecOptions;
   hdrType = right.hdrType;
+  dynamicHdrFormats = right.dynamicHdrFormats;
   colorSpace = right.colorSpace;
   colorRange = right.colorRange;
   colorPrimaries = right.colorPrimaries;
@@ -320,6 +324,7 @@ void CDVDStreamInfo::Assign(const CDemuxStream& right, bool withextradata)
     bitdepth = stream->bitDepth;
     pixelFormat = stream->pixelFormat;
     hdrType = stream->hdr_type;
+    dynamicHdrFormats = stream->dynamicHdrFormats;
     colorSpace = stream->colorSpace;
     colorRange = stream->colorRange;
     colorPrimaries = stream->colorPrimaries;

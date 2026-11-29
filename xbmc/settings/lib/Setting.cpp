@@ -974,6 +974,7 @@ bool CSettingInt::Deserialize(const TiXmlNode *node, bool update /* = false */)
                   TIXML_SUCCESS &&
               entry.label > 0)
           {
+            optionElement->QueryIntAttribute(SETTING_XML_ATTR_LABEL2, &entry.label2);
             entry.value = strtol(optionElement->FirstChild()->Value(), nullptr, 10);
             m_translatableOptions.push_back(entry);
           }

@@ -46,8 +46,12 @@
 #include "utils/XTimeUtils.h"
 #include "utils/log.h"
 #include "cores/DataCacheCore.h"
+#include "aom_integer.h"
+#include "obu_util.h"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -127,8 +131,32 @@ bool AttachmentIsFont(const AVDictionaryEntry* dict)
 
 constexpr uint8_t HEVC_NAL_SEI_PREFIX_TYPE = 39;
 constexpr uint8_t HEVC_NAL_UNSPEC62_TYPE = 62;
-constexpr unsigned int HEVC_HDR_PROBE_MAX_PACKETS = 64;
-constexpr unsigned int HEVC_HDR_PROBE_MAX_VIDEO_PACKETS = 32;
+constexpr unsigned int HDR_PROBE_MAX_PACKETS = 64;
+constexpr unsigned int HDR_PROBE_MAX_VIDEO_PACKETS = 32;
+
+const AVDOVIDecoderConfigurationRecord* DolbyVisionConfiguration(const AVStream& stream)
+{
+  const auto* sideData = av_packet_side_data_get(stream.codecpar->coded_side_data,
+                                                stream.codecpar->nb_coded_side_data,
+                                                AV_PKT_DATA_DOVI_CONF);
+  if (!sideData || sideData->size < sizeof(AVDOVIDecoderConfigurationRecord))
+    return nullptr;
+  return reinterpret_cast<const AVDOVIDecoderConfigurationRecord*>(sideData->data);
+}
+
+StreamHdrType DynamicStreamHdrType(uint8_t formats,
+                                  AVColorTransferCharacteristic transfer,
+                                  StreamHdrType base)
+{
+  if (formats & STREAM_DYN_HDR_DOVI)
+    return StreamHdrType::HDR_TYPE_DOLBYVISION;
+  if ((formats & STREAM_DYN_HDR_HDR10PLUS) && transfer == AVCOL_TRC_SMPTE2084)
+    return StreamHdrType::HDR_TYPE_HDR10PLUS;
+  if ((formats & STREAM_DYN_HDR_VIVID) &&
+      (transfer == AVCOL_TRC_SMPTE2084 || transfer == AVCOL_TRC_ARIB_STD_B67))
+    return StreamHdrType::HDR_TYPE_HDR_VIVID;
+  return base;
+}
 
 bool IsHvccExtradata(const uint8_t* data, size_t size, uint8_t& nalLengthSize)
 {
@@ -138,61 +166,127 @@ bool IsHvccExtradata(const uint8_t* data, size_t size, uint8_t& nalLengthSize)
   return nalLengthSize >= 1 && nalLengthSize <= 4;
 }
 
+uint8_t InspectT35HdrFormats(const uint8_t* data, size_t size)
+{
+  if (size >= 8 && data[0] == 0xb5 && AV_RB16(data + 1) == 0x003c &&
+      AV_RB16(data + 3) == 0x0001 && data[5] == 4 && data[6] <= 1)
+    return STREAM_DYN_HDR_HDR10PLUS;
+  if (size >= 12 && data[0] == 0x26 && AV_RB16(data + 1) == 0x0004 &&
+      (AV_RB16(data + 3) == 0x0005 || AV_RB16(data + 3) == 0x0006) &&
+      data[5] >= 1 && data[5] <= 7)
+    return STREAM_DYN_HDR_VIVID;
+  return 0;
+}
+
+uint8_t InspectAv1PacketHdrFormats(const uint8_t* data, size_t size)
+{
+  uint8_t formats = 0;
+  while (size > 0)
+  {
+    ObuHeader header{};
+    size_t payloadSize;
+    size_t headerSize;
+    if (aom_read_obu_header_and_size(data, size, 0, &header, &payloadSize, &headerSize) !=
+            AOM_CODEC_OK ||
+        headerSize == 0 || headerSize > size || payloadSize > size - headerSize)
+      break;
+
+    if (header.type == OBU_METADATA)
+    {
+      const uint8_t* payload = data + headerSize;
+      uint64_t type;
+      size_t typeSize;
+      if (aom_uleb_decode(payload, payloadSize, &type, &typeSize) == 0 &&
+          type == OBU_METADATA_TYPE_ITUT_T35 && typeSize <= payloadSize)
+      {
+        payload += typeSize;
+        const size_t sizeT35 = payloadSize - typeSize;
+        formats |= InspectT35HdrFormats(payload, sizeT35);
+        if (sizeT35 >= 34 && payload[0] == 0xb5 &&
+            AV_RB16(payload + 1) == 0x003b && AV_RB16(payload + 3) == 0 &&
+            AV_RB16(payload + 5) == 0x0800)
+          formats |= STREAM_DYN_HDR_DOVI;
+      }
+    }
+
+    const size_t obuSize = headerSize + payloadSize;
+    data += obuSize;
+    size -= obuSize;
+  }
+  return formats;
+}
+
 struct HevcPacketHdrProbeResult
 {
-  bool hasDoviRpu{false};
-  bool hasHdr10Plus{false};
-  bool hasHdrVivid{false};
+  uint8_t formats{0};
   bool hasHlgAtc{false};
   std::optional<MasteringDisplayColourVolume> mdcv;
   std::optional<ContentLightLevel> cll;
 };
 
-HevcPacketHdrProbeResult InspectHvccPacketHdrMetadata(const uint8_t* data,
-                                                      size_t size,
-                                                      uint8_t nalLengthSize)
+HevcPacketHdrProbeResult InspectHevcPacketHdrMetadata(const uint8_t* data,
+                                                     size_t size,
+                                                     uint8_t nalLengthSize)
 {
   HevcPacketHdrProbeResult result;
-  if (!data || size == 0 || nalLengthSize < 1 || nalLengthSize > 4)
-    return result;
-
   std::vector<uint8_t> seiBuf;
   std::vector<CHevcSei> seiMessages;
-  const uint8_t* p = data;
-  const uint8_t* const end = data + size;
-
-  while (static_cast<size_t>(end - p) > nalLengthSize)
+  const auto inspectNal = [&](const uint8_t* nal, size_t len)
   {
-    uint32_t nalSize = 0;
-    for (uint8_t i = 0; i < nalLengthSize; ++i)
-      nalSize = (nalSize << 8) | p[i];
-    p += nalLengthSize;
+    if (len < 3 || (nal[0] & 0x80) || (nal[1] & 7) == 0)
+      return;
 
-    if (nalSize == 0 || nalSize > static_cast<size_t>(end - p))
-      break;
-
-    const uint8_t nalType = (p[0] >> 1) & 0x3f;
+    const uint8_t nalType = (nal[0] >> 1) & 0x3f;
     if (nalType == HEVC_NAL_UNSPEC62_TYPE)
+      result.formats |= STREAM_DYN_HDR_DOVI;
+    else if (nalType == HEVC_NAL_SEI_PREFIX_TYPE)
     {
-      result.hasDoviRpu = true;
-    }
-    else if (nalType == HEVC_NAL_SEI_PREFIX_TYPE && nalSize > 2)
-    {
-      const auto meta = CHevcSei::ExtractMetadata(p, nalSize, seiBuf, seiMessages);
-      if (meta.hdr10Plus)
-        result.hasHdr10Plus = true;
-      if (meta.hdrVivid)
-        result.hasHdrVivid = true;
-      if (meta.alternativeTransferCharacteristics &&
-          *meta.alternativeTransferCharacteristics == AVCOL_TRC_ARIB_STD_B67)
-        result.hasHlgAtc = true;
+      const auto meta = CHevcSei::ExtractMetadata(nal, len, seiBuf, seiMessages);
+      for (const auto& sei : seiMessages)
+      {
+        if (sei.m_payloadType == 4 && sei.m_payloadOffset <= seiBuf.size() &&
+            sei.m_payloadSize <= seiBuf.size() - sei.m_payloadOffset)
+          result.formats |=
+              InspectT35HdrFormats(seiBuf.data() + sei.m_payloadOffset, sei.m_payloadSize);
+      }
+      result.hasHlgAtc |= meta.alternativeTransferCharacteristics == AVCOL_TRC_ARIB_STD_B67;
       if (!result.mdcv && meta.masteringDisplayColourVolume)
         result.mdcv = meta.masteringDisplayColourVolume;
       if (!result.cll && meta.contentLightLevel)
         result.cll = meta.contentLightLevel;
     }
+  };
 
-    p += nalSize;
+  const uint8_t* const end = data + size;
+  if (nalLengthSize)
+  {
+    while (static_cast<size_t>(end - data) > nalLengthSize)
+    {
+      uint32_t nalSize = 0;
+      for (uint8_t i = 0; i < nalLengthSize; ++i)
+        nalSize = (nalSize << 8) | data[i];
+      data += nalLengthSize;
+      if (nalSize == 0 || nalSize > static_cast<size_t>(end - data))
+        break;
+      inspectNal(data, nalSize);
+      data += nalSize;
+    }
+  }
+  else
+  {
+    constexpr std::array<uint8_t, 3> startCode{0, 0, 1};
+    const auto findStart = [end, &startCode](const uint8_t* begin) {
+      return std::search(begin, end, startCode.begin(), startCode.end());
+    };
+    for (const uint8_t* start = findStart(data); start != end;)
+    {
+      const uint8_t* nal = start + startCode.size();
+      start = findStart(nal);
+      const uint8_t* nalEnd = start;
+      while (nalEnd > nal && nalEnd[-1] == 0)
+        --nalEnd;
+      inspectNal(nal, nalEnd - nal);
+    }
   }
 
   return result;
@@ -475,7 +569,6 @@ CDVDDemuxFFmpeg::CDVDDemuxFFmpeg() : CDVDDemux()
   m_streaminfo = true; /* set to true if we want to look for streams before playback */
   m_checkTransportStream = false;
   m_dtsAtDisplayTime = DVD_NOPTS_VALUE;
-  m_dv_dual_stream = false;
 }
 
 CDVDDemuxFFmpeg::~CDVDDemuxFFmpeg()
@@ -920,12 +1013,7 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
         }
       }
     }
-    CreateStreams(nProgram);
-    if (!fileinfo && m_streaminfo && !m_checkTransportStream && !m_pSSIF &&
-        (!m_pInput || !m_pInput->IsRealtime()))
-    {
-      ProbeInitialHevcHdrMetadata();
-    }
+    CreateStreams(nProgram, !fileinfo && m_streaminfo && !m_pInput->IsRealtime());
   }
 
   m_newProgram = m_program;
@@ -970,7 +1058,6 @@ void CDVDDemuxFFmpeg::Dispose()
   m_ioContext = nullptr;
   m_pFormatContext = nullptr;
   m_speed = DVD_PLAYSPEED_NORMAL;
-  m_dv_dual_stream = false;
 
   DisposeStreams();
   m_pipInputSpans.clear();
@@ -1470,7 +1557,7 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
                          0);
 
           // update streams
-          CreateStreams(m_program);
+          CreateStreams(m_program, m_streaminfo && !m_pInput->IsRealtime());
 
           pPacket = CDVDDemuxUtils::AllocateDemuxPacket(0);
           pPacket->iStreamId = DMX_SPECIALID_STREAMCHANGE;
@@ -1618,12 +1705,17 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
         pPacket->recoveryPoint = m_seekToKeyFrame;
       m_seekToKeyFrame = false;
 
-      if (m_pFormatContext->streams[pPacket->iStreamId]->codecpar &&
-          m_pFormatContext->streams[pPacket->iStreamId]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
+      if (stream && m_dv_feed_enhancement && !pPacket->m_blurayPipClip)
       {
-        pPacket->isDualStream = m_dv_dual_stream;
-        pPacket->isELPackage = stream && m_dv_dual_stream && !pPacket->m_blurayPipClip &&
-                               stream->uniqueId != m_dv_bl_stream_idx;
+        const auto base = m_dv_base_for_enhancement.find(stream->uniqueId);
+        if (base != m_dv_base_for_enhancement.end())
+        {
+          pPacket->isDualStream = true;
+          pPacket->isELPackage = true;
+          pPacket->m_doviBaseStreamId = base->second;
+        }
+        else
+          pPacket->isDualStream = FindDolbyVisionEnhancementLayer(stream->uniqueId) >= 0;
       }
     }
     if (stream && m_pSSIF)
@@ -1871,15 +1963,21 @@ std::vector<CDemuxStream*> CDVDDemuxFFmpeg::GetStreams() const
   std::vector<CDemuxStream*> streams;
 
   streams.reserve(m_streams.size());
-  for (auto& iter : m_streams)
-    streams.push_back(iter.second);
+  for (const auto& [id, stream] : m_streams)
+  {
+    if (m_dv_base_for_enhancement.find(id) == m_dv_base_for_enhancement.end())
+      streams.push_back(stream);
+  }
 
   return streams;
 }
 
 int CDVDDemuxFFmpeg::GetNrOfStreams() const
 {
-  return static_cast<int>(m_streams.size());
+  return static_cast<int>(std::count_if(
+      m_streams.begin(), m_streams.end(), [this](const auto& item) {
+        return m_dv_base_for_enhancement.find(item.first) == m_dv_base_for_enhancement.end();
+      }));
 }
 
 int CDVDDemuxFFmpeg::GetPrograms(std::vector<ProgramInfo>& programs)
@@ -1958,11 +2056,9 @@ double CDVDDemuxFFmpeg::SelectAspect(AVStream* st, bool& forced) const {
   return 0.0;
 }
 
-void CDVDDemuxFFmpeg::CreateStreams(unsigned int program)
+void CDVDDemuxFFmpeg::CreateStreams(unsigned int program, bool probeDynamicHdr)
 {
   DisposeStreams();
-  m_dv_dual_stream = false;
-  m_dv_bl_stream_idx = -1;
 
   // add the ffmpeg streams to our own stream map
   if (m_pFormatContext->nb_programs)
@@ -1990,15 +2086,15 @@ void CDVDDemuxFFmpeg::CreateStreams(unsigned int program)
     }
     if (m_program != UINT_MAX)
     {
-      m_pFormatContext->programs[m_program]->discard = AVDISCARD_NONE;
+      auto* selected = m_pFormatContext->programs[m_program];
+      selected->discard = AVDISCARD_NONE;
+      for (unsigned int i = 0; i < selected->nb_stream_indexes; ++i)
+        m_pFormatContext->streams[selected->stream_index[i]]->discard = AVDISCARD_NONE;
+      FindDolbyVisionLayers();
 
       // add streams from selected program
-      for (unsigned int i = 0; i < m_pFormatContext->programs[m_program]->nb_stream_indexes; i++)
-      {
-        int streamIdx = m_pFormatContext->programs[m_program]->stream_index[i];
-        m_pFormatContext->streams[streamIdx]->discard = AVDISCARD_NONE;
-        AddStream(streamIdx);
-      }
+      for (unsigned int i = 0; i < selected->nb_stream_indexes; ++i)
+        AddStream(selected->stream_index[i]);
 
       // discard all unneeded streams
       for (unsigned int i = 0; i < m_pFormatContext->nb_streams; i++)
@@ -2015,10 +2111,13 @@ void CDVDDemuxFFmpeg::CreateStreams(unsigned int program)
   // if there were no programs or they were all empty, add all streams
   if (m_program == UINT_MAX)
   {
+    FindDolbyVisionLayers();
     for (unsigned int i = 0; i < m_pFormatContext->nb_streams; i++)
       AddStream(i);
   }
 
+  if (probeDynamicHdr && !m_pSSIF)
+    ProbeInitialHdrMetadata();
   ComputePreferredVideoStream();
 }
 
@@ -2026,54 +2125,62 @@ void CDVDDemuxFFmpeg::ComputePreferredVideoStream()
 {
   m_dv_preferred_video_stream = -1;
 
-  if (m_dv_dual_stream || !aml_dolby_vision_enabled())
+  if (!aml_dolby_vision_enabled())
     return;
 
   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
-  const bool hdr10PlusPrio =
-      settings && settings->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DUAL_PRIORITY) == 1;
-  const bool convertEnabled =
-      settings && settings->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_HDR10PLUS_CONVERT);
-  const bool preferConvert = convertEnabled && settings &&
-      settings->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_HDR10PLUS_PREFER_CONVERT);
-  const bool preferHdr10Plus = hdr10PlusPrio || preferConvert;
+  if (!settings)
+    return;
 
-  auto matchesPreferred = [&](AVStream* st) -> bool {
-    const bool isDovi = DetermineHdrType(st) == StreamHdrType::HDR_TYPE_DOLBYVISION;
-    if (!preferHdr10Plus)
-      return isDovi;
-    if (!isDovi)
-      return true;
-    const auto* dovi = av_packet_side_data_get(st->codecpar->coded_side_data,
-                                               st->codecpar->nb_coded_side_data,
-                                               AV_PKT_DATA_DOVI_CONF);
-    return dovi && dovi->size &&
-           reinterpret_cast<const AVDOVIDecoderConfigurationRecord*>(dovi->data)
-               ->dv_bl_signal_compatibility_id > 0;
+  const int first = settings->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DYNAMIC_PRIORITY_1);
+  const int second = settings->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DYNAMIC_PRIORITY_2);
+  if (first < 1 || first > 3 || second < 1 || second > 3 || first == second)
+    return;
+  const std::array<int, 3> priorities{first, second, 6 - first - second};
+  const auto rank = [&priorities](uint8_t formats) {
+    for (size_t i = 0; i < priorities.size(); ++i)
+    {
+      if (formats & (1U << (priorities[i] - 1)))
+        return i;
+    }
+    return priorities.size();
   };
 
+#ifdef HAVE_LIBBLURAY
+  const auto bluray = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInput);
+#endif
   int videoStreams = 0;
-  int firstMatch = -1;
-  for (unsigned int i = 0; i < m_pFormatContext->nb_streams; ++i)
+  int preferred = -1;
+  size_t bestRank = priorities.size();
+  bool bestDefault = false;
+  for (const auto& [index, stream] : m_streams)
   {
-    AVStream* st = m_pFormatContext->streams[i];
-    if (!st || st->discard == AVDISCARD_ALL ||
-        st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
-        (st->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0)
+    if (stream->type != STREAM_VIDEO || stream->disabled ||
+        m_dv_base_for_enhancement.find(index) != m_dv_base_for_enhancement.end())
       continue;
+
+    const AVStream* avStream = m_pFormatContext->streams[index];
+    if (avStream->disposition & AV_DISPOSITION_ATTACHED_PIC)
+      continue;
+#ifdef HAVE_LIBBLURAY
+    if (bluray && bluray->IsSecondaryVideo(avStream->id))
+      continue;
+#endif
 
     ++videoStreams;
-    if (!matchesPreferred(st))
-      continue;
-    if (firstMatch < 0)
-      firstMatch = static_cast<int>(i);
-    if ((st->disposition & AV_DISPOSITION_DEFAULT) != 0)
-      return;
+    const size_t trackRank = rank(static_cast<const CDemuxStreamVideo*>(stream)->dynamicHdrFormats);
+    const bool isDefault = (avStream->disposition & AV_DISPOSITION_DEFAULT) != 0;
+    if (trackRank < bestRank || (trackRank == bestRank && !bestDefault && isDefault))
+    {
+      preferred = index;
+      bestRank = trackRank;
+      bestDefault = isDefault;
+    }
   }
 
-  if (videoStreams >= 2 && firstMatch >= 0)
+  if (videoStreams >= 2 && bestRank < priorities.size())
   {
-    m_dv_preferred_video_stream = firstMatch;
+    m_dv_preferred_video_stream = preferred;
     logM(LOGDEBUG, "preferring video stream {} for the configured HDR format",
          m_dv_preferred_video_stream);
   }
@@ -2085,42 +2192,19 @@ void CDVDDemuxFFmpeg::DisposeStreams()
   for(it = m_streams.begin(); it != m_streams.end(); ++it)
     delete it->second;
   m_streams.clear();
+  m_dv_base_for_enhancement.clear();
+  m_dv_preferred_video_stream = -1;
   m_parsers.clear();
   m_seamStreamState.clear();
-}
-
-int CDVDDemuxFFmpeg::FirstVideoStreamIndex() const
-{
-  if (!m_pFormatContext)
-    return -1;
-  auto accept = [this](unsigned int idx) {
-    const AVStream* st = m_pFormatContext->streams[idx];
-    return st && st->discard != AVDISCARD_ALL && st->codecpar &&
-           st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
-           st->codecpar->codec_tag != MKTAG('f', 'd', 's', 'c') &&
-           (st->disposition & AV_DISPOSITION_ATTACHED_PIC) == 0;
-  };
-  if (m_program != UINT_MAX && m_program < m_pFormatContext->nb_programs)
-  {
-    const AVProgram* prog = m_pFormatContext->programs[m_program];
-    int best = -1;
-    for (unsigned int i = 0; i < prog->nb_stream_indexes; i++)
-    {
-      const unsigned int idx = prog->stream_index[i];
-      if (accept(idx) && (best < 0 || static_cast<int>(idx) < best))
-        best = static_cast<int>(idx);
-    }
-    return best;
-  }
-  for (unsigned int i = 0; i < m_pFormatContext->nb_streams; i++)
-    if (accept(i))
-      return static_cast<int>(i);
-  return -1;
 }
 
 CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
 {
   AVStream* pStream = m_pFormatContext->streams[streamIdx];
+  const auto base = m_dv_base_for_enhancement.find(streamIdx);
+  if (base != m_dv_base_for_enhancement.end() &&
+      (!m_dv_feed_enhancement || base->second < 0))
+    return nullptr;
   if (pStream && pStream->discard != AVDISCARD_ALL)
   {
     // Video (mp4) from GoPro cameras can have a 'meta' track used for a file repair containing
@@ -2377,6 +2461,26 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
         st->colorTransferCharacteristic = pStream->codecpar->color_trc;
         st->colorRange = pStream->codecpar->color_range;
         st->hdr_type = DetermineHdrType(pStream);
+        if (st->hdr_type == StreamHdrType::HDR_TYPE_DOLBYVISION)
+          st->dynamicHdrFormats |= STREAM_DYN_HDR_DOVI;
+        if (av_packet_side_data_get(pStream->codecpar->coded_side_data,
+                                    pStream->codecpar->nb_coded_side_data,
+                                    AV_PKT_DATA_DYNAMIC_HDR10_PLUS))
+          st->dynamicHdrFormats |= STREAM_DYN_HDR_HDR10PLUS;
+#ifdef HAVE_LIBBLURAY
+        if (const auto bluray = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInput))
+        {
+          bool hasDolbyVision;
+          bool hasHdr10Plus;
+          bluray->GetDiscStreamHdrMetadata(pStream->id, hasDolbyVision, hasHdr10Plus);
+          if (hasDolbyVision)
+            st->dynamicHdrFormats |= STREAM_DYN_HDR_DOVI;
+          if (hasHdr10Plus)
+            st->dynamicHdrFormats |= STREAM_DYN_HDR_HDR10PLUS;
+        }
+#endif
+        st->hdr_type = DynamicStreamHdrType(st->dynamicHdrFormats,
+                                            st->colorTransferCharacteristic, st->hdr_type);
 
         if (st->hdr_type == StreamHdrType::HDR_TYPE_NONE)
         {
@@ -2391,7 +2495,8 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
           if (st->colorRange == AVCOL_RANGE_UNSPECIFIED)
             st->colorRange = AVCOL_RANGE_MPEG;
         }
-        else if (st->hdr_type == StreamHdrType::HDR_TYPE_HDR10 ||
+        else if (st->hdr_type == StreamHdrType::HDR_TYPE_HDR10PLUS ||
+                 st->hdr_type == StreamHdrType::HDR_TYPE_HDR10 ||
                  st->hdr_type == StreamHdrType::HDR_TYPE_HLG)
         {
           if (st->colorPrimaries == AVCOL_PRI_UNSPECIFIED)
@@ -2435,80 +2540,26 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
           if (st->colorSpace == AVCOL_SPC_UNSPECIFIED)
             st->colorSpace = AVCOL_SPC_BT2020_NCL;
 
-          sideData =
-              av_packet_side_data_get(pStream->codecpar->coded_side_data,
-                                      pStream->codecpar->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF);
-
-          bool isDependencyEl = false;
-          if (aml_dolby_vision_enabled())
+          if (const auto* config = DolbyVisionConfiguration(*pStream))
+            st->dovi = *config;
+          const int enhancementStream = FindDolbyVisionEnhancementLayer(streamIdx);
+          if (enhancementStream >= 0)
           {
-            if (pStream->id == 0x1015)
-              isDependencyEl = true;
-            else if (sideData && sideData->size)
+            st->is_dual_track = m_dv_feed_enhancement;
+            if (const auto* config = DolbyVisionConfiguration(
+                    *m_pFormatContext->streams[enhancementStream]))
+              st->dovi = *config;
+            else if (st->dovi.dv_profile == 0)
             {
-              const auto* conf =
-                  reinterpret_cast<const AVDOVIDecoderConfigurationRecord*>(sideData->data);
-              isDependencyEl = conf->el_present_flag && !conf->bl_present_flag;
+              st->dovi.dv_version_major = 1;
+              st->dovi.dv_profile = 7;
+              st->dovi.dv_level = 6;
+              st->dovi.rpu_present_flag = 1;
+              st->dovi.dv_bl_signal_compatibility_id = 6;
             }
+            st->dovi.el_present_flag = 1;
+            st->dovi.bl_present_flag = 1;
           }
-
-          if (!m_dv_dual_stream && isDependencyEl)
-          {
-            if (m_dv_bl_stream_idx < 0)
-              m_dv_bl_stream_idx = FirstVideoStreamIndex();
-            const CDemuxStream* blStream =
-                (m_dv_bl_stream_idx >= 0 && streamIdx != m_dv_bl_stream_idx)
-                    ? GetStream(m_dv_bl_stream_idx)
-                    : nullptr;
-            if (blStream && blStream->type == STREAM_VIDEO)
-            {
-              m_dv_dual_stream = true;
-              logM(LOGDEBUG,
-                   "DVDDemuxFFmpeg::AddStream - DV dependency-layer EL (stream {}, PID {:#x}), combining BL {} + EL",
-                   streamIdx, pStream->id, m_dv_bl_stream_idx);
-            }
-            else
-              logM(LOGWARNING,
-                   "DVDDemuxFFmpeg::AddStream - DV dependency-layer EL (stream {}) with no separate video base layer, not combining",
-                   streamIdx);
-          }
-
-          if (!m_dv_dual_stream)
-          {
-            if (sideData && sideData->size)
-              st->dovi = *reinterpret_cast<const AVDOVIDecoderConfigurationRecord*>(sideData->data);
-          }
-          else if (aml_dolby_vision_enabled())
-          {
-            CDemuxStream* bl_stream = GetStream(m_dv_bl_stream_idx >= 0 ? m_dv_bl_stream_idx : 0);
-            if (bl_stream && bl_stream->type == STREAM_VIDEO)
-            {
-              auto bl_video_stream = static_cast<CDemuxStreamVideo*>(bl_stream);
-              bl_video_stream->hdr_type = StreamHdrType::HDR_TYPE_DOLBYVISION;
-              bl_video_stream->is_dual_track = true;
-
-              if (sideData && sideData->size)
-                bl_video_stream->dovi = *reinterpret_cast<const AVDOVIDecoderConfigurationRecord*>(sideData->data);
-              else
-              {
-                bl_video_stream->dovi.dv_version_major = 1;
-                bl_video_stream->dovi.dv_version_minor = 0;
-                bl_video_stream->dovi.dv_profile = 7;
-                bl_video_stream->dovi.dv_level = 6;
-                bl_video_stream->dovi.rpu_present_flag = 1;
-                bl_video_stream->dovi.el_present_flag = 1;
-                bl_video_stream->dovi.bl_present_flag = 1;
-                bl_video_stream->dovi.dv_bl_signal_compatibility_id = 6;
-              }
-            }
-          }
-        }
-        else if (m_dv_dual_stream)
-        {
-          CLog::Log(LOGDEBUG, "DVDDemuxFFmpeg::AddStream - discarding Dolby Vision stream from dual layer stream");
-          pStream->discard = AVDISCARD_ALL;
-          delete stream;
-          return nullptr;
         }
 
         sideData = av_packet_side_data_get(pStream->codecpar->coded_side_data,
@@ -3443,50 +3494,104 @@ void CDVDDemuxFFmpeg::GetL16Parameters(int &channels, int &samplerate) const {
   }
 }
 
-// Dolby Vision Profile 7 dual-layer heuristic (BL + EL)
-bool CDVDDemuxFFmpeg::IsDoViP7DualLayer() const
+void CDVDDemuxFFmpeg::FindDolbyVisionLayers()
 {
-  if ((m_pFormatContext == nullptr) ||
-      (m_pFormatContext->nb_streams < 2) ||
-      (m_pFormatContext->streams == nullptr)) return false;
-
-  // BL: index 0, HEVC video, PID != 0x1015.
-  const AVStream* bl = m_pFormatContext->streams[0];
-  if (bl == nullptr || bl->codecpar == nullptr)       return false;
-  if (bl->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) return false;
-  if (bl->codecpar->codec_id != AV_CODEC_ID_HEVC)     return false;
-  if (bl->id == 0x1015)                               return false;
-
-  // EL: can be on any other stream index, HEVC video, PID == 0x1015.
-  for (unsigned int i = 1; i < m_pFormatContext->nb_streams; ++i)
-  {
-    const AVStream* el = m_pFormatContext->streams[i];
-    if (el == nullptr || el->codecpar == nullptr)       continue;
-    if (el->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) continue;
-    if (el->codecpar->codec_id != AV_CODEC_ID_HEVC)     continue;
-    if (el->id != 0x1015)                               continue;
-    if (el->discard == AVDISCARD_ALL)                   continue;
+  m_dv_feed_enhancement = aml_dolby_vision_enabled();
+  const bool transport = m_pFormatContext->iformat &&
+                         strcmp(m_pFormatContext->iformat->name, "mpegts") == 0;
+  const AVProgram* program =
+      m_program < m_pFormatContext->nb_programs ? m_pFormatContext->programs[m_program] : nullptr;
 #ifdef HAVE_LIBBLURAY
-    if (m_pInput && m_pInput->IsStreamType(DVDSTREAM_TYPE_BLURAY) &&
-        !static_cast<CDVDInputStreamBluray*>(m_pInput.get())->ListsEnhancementLayer(el->id))
-      continue;
+  const auto bluray = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInput);
 #endif
 
-    return true;
+  std::vector<const AVStream*> bases;
+  std::vector<const AVStream*> enhancements;
+  for (unsigned int i = 0; i < m_pFormatContext->nb_streams; ++i)
+  {
+    const AVStream* stream = m_pFormatContext->streams[i];
+    if (stream->discard == AVDISCARD_ALL || stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
+        stream->codecpar->codec_id != AV_CODEC_ID_HEVC ||
+        (stream->disposition & AV_DISPOSITION_ATTACHED_PIC))
+      continue;
+
+    if (program && (program->nb_stream_indexes == 0 ||
+                    std::find(program->stream_index,
+                              program->stream_index + program->nb_stream_indexes, i) ==
+                        program->stream_index + program->nb_stream_indexes))
+      continue;
+
+#ifdef HAVE_LIBBLURAY
+    if (bluray && bluray->IsSecondaryVideo(stream->id))
+      continue;
+#endif
+    const auto* config = DolbyVisionConfiguration(*stream);
+    bool authoredEnhancement = transport && stream->id == 0x1015 && !config;
+#ifdef HAVE_LIBBLURAY
+    if (authoredEnhancement && bluray)
+      authoredEnhancement = bluray->ListsEnhancementLayer(stream->id);
+#endif
+    if (authoredEnhancement || (config && config->el_present_flag && !config->bl_present_flag))
+      enhancements.push_back(stream);
+    else
+      bases.push_back(stream);
   }
 
-  return false;
+  for (const AVStream* enhancement : enhancements)
+  {
+    const auto* dependency = av_dict_get(enhancement->metadata, "dovi_dependency_pid", nullptr, 0);
+    int basePid = -1;
+    if (dependency)
+    {
+      const char* end = dependency->value + strlen(dependency->value);
+      const auto parsed = std::from_chars(dependency->value, end, basePid);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || basePid < 0 || basePid > 0x1fff)
+        basePid = -1;
+    }
+    else if (transport && enhancement->id == 0x1015)
+      basePid = 0x1011;
+
+    const AVStream* base = nullptr;
+    if (basePid >= 0)
+    {
+      const auto it = std::find_if(bases.begin(), bases.end(),
+                                   [basePid](const AVStream* st) { return st->id == basePid; });
+      if (it != bases.end())
+        base = *it;
+    }
+    else if (!dependency && bases.size() == 1)
+    {
+      // Other formats expose the separate EL configuration, but may omit its track reference.
+      // Only an unambiguous HEVC base can be paired without that reference.
+      const auto* config = DolbyVisionConfiguration(*bases.front());
+      if (!config || !config->rpu_present_flag)
+        base = bases.front();
+    }
+
+    const int baseIndex =
+        base && FindDolbyVisionEnhancementLayer(base->index) < 0 ? base->index : -1;
+    m_dv_base_for_enhancement.emplace(enhancement->index, baseIndex);
+    if (baseIndex >= 0)
+      logM(LOGDEBUG, "Dolby Vision base stream {} paired with enhancement stream {}", baseIndex,
+           enhancement->index);
+  }
+}
+
+int CDVDDemuxFFmpeg::FindDolbyVisionEnhancementLayer(int baseStream) const
+{
+  const auto it =
+      std::find_if(m_dv_base_for_enhancement.begin(), m_dv_base_for_enhancement.end(),
+                   [baseStream](const auto& entry) { return entry.second == baseStream; });
+  return it == m_dv_base_for_enhancement.end() ? -1 : it->first;
 }
 
 StreamHdrType CDVDDemuxFFmpeg::DetermineHdrType(AVStream* pStream)
 {
   auto hdrType = StreamHdrType::HDR_TYPE_NONE;
 
-  if (av_packet_side_data_get(pStream->codecpar->coded_side_data,
-                              pStream->codecpar->nb_coded_side_data,
-                              AV_PKT_DATA_DOVI_CONF) || (pStream->id == 0x1015)) // DoVi
-    hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
-  else if (IsDoViP7DualLayer()) // DoVi P7 Dual Layer
+  if (DolbyVisionConfiguration(*pStream) ||
+      FindDolbyVisionEnhancementLayer(pStream->index) >= 0 ||
+      m_dv_base_for_enhancement.find(pStream->index) != m_dv_base_for_enhancement.end())
     hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
   else if (pStream->codecpar->color_trc == AVCOL_TRC_SMPTE2084) // HDR10
     hdrType = StreamHdrType::HDR_TYPE_HDR10;
@@ -3520,85 +3625,52 @@ StreamHdrType CDVDDemuxFFmpeg::DetermineHdrType(AVStream* pStream)
                               AV_PKT_DATA_MASTERING_DISPLAY_METADATA))
     hdrType = StreamHdrType::HDR_TYPE_HDR10;
 
-#ifdef HAVE_LIBBLURAY
-  if (hdrType != StreamHdrType::HDR_TYPE_DOLBYVISION)
-  {
-    if (const auto pBluray = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInput))
-    {
-      bool isDolbyVision = false;
-      bool isHdrPlus = false;
-      pBluray->GetDiscStreamHdrMetadata(pStream->id, isDolbyVision, isHdrPlus);
-      if (isDolbyVision)
-      {
-        hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
-        logM(LOGINFO, "stream {} pid {:#06x} promoted to Dolby Vision by disc STN metadata",
-             pStream->index, pStream->id);
-      }
-      else if (isHdrPlus && hdrType == StreamHdrType::HDR_TYPE_HDR10)
-      {
-        hdrType = StreamHdrType::HDR_TYPE_HDR10PLUS;
-        logM(LOGINFO, "stream {} pid {:#06x} promoted to HDR10+ by disc STN metadata",
-             pStream->index, pStream->id);
-      }
-    }
-  }
-#endif
-
   return hdrType;
 }
 
-void CDVDDemuxFFmpeg::ProbeInitialHevcHdrMetadata()
+void CDVDDemuxFFmpeg::ProbeInitialHdrMetadata()
 {
   std::lock_guard lock(m_critSection);
 
-  if (!m_pFormatContext || m_dv_dual_stream || m_aborted.load(std::memory_order_relaxed))
-    return;
-
-  const auto peekBufferedPackets = ResolveAvformatPeekBufferedPackets();
-  if (!peekBufferedPackets)
+  if (m_aborted.load(std::memory_order_relaxed))
     return;
 
   struct ProbeCandidate
   {
-    CDemuxStreamVideo* stream{nullptr};
-    uint8_t nalLengthSize{4};
-    bool hasDoviRpu{false};
-    bool hasHdr10Plus{false};
-    bool hasHdrVivid{false};
+    CDemuxStreamVideo* stream;
+    uint8_t nalLengthSize{0};
     bool hasHlgAtc{false};
-    bool mdcvMerged{false};
-    bool cllMerged{false};
-    bool done{false};
     unsigned int videoPacketsSeen{0};
   };
 
+#ifdef HAVE_LIBBLURAY
+  const auto bluray = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInput);
+#endif
   std::map<int, ProbeCandidate> candidates;
-  for (const auto& [streamIdx, stream] : m_streams)
+  for (const auto& [index, stream] : m_streams)
   {
-    if (!stream || stream->type != STREAM_VIDEO || streamIdx < 0 ||
-        streamIdx >= static_cast<int>(m_pFormatContext->nb_streams))
+    if (stream->type != STREAM_VIDEO || stream->disabled ||
+        m_dv_base_for_enhancement.find(index) != m_dv_base_for_enhancement.end())
       continue;
 
-    AVStream* avStream = m_pFormatContext->streams[streamIdx];
-    if (!avStream || avStream->discard == AVDISCARD_ALL ||
-        (avStream->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0)
+    const AVStream* avStream = m_pFormatContext->streams[index];
+    if (avStream->discard == AVDISCARD_ALL ||
+        (avStream->disposition & AV_DISPOSITION_ATTACHED_PIC))
+      continue;
+#ifdef HAVE_LIBBLURAY
+    if (bluray && bluray->IsSecondaryVideo(avStream->id))
+      continue;
+#endif
+
+    if (stream->codec != AV_CODEC_ID_HEVC && stream->codec != AV_CODEC_ID_AV1 &&
+        stream->codec != AV_CODEC_ID_VP9)
       continue;
 
-    auto* videoStream = static_cast<CDemuxStreamVideo*>(stream);
-    if (videoStream->codec != AV_CODEC_ID_HEVC)
-      continue;
-
-    // Inspect HDR10 streams (including inferred-transfer ones to catch HLG ATC & MDCV/CLL);
-    // preserve explicit HLG streams as-is.
-    if (videoStream->hdr_type != StreamHdrType::HDR_TYPE_HDR10)
-      continue;
-
-    uint8_t nalLengthSize = 0;
-    if (!IsHvccExtradata(videoStream->extraData.GetData(), videoStream->extraData.GetSize(),
-                         nalLengthSize))
-      continue;
-
-    candidates.emplace(streamIdx, ProbeCandidate{videoStream, nalLengthSize});
+    ProbeCandidate candidate{static_cast<CDemuxStreamVideo*>(stream)};
+    if (stream->codec == AV_CODEC_ID_HEVC)
+      IsHvccExtradata(stream->extraData.GetData(), stream->extraData.GetSize(),
+                      candidate.nalLengthSize);
+    candidates.emplace(index, candidate);
   }
 
   if (candidates.empty())
@@ -3607,105 +3679,91 @@ void CDVDDemuxFFmpeg::ProbeInitialHevcHdrMetadata()
   struct PeekContext
   {
     std::map<int, ProbeCandidate>& candidates;
-    size_t remainingActive{0};
+    size_t remainingTracks;
     unsigned int visitedTotal{0};
   };
 
-  PeekContext ctx{candidates, candidates.size(), 0};
-
-  auto peekCb = [](void* opaque, const AVPacket* pkt) -> int
+  PeekContext ctx{candidates, candidates.size()};
+  const auto inspectPacket = [](void* opaque, const AVPacket* packet) -> int
   {
-    auto* c = static_cast<PeekContext*>(opaque);
-    if (c->remainingActive == 0 || c->visitedTotal >= HEVC_HDR_PROBE_MAX_PACKETS)
+    auto& ctx = *static_cast<PeekContext*>(opaque);
+    if (ctx.remainingTracks == 0 || ctx.visitedTotal >= HDR_PROBE_MAX_PACKETS)
       return 1;
-
-    ++c->visitedTotal;
-    if (!pkt)
+    ++ctx.visitedTotal;
+    if (!packet)
       return 0;
 
-    auto it = c->candidates.find(pkt->stream_index);
-    if (it == c->candidates.end() || it->second.done || !pkt->data || pkt->size <= 0)
-      return (c->visitedTotal >= HEVC_HDR_PROBE_MAX_PACKETS) ? 1 : 0;
+    const auto it = ctx.candidates.find(packet->stream_index);
+    if (it == ctx.candidates.end() ||
+        it->second.videoPacketsSeen >= HDR_PROBE_MAX_VIDEO_PACKETS)
+      return 0;
 
-    ProbeCandidate& cand = it->second;
-    ++cand.videoPacketsSeen;
+    ProbeCandidate& candidate = it->second;
+    if (++candidate.videoPacketsSeen == HDR_PROBE_MAX_VIDEO_PACKETS)
+      --ctx.remainingTracks;
 
-    if (av_packet_get_side_data(pkt, AV_PKT_DATA_DYNAMIC_HDR10_PLUS, nullptr) ||
-        av_packet_get_side_data(pkt, AV_PKT_DATA_DYNAMIC_HDR10_PLUS_RAW, nullptr))
-      cand.hasHdr10Plus = true;
+    auto& stream = *candidate.stream;
+    if (av_packet_get_side_data(packet, AV_PKT_DATA_DYNAMIC_HDR10_PLUS, nullptr) ||
+        av_packet_get_side_data(packet, AV_PKT_DATA_DYNAMIC_HDR10_PLUS_RAW, nullptr))
+      stream.dynamicHdrFormats |= STREAM_DYN_HDR_HDR10PLUS;
 
-    const HevcPacketHdrProbeResult probed =
-        InspectHvccPacketHdrMetadata(pkt->data, static_cast<size_t>(pkt->size), cand.nalLengthSize);
+    size_t blockSize;
+    const uint8_t* block =
+        av_packet_get_side_data(packet, AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL, &blockSize);
+    // libavformat places the eight-byte Matroska BlockAddID before the T.35 payload.
+    if (block && blockSize > 8 && AV_RB64(block) == 4)
+      stream.dynamicHdrFormats |= InspectT35HdrFormats(block + 8, blockSize - 8);
 
-    if (probed.hasDoviRpu)
-      cand.hasDoviRpu = true;
-    if (probed.hasHdr10Plus)
-      cand.hasHdr10Plus = true;
-    if (probed.hasHdrVivid)
-      cand.hasHdrVivid = true;
-    if (probed.hasHlgAtc)
-      cand.hasHlgAtc = true;
-
-    if (probed.mdcv && MergeAvMasteringMetadata(cand.stream->masteringMetaData, *probed.mdcv))
-      cand.mdcvMerged = true;
-
-    if (probed.cll && MergeAvContentLightMetadata(cand.stream->contentLightMetaData, *probed.cll))
-      cand.cllMerged = true;
-
-    if (cand.hasDoviRpu || cand.hasHdr10Plus || cand.hasHlgAtc ||
-        cand.videoPacketsSeen >= HEVC_HDR_PROBE_MAX_VIDEO_PACKETS)
+    if (packet->data && packet->size > 0)
     {
-      cand.done = true;
-      --c->remainingActive;
+      if (stream.codec == AV_CODEC_ID_AV1)
+      {
+        stream.dynamicHdrFormats |= InspectAv1PacketHdrFormats(packet->data, packet->size);
+      }
+      else if (stream.codec == AV_CODEC_ID_HEVC)
+      {
+        const auto probed =
+            InspectHevcPacketHdrMetadata(packet->data, packet->size, candidate.nalLengthSize);
+        stream.dynamicHdrFormats |= probed.formats;
+        candidate.hasHlgAtc |= probed.hasHlgAtc;
+        if (probed.mdcv)
+          MergeAvMasteringMetadata(stream.masteringMetaData, *probed.mdcv);
+        if (probed.cll)
+          MergeAvContentLightMetadata(stream.contentLightMetaData, *probed.cll);
+      }
     }
 
-    return (c->remainingActive == 0 || c->visitedTotal >= HEVC_HDR_PROBE_MAX_PACKETS) ? 1 : 0;
+    return ctx.remainingTracks == 0 || ctx.visitedTotal >= HDR_PROBE_MAX_PACKETS;
   };
 
-  peekBufferedPackets(m_pFormatContext, peekCb, &ctx);
+  // A stream change can already have one packet waiting to be delivered.
+  if (m_pkt.result >= 0)
+    inspectPacket(&ctx, &m_pkt.pkt);
+  if (const auto peek = ResolveAvformatPeekBufferedPackets())
+    peek(m_pFormatContext, inspectPacket, &ctx);
 
-  for (auto& [streamIdx, cand] : candidates)
+  for (const auto& [index, candidate] : candidates)
   {
-    if (cand.mdcvMerged && cand.stream->masteringMetaData)
+    auto& stream = *candidate.stream;
+    if (candidate.hasHlgAtc)
     {
-      const auto& md = *cand.stream->masteringMetaData;
-      logM(LOGDEBUG,
-           "HEVC initial probe: stream {} MDCV has_primaries={} has_luminance={} max={:.1f} nits "
-           "(bufferedVisited={} videoPkts={} extraReadBytes=0)",
-           streamIdx, md.has_primaries, md.has_luminance,
-           (md.has_luminance && md.max_luminance.den > 0) ? av_q2d(md.max_luminance) : 0.0,
-           ctx.visitedTotal, cand.videoPacketsSeen);
+      stream.colorTransferCharacteristic = AVCOL_TRC_ARIB_STD_B67;
+      stream.transferInferred = false;
+      if (stream.hdr_type == StreamHdrType::HDR_TYPE_HDR10 ||
+          stream.hdr_type == StreamHdrType::HDR_TYPE_HDR10PLUS ||
+          stream.hdr_type == StreamHdrType::HDR_TYPE_NONE)
+        stream.hdr_type = StreamHdrType::HDR_TYPE_HLG;
     }
 
-    if (cand.cllMerged && cand.stream->contentLightMetaData)
-    {
-      const auto& cll = *cand.stream->contentLightMetaData;
+    const auto transfer = stream.transferInferred ? AVCOL_TRC_UNSPECIFIED
+                                                  : stream.colorTransferCharacteristic;
+    stream.hdr_type = DynamicStreamHdrType(stream.dynamicHdrFormats, transfer, stream.hdr_type);
+    if (stream.dynamicHdrFormats && candidate.videoPacketsSeen)
       logM(LOGDEBUG,
-           "HEVC initial probe: stream {} CLL maxCLL={} maxFALL={} "
+           "Initial HDR probe: stream {} formats={:#x} transfer={} "
            "(bufferedVisited={} videoPkts={} extraReadBytes=0)",
-           streamIdx, cll.MaxCLL, cll.MaxFALL, ctx.visitedTotal, cand.videoPacketsSeen);
-    }
-
-    if (cand.hasHlgAtc)
-    {
-      cand.stream->hdr_type = StreamHdrType::HDR_TYPE_HLG;
-      cand.stream->colorTransferCharacteristic = AVCOL_TRC_ARIB_STD_B67;
-      cand.stream->transferInferred = false;
-      logM(LOGINFO,
-           "HEVC initial probe: stream {} detected HLG via ATC SEI (transfer=18); "
-           "reclassifying stream as HDR_TYPE_HLG (bufferedVisited={} videoPkts={} extraReadBytes=0)",
-           streamIdx, ctx.visitedTotal, cand.videoPacketsSeen);
-    }
-    else if (cand.hasHdrVivid && !cand.hasDoviRpu && !cand.hasHdr10Plus &&
-             !cand.stream->transferInferred &&
-             cand.stream->colorTransferCharacteristic == AVCOL_TRC_SMPTE2084)
-    {
-      cand.stream->hdr_type = StreamHdrType::HDR_TYPE_HDR_VIVID;
-      logM(LOGINFO,
-           "HEVC initial probe: stream {} detected HDR Vivid (CUVA 005.1 T.35 SEI) "
-           "(bufferedVisited={} videoPkts={} extraReadBytes=0)",
-           streamIdx, ctx.visitedTotal, cand.videoPacketsSeen);
-    }
+           index, stream.dynamicHdrFormats, static_cast<int>(transfer), ctx.visitedTotal,
+           candidate.videoPacketsSeen);
   }
 }
 

@@ -137,7 +137,7 @@ protected:
 
   CDemuxStream* AddStream(int streamIdx);
   void AddStream(int streamIdx, CDemuxStream* stream);
-  void CreateStreams(unsigned int program = UINT_MAX);
+  void CreateStreams(unsigned int program = UINT_MAX, bool probeDynamicHdr = false);
   void DisposeStreams();
   void ParsePacket(AVPacket* pkt);
   TRANSPORT_STREAM_STATE TransportStreamAudioState();
@@ -156,9 +156,10 @@ protected:
   void GetL16Parameters(int& channels, int& samplerate) const;
   double SelectAspect(AVStream* st, bool& forced) const;
 
-  bool IsDoViP7DualLayer() const;
+  void FindDolbyVisionLayers();
+  int FindDolbyVisionEnhancementLayer(int baseStream) const;
   StreamHdrType DetermineHdrType(AVStream* pStream);
-  void ProbeInitialHevcHdrMetadata();
+  void ProbeInitialHdrMetadata();
   void ComputePreferredVideoStream();
 
   CCriticalSection m_critSection;
@@ -221,9 +222,8 @@ protected:
   double m_dtsAtDisplayTime;
   bool m_seekToKeyFrame = false;
   double m_startTime = 0;
-  bool m_dv_dual_stream = false;
-  int m_dv_bl_stream_idx = -1;
-  int FirstVideoStreamIndex() const;
+  std::map<int, int> m_dv_base_for_enhancement;
+  bool m_dv_feed_enhancement = false;
   int m_dv_preferred_video_stream = -1;
 
 public:

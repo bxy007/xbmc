@@ -24,6 +24,7 @@
 #include "input/keyboard/KeyboardLayoutManager.h"
 
 #include <atomic>
+#include <charconv>
 #include <cstdio>
 #include <map>
 #include <mutex>
@@ -137,6 +138,144 @@ bool CSettings::Load()
   return Load(profileManager->GetSettingsFile());
 }
 
+namespace
+{
+thread_local std::optional<uint64_t> tl_expectedSaveLoadGen;
+
+struct ScopedExpectedSaveLoadGen
+{
+  std::optional<uint64_t> prev;
+  explicit ScopedExpectedSaveLoadGen(uint64_t gen) : prev(tl_expectedSaveLoadGen)
+  {
+    tl_expectedSaveLoadGen = gen;
+  }
+  ~ScopedExpectedSaveLoadGen() { tl_expectedSaveLoadGen = prev; }
+};
+
+#if defined(HAS_LIBAMCODEC)
+std::optional<int> RawAmlSettingInt(const char* id, int min, int max)
+{
+  AmlRawGuiSettingEntry entry;
+  if (!aml_get_raw_guisetting(id, entry))
+    return std::nullopt;
+
+  StringUtils::Trim(entry.value);
+  int value;
+  const char* end = entry.value.data() + entry.value.size();
+  const auto parsed = std::from_chars(entry.value.data(), end, value);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || value < min || value > max)
+    return std::nullopt;
+
+  return value;
+}
+
+bool RawAmlSettingEnabled(const char* id)
+{
+  AmlRawGuiSettingEntry entry;
+  return aml_get_raw_guisetting(id, entry) &&
+         StringUtils::EqualsNoCase(StringUtils::Trim(entry.value), "true");
+}
+
+constexpr int LEGACY_VIVID_AUTO = 6;
+
+bool ResetExperimentalVividTargets(CSettings& settings)
+{
+  bool reset = false;
+  for (const auto* id : {CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRVIVID_PQ,
+                         CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRVIVID_HLG})
+  {
+    if (RawAmlSettingInt(id, LEGACY_VIVID_AUTO, LEGACY_VIVID_AUTO) &&
+        settings.SetInt(id, DOLBY_VISION_OUTPUT_MODE_BYPASS))
+      reset = true;
+  }
+  return reset;
+}
+
+bool MigrateUnifiedDynamicHdr(CSettings& settings)
+{
+  if (settings.GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_UNIFIED_MIGRATED) ||
+      !aml_dv_hdr_policy_supported())
+    return false;
+
+  constexpr int PRIORITY_DV = 1;
+  constexpr int PRIORITY_HDR10PLUS = 2;
+  constexpr int PRIORITY_VIVID = 3;
+  constexpr auto hdr10plus = CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10PLUS;
+  constexpr auto vividPq = CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRVIVID_PQ;
+  constexpr auto vividHlg = CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRVIVID_HLG;
+  constexpr auto priority1 = CSettings::SETTING_COREELEC_AMLOGIC_DV_DYNAMIC_PRIORITY_1;
+  constexpr auto priority2 = CSettings::SETTING_COREELEC_AMLOGIC_DV_DYNAMIC_PRIORITY_2;
+
+  const bool typeAssigned = RawAmlSettingEnabled(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE_ASSIGNED);
+  const bool oldLayout = typeAssigned &&
+                         !settings.GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_OUTPUT_LAYOUT_MIGRATED);
+  const int oldType = RawAmlSettingInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE,
+                                     DV_TYPE_DISPLAY_LED, DV_TYPE_PLAYER_LED_HDR2)
+                          .value_or(settings.GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE));
+  const auto oldTarget = [&](const char* id, bool preserveExplicit = false) -> int
+  {
+    const auto raw = RawAmlSettingInt(id, DOLBY_VISION_OUTPUT_MODE_IPT,
+                                     DOLBY_VISION_OUTPUT_MODE_BYPASS);
+    AmlRawGuiSettingEntry entry;
+    const bool hasExplicitValue = raw && aml_get_raw_guisetting(id, entry) && !entry.isDefault;
+    int value = raw.value_or(settings.GetInt(id));
+    if (oldLayout && oldType == DV_TYPE_VS10_ONLY && (!preserveExplicit || !hasExplicitValue))
+      value = DOLBY_VISION_OUTPUT_MODE_SDR10;
+    if (oldLayout && (oldType == DV_TYPE_PLAYER_LED_HDR || oldType == DV_TYPE_PLAYER_LED_HDR2) &&
+        (value == DOLBY_VISION_OUTPUT_MODE_IPT || value == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL))
+      value = DOLBY_VISION_OUTPUT_MODE_HDR10;
+    return value;
+  };
+
+  const bool oldHdr10PlusPriority =
+      RawAmlSettingInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DUAL_PRIORITY, 0, 1) == 1;
+  const bool convertHdr10Plus =
+      !oldHdr10PlusPriority && RawAmlSettingEnabled(CSettings::SETTING_COREELEC_AMLOGIC_DV_HDR10PLUS_CONVERT);
+  const bool hdr10PlusFirst =
+      oldHdr10PlusPriority ||
+      (convertHdr10Plus &&
+       RawAmlSettingEnabled(CSettings::SETTING_COREELEC_AMLOGIC_DV_HDR10PLUS_PREFER_CONVERT));
+  const auto savedFirst = RawAmlSettingInt(priority1, PRIORITY_DV, PRIORITY_VIVID);
+  const auto savedSecond = RawAmlSettingInt(priority2, PRIORITY_DV, PRIORITY_VIVID);
+  const int defaultFirst = hdr10PlusFirst ? PRIORITY_HDR10PLUS : PRIORITY_DV;
+  const int defaultSecond = hdr10PlusFirst ? PRIORITY_DV : PRIORITY_HDR10PLUS;
+  const int first = savedFirst.value_or(savedSecond == defaultFirst ? defaultSecond : defaultFirst);
+  const int second = savedSecond && *savedSecond != first
+                         ? *savedSecond
+                         : (defaultFirst == first ? defaultSecond : defaultFirst);
+
+  const int dvTarget = oldTarget(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_DV);
+  const bool convertVivid = RawAmlSettingEnabled(CSettings::SETTING_COREELEC_AMLOGIC_DV_HDRVIVID_CONVERT);
+  const int pqTarget = convertVivid ? dvTarget : DOLBY_VISION_OUTPUT_MODE_BYPASS;
+  const int hlgTarget =
+      convertVivid ? oldTarget(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRHLG)
+                   : DOLBY_VISION_OUTPUT_MODE_BYPASS;
+  const auto vividTarget = [](const char* id, int fallback)
+  {
+    const auto saved = RawAmlSettingInt(id, 0, AML_DYN_HDR_DISCARD_METADATA);
+    return saved == LEGACY_VIVID_AUTO ? DOLBY_VISION_OUTPUT_MODE_BYPASS
+                                     : saved.value_or(fallback);
+  };
+
+  CSettingsManager* manager = settings.GetSettingsManager();
+  manager->BeginTransaction();
+  const bool savedHdr10PlusDiscard =
+      RawAmlSettingInt(hdr10plus, 0, AML_DYN_HDR_DISCARD_METADATA) == AML_DYN_HDR_DISCARD_METADATA;
+  if (savedHdr10PlusDiscard)
+    settings.SetInt(hdr10plus, AML_DYN_HDR_DISCARD_METADATA);
+  else
+    settings.SetInt(hdr10plus, convertHdr10Plus ? dvTarget : oldTarget(hdr10plus, true));
+  settings.SetInt(vividPq, vividTarget(vividPq, pqTarget));
+  settings.SetInt(vividHlg, vividTarget(vividHlg, hlgTarget));
+  settings.SetInt(priority1, first);
+  settings.SetInt(priority2, second);
+  settings.SetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_UNIFIED_MIGRATED, true);
+  manager->EndTransaction();
+  return true;
+}
+#endif
+} // namespace
+
 bool CSettings::Load(const std::string &file)
 {
   CXBMCTinyXML xmlDoc;
@@ -157,27 +296,36 @@ bool CSettings::Load(const std::string &file)
   }
   else
   {
+    const uint64_t loadGeneration = GetSettingsManager()->GetLoadGeneration();
     const bool coreUpdated = updated;
 #if defined(HAS_LIBAMCODEC)
     const bool prevV1Migrated = GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_GUI_NITS_MIGRATED);
-    const bool amlMigrated = aml_migrate_gui_luminance_nits_on_load(this);
+    const bool nitsMigrated = aml_migrate_gui_luminance_nits_on_load(this);
+    const bool vividReset = ResetExperimentalVividTargets(*this);
+    const bool hdrMigrated = MigrateUnifiedDynamicHdr(*this);
+    const bool amlMigrated = nitsMigrated || vividReset || hdrMigrated;
     aml_refresh_committed_display_profiles_from_settings(this);
 #else
     const bool amlMigrated = false;
 #endif
-    // Persist core and/or Amlogic migrations in a single save; restore both v1/v2 nits markers
-    // on any save failure so in-process retries preserve the source file's unit semantics.
+    // Bind one save of all migration values and markers to the profile just loaded.
     if (coreUpdated || amlMigrated)
     {
+      ScopedExpectedSaveLoadGen guard(loadGeneration);
       const bool saved = Save(file);
-      if (!saved && amlMigrated)
+      if (!saved && amlMigrated && GetSettingsManager()->GetLoadGeneration() == loadGeneration)
       {
 #if defined(HAS_LIBAMCODEC)
-        SetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_GUI_NITS_MIGRATED, prevV1Migrated);
-        SetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_GUI_NITS_V2_MIGRATED, false);
+        if (nitsMigrated)
+        {
+          SetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_GUI_NITS_MIGRATED, prevV1Migrated);
+          SetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_GUI_NITS_V2_MIGRATED, false);
+        }
+        if (hdrMigrated)
+          SetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_UNIFIED_MIGRATED, false);
 #endif
         CLog::Log(LOGWARNING,
-                  "CSettings: failed to persist GUI nits migration to {}, keeping in-memory values for retry",
+                  "CSettings: failed to persist Amlogic migration to {}, keeping values for retry",
                   file);
       }
       if (coreUpdated)
@@ -194,38 +342,24 @@ bool CSettings::Load(const TiXmlElement* root)
   return Load(root, updated);
 }
 
-namespace
-{
-thread_local std::optional<uint64_t> tl_expectedSaveLoadGen;
-
-struct ScopedExpectedSaveLoadGen
-{
-  std::optional<uint64_t> prev;
-  explicit ScopedExpectedSaveLoadGen(uint64_t gen) : prev(tl_expectedSaveLoadGen)
-  {
-    tl_expectedSaveLoadGen = gen;
-  }
-  ~ScopedExpectedSaveLoadGen() { tl_expectedSaveLoadGen = prev; }
-};
-} // namespace
-
 bool CSettings::Save()
 {
-  const std::shared_ptr<CProfileManager> profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
-  if (!profileManager)
-    return false;
+  return SaveForProfileGeneration(GetSettingsManager()->GetLoadGeneration());
+}
 
-  const uint64_t loadGenBefore = GetSettingsManager()->GetLoadGeneration();
-  if (!IsLoaded())
+bool CSettings::SaveForProfileGeneration(uint64_t loadGeneration)
+{
+  const std::shared_ptr<CProfileManager> profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
+  if (!profileManager || !IsLoaded() || GetSettingsManager()->GetLoadGeneration() != loadGeneration)
     return false;
 
   const std::string virtualFile = profileManager->GetSettingsFile();
   const std::string frozenNativeFile = CSpecialProtocol::TranslatePath(virtualFile);
   if (frozenNativeFile.empty() || !IsLoaded() ||
-      GetSettingsManager()->GetLoadGeneration() != loadGenBefore)
+      GetSettingsManager()->GetLoadGeneration() != loadGeneration)
     return false;
 
-  ScopedExpectedSaveLoadGen guard(loadGenBefore);
+  ScopedExpectedSaveLoadGen guard(loadGeneration);
   return Save(frozenNativeFile);
 }
 

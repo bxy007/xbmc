@@ -3143,9 +3143,8 @@ void CDVDInputStreamBluray::GetDiscStreamHdrMetadata(int pid,
   isDolbyVision = false;
   isHdrPlus = false;
 
-  const BLURAY_CLIP_INFO* clip = m_clip;
-  if (!clip && m_titleInfo && m_titleInfo->clip_count > 0)
-    clip = &m_titleInfo->clips[0];
+  std::lock_guard lock(m_clipTableMutex);
+  const BLURAY_CLIP_INFO* clip = GetActiveClipLocked();
   if (!clip)
     return;
 
@@ -3154,7 +3153,7 @@ void CDVDInputStreamBluray::GetDiscStreamHdrMetadata(int pid,
     if (clip->dv_streams[i].pid == pid)
     {
       isDolbyVision = true;
-      return;
+      break;
     }
   }
 
@@ -4810,6 +4809,7 @@ void CDVDInputStreamBluray::ApplyUHDCapabilities() const
 {
 #if (BLURAY_VERSION >= BLURAY_VERSION_CODE(1, 0, 2))
   const bool dvChain = (aml_dv_mode() != DV_MODE_OFF) && aml_display_support_dv();
+  const bool hdr10Plus = aml_display_support_hdr10plus();
   uint32_t uhdCap = 0x01;
   uint32_t uhdDisplayCap = 0x02;
   if (aml_display_support_4k())
@@ -4818,21 +4818,37 @@ void CDVDInputStreamBluray::ApplyUHDCapabilities() const
     uhdCap |= 0x02;
   if (aml_display_support_hdr_hlg())
     uhdCap |= 0x04;
-  if (aml_display_support_hdr10plus())
+  if (hdr10Plus)
     uhdCap |= 0x20;
   if (aml_display_support_dv())
     uhdDisplayCap |= 0x04;
   if (aml_display_support_hdr_hlg())
     uhdDisplayCap |= 0x08;
-  if (aml_display_support_hdr10plus())
+  if (hdr10Plus)
     uhdDisplayCap |= 0x10;
-  uint32_t hdrPreference;
-  if (dvChain)
-    hdrPreference = 0x02;
-  else if (aml_display_support_hdr10plus())
-    hdrPreference = 0x20;
-  else
-    hdrPreference = 0x01;
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  int first = settings->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DYNAMIC_PRIORITY_1);
+  int second = settings->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DYNAMIC_PRIORITY_2);
+  if (first < 1 || first > 3 || second < 1 || second > 3 || first == second)
+  {
+    first = 1;
+    second = 2;
+  }
+
+  uint32_t hdrPreference = 0x01;
+  for (const int entry : {first, second, 6 - first - second})
+  {
+    if (entry == 1 && dvChain)
+    {
+      hdrPreference = 0x02;
+      break;
+    }
+    if (entry == 2 && hdr10Plus)
+    {
+      hdrPreference = 0x20;
+      break;
+    }
+  }
   logM(LOGINFO,
        "CDVDInputStreamBluray: UHD capability PSRs: UHD_CAP 0x{:02x} UHD_DISPLAY_CAP 0x{:02x} HDR_PREFERENCE 0x{:02x}",
        uhdCap, uhdDisplayCap, hdrPreference);

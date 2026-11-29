@@ -259,7 +259,7 @@ struct pq_ctrl_s {
 class CAMLCodec
 {
 public:
-  CAMLCodec(CProcessInfo &processInfo, CDVDStreamInfo &hints);
+  CAMLCodec(CProcessInfo &processInfo, CDVDStreamInfo &hints, bool manageHdr = false);
   virtual ~CAMLCodec();
 
   bool          OpenDecoder(bool restart);
@@ -269,8 +269,12 @@ public:
 
   bool          Enable_vadj1();
 
-  bool          AddData(uint8_t *pData, size_t size, double dts, double pts);
-  int           AddHDR10PData(const uint8_t *pData, size_t size);
+  bool          AddData(uint8_t* data,
+                        size_t size,
+                        double dts,
+                        double pts,
+                        const uint8_t* hdr10plus = nullptr,
+                        size_t hdr10plusSize = 0);
   CDVDVideoCodec::VCReturn GetPicture(VideoPicture& videoPicture);
 
   void          SetSpeed(int speed, bool force = false);
@@ -311,6 +315,7 @@ private:
   std::string   GetDoViCodecFourCC(unsigned int codec_tag) const;
   void          SetProcessInfoVideoDetails();
   void          ResetFrameTimeoutClock();
+  void          RefreshHdrSession();
 
   DllLibAmCodec   *m_dll;
   bool             m_opened;
@@ -319,6 +324,9 @@ private:
   bool             m_no_data_since_reset = false;
   bool             m_pictureEmitted = false;
   bool             m_stillEosSent = false;
+  bool             m_manageHdr;
+  uint32_t         m_hdrSessionCookie{0};
+  uint32_t         m_hdrSessionEpoch{0};
   am_private_t    *am_private;
 
   int              m_speed;

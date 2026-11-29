@@ -251,8 +251,14 @@ static bool IsHiddenModalCoreElecSettingWritable(const std::string& canonicalId)
       CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10,
       CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10_DYNAMIC_L1,
       CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10PLUS,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_HDR10PLUS_PEAK_BRIGHTNESS_SOURCE,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRVIVID_PQ,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRVIVID_HLG,
       CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRHLG,
       CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_DV,
+      // Dynamic HDR priority settings are hidden on older kernels.
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DYNAMIC_PRIORITY_1,
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_DYNAMIC_PRIORITY_2,
   };
   return kWritableAllowlist.count(canonicalId) > 0;
 #else
@@ -347,6 +353,17 @@ JSONRPC_STATUS CSettingsOperations::SetSettingValue(const std::string &method, I
     return InvalidParams;
 
 #if defined(HAS_LIBAMCODEC)
+  if (aml_is_dynamic_hdr_priority_setting(canonicalId))
+  {
+    if ((!value.isInteger() && !value.isUnsignedInteger()) ||
+        (value.isUnsignedInteger() ? value.asUnsignedInteger() < 1 || value.asUnsignedInteger() > 3
+                                   : value.asInteger() < 1 || value.asInteger() > 3))
+      return InvalidParams;
+
+    result = aml_set_dynamic_hdr_priority(canonicalId, static_cast<int>(value.asInteger()));
+    return OK;
+  }
+
   if (aml_is_display_profile_setting(canonicalId))
   {
     if (!aml_rpc_apply_display_profile_setting(canonicalId, &value))
@@ -454,6 +471,12 @@ JSONRPC_STATUS CSettingsOperations::ResetSettingValue(const std::string &method,
     return InvalidParams;
 
 #if defined(HAS_LIBAMCODEC)
+  if (aml_is_dynamic_hdr_priority_setting(canonicalId))
+  {
+    const auto priority = std::static_pointer_cast<CSettingInt>(setting);
+    return aml_set_dynamic_hdr_priority(canonicalId, priority->GetDefault()) ? ACK : InvalidParams;
+  }
+
   if (aml_is_display_profile_setting(canonicalId))
   {
     if (!aml_rpc_apply_display_profile_setting(canonicalId, nullptr))

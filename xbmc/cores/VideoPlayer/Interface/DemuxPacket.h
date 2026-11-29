@@ -63,6 +63,8 @@ extern "C"
     bool isDualStream;
     //! @brief Indicate package is from a Dolby Vision enhancement layer.
     bool isELPackage;
+    //! Base-layer demux stream for a separate Dolby Vision enhancement packet.
+    int m_doviBaseStreamId{-1};
   };
 
 #ifdef __cplusplus
