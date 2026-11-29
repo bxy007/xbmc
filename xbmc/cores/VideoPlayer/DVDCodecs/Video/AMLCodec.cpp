@@ -747,8 +747,8 @@ static int divx3_write_header(am_private_t *para, am_packet_t& pkt)
 
 static int h264_add_header(unsigned char *buf, int size, am_packet_t& pkt)
 {
-  if (EnsurePacketHeader(pkt, size) != PLAYER_SUCCESS)
-    return PLAYER_NOMEM;
+    if (EnsurePacketHeader(pkt, size) != PLAYER_SUCCESS)
+        return PLAYER_NOMEM;
 
     memcpy(pkt.hdr->data, buf, size);
     pkt.hdr->size = size;
@@ -769,8 +769,8 @@ static int h264_write_header(am_private_t *para, am_packet_t& pkt)
 
 static int hevc_add_header(unsigned char *buf, int size, am_packet_t& pkt)
 {
-  if (EnsurePacketHeader(pkt, size) != PLAYER_SUCCESS)
-    return PLAYER_NOMEM;
+    if (EnsurePacketHeader(pkt, size) != PLAYER_SUCCESS)
+        return PLAYER_NOMEM;
 
     memcpy(pkt.hdr->data, buf, size);
     pkt.hdr->size = size;
@@ -1440,9 +1440,9 @@ int set_header_info(am_private_t *para)
       if (para->video_codec_type == VIDEO_DEC_FORMAT_WMV3) {
           unsigned i, check_sum = 0, data_len = 0;
 
-        const size_t headerSize = pkt.avpkt.flags ? (para->extradata.GetSize() + 26 + 22) : 22;
-        if (EnsurePacketHeader(pkt, headerSize) != PLAYER_SUCCESS)
-          return PLAYER_FAILED;
+          const size_t headerSize = pkt.avpkt.flags ? (para->extradata.GetSize() + 26 + 22) : 22;
+          if (EnsurePacketHeader(pkt, headerSize) != PLAYER_SUCCESS)
+              return PLAYER_FAILED;
 
           if (pkt.avpkt.flags) {
               pkt.hdr->data[0] = 0;
@@ -3289,6 +3289,75 @@ unsigned int CAMLCodec::GetDecoderVideoRate() const {
     return 0;
 }
 
+static bool ScaleHdrRational(AVRational value, int scale, int limit, int& result)
+{
+  if (value.num < 0 || value.den <= 0)
+    return false;
+
+  const int64_t scaled = static_cast<int64_t>(value.num) * scale;
+  if (scaled > static_cast<int64_t>(limit) * value.den)
+    return false;
+
+  result = static_cast<int>((scaled + value.den / 2) / value.den);
+  return true;
+}
+
+static bool ScaleHdrChromaticity(const AVRational (&xy)[2], int (&scaled)[2])
+{
+  if (!ScaleHdrRational(xy[0], 50000, 50000, scaled[0]) ||
+      !ScaleHdrRational(xy[1], 50000, 50000, scaled[1]) ||
+      (scaled[0] == 0 && scaled[1] == 0))
+    return false;
+
+  return static_cast<int64_t>(xy[0].num) * xy[1].den +
+             static_cast<int64_t>(xy[1].num) * xy[0].den <=
+         static_cast<int64_t>(xy[0].den) * xy[1].den;
+}
+
+static void AppendHdrStaticMetadata(std::ostream& stream, const CDVDStreamInfo& hints)
+{
+  if (hints.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
+    return;
+
+  int primaries[3][2] = {};
+  int white[2] = {};
+  int peak = 0;
+  int minimum = 0;
+  const auto& mastering = hints.masteringMetadata;
+  const bool hasMastering =
+      mastering && mastering->has_primaries && mastering->has_luminance &&
+      ScaleHdrChromaticity(mastering->display_primaries[0], primaries[0]) &&
+      ScaleHdrChromaticity(mastering->display_primaries[1], primaries[1]) &&
+      ScaleHdrChromaticity(mastering->display_primaries[2], primaries[2]) &&
+      ScaleHdrChromaticity(mastering->white_point, white) &&
+      ScaleHdrRational(mastering->max_luminance, 10000, 100000000, peak) &&
+      ScaleHdrRational(mastering->min_luminance, 10000, 65535, minimum) && peak > 0 &&
+      static_cast<int64_t>(mastering->min_luminance.num) * mastering->max_luminance.den <=
+          static_cast<int64_t>(mastering->max_luminance.num) * mastering->min_luminance.den;
+  const auto& light = hints.contentLightMetadata;
+  const unsigned int maxCll = light && light->MaxCLL <= 65535 ? light->MaxCLL : 0;
+  const unsigned int maxFall = light && light->MaxFALL <= 65535 ? light->MaxFALL : 0;
+
+  if (!hasMastering && !maxCll && !maxFall)
+    return;
+
+  stream << "HDRStaticInfo:1;";
+  if (hasMastering)
+  {
+    static constexpr char names[] = "RGB";
+    for (unsigned int i = 0; i < 3; ++i)
+      stream << 'm' << names[i] << ".x:" << primaries[i][0] << ";m" << names[i]
+             << ".y:" << primaries[i][1] << ';';
+    stream << "mW.x:" << white[0] << ";mW.y:" << white[1] << ";mMaxDL:" << peak
+           << ";mMinDL:" << minimum << ';';
+  }
+  if (maxCll || maxFall)
+    stream << "mCLLPresent:1;mMaxCLL:" << maxCll << ";mMaxFALL:" << maxFall << ';';
+  if (!hints.transferInferred && hints.colorTransferCharacteristic == AVCOL_TRC_SMPTE2084 &&
+      hints.colorPrimaries == AVCOL_PRI_BT2020 && hints.colorSpace == AVCOL_SPC_BT2020_NCL)
+    stream << "mTransfer:16;mPrimaries:9;mMatrix:9;";
+}
+
 std::string CAMLCodec::GetHDRStaticMetadata() const
 {
   std::stringstream stream;
@@ -3301,7 +3370,11 @@ std::string CAMLCodec::GetHDRStaticMetadata() const
           m_hints.dovi_el_type == DOVIELType::TYPE_FEL &&
           am_private->gcodec.dv_enable &&
           am_private->gcodec.dec_mode == STREAM_TYPE_STREAM)
-        config_data = "hevc_fel_preroll:1;";
+        stream << "hevc_fel_preroll:1;";
+      else if (m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
+               m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS)
+        AppendHdrStaticMetadata(stream, m_hints);
+      config_data = stream.str();
       break;
     // add static HDR metadata for VP9 content
     case VFORMAT_VP9:
@@ -3334,9 +3407,10 @@ std::string CAMLCodec::GetHDRStaticMetadata() const
       break;
     case VFORMAT_AV1:
       stream << "av1_max_pic_w:" << m_hints.width;
-      stream << ";av1_max_pic_h:" << m_hints.height;
-      stream << ";";
-      [[fallthrough]];
+      stream << ";av1_max_pic_h:" << m_hints.height << ';';
+      AppendHdrStaticMetadata(stream, m_hints);
+      config_data = stream.str();
+      break;
     case VFORMAT_H264:
       [[fallthrough]];
     case VFORMAT_H264_4K2K:
