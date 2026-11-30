@@ -45,4 +45,5 @@ private:
   bool m_bShowCurrentTime;
   uint64_t m_lastSeenOverlaySig{0};
   bool m_lastGuiLayer{false};
+  bool m_lastVideoLayer{false};
 };

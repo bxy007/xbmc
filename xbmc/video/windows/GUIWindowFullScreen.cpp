@@ -284,6 +284,16 @@ void CGUIWindowFullScreen::FrameMove()
 {
   const auto& components = CServiceBroker::GetAppComponents();
   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+
+  const bool videoLayer = appPlayer->IsRenderingVideoLayer();
+  if (videoLayer != m_lastVideoLayer)
+  {
+    m_lastVideoLayer = videoLayer;
+    // ClearBackground changes opacity when a separate video layer starts or stops.
+    // Repaint the whole GUI even when no controls or overlays have changed.
+    CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
+  }
+
   if (!appPlayer->HasPlayer())
     return;
 
