@@ -7354,20 +7354,28 @@ bool aml_dv_read_output_meta(AmlDvOutputMetaSnapshot& out)
     return false;
 
   struct amdv_output_meta_snapshot raw{};
-  raw.version = AMDV_OUTPUT_META_VERSION;
-  raw.struct_size = sizeof(raw);
-  if (ioctl(fd, AMDV_IOC_GET_OUTPUT_META, &raw) < 0)
-    return false;
-
-  if (raw.struct_size < sizeof(raw) || raw.version != AMDV_OUTPUT_META_VERSION ||
-      (raw.flags & AMDV_OUT_META_F_DV_ACTIVE) == 0)
+  const auto readSnapshot = [&raw, fd]()
+  {
+    raw = {};
+    raw.version = AMDV_OUTPUT_META_VERSION;
+    raw.struct_size = sizeof(raw);
+    return ioctl(fd, AMDV_IOC_GET_OUTPUT_META, &raw) == 0 &&
+           raw.struct_size >= sizeof(raw) && raw.version == AMDV_OUTPUT_META_VERSION &&
+           (raw.flags & AMDV_OUT_META_F_DV_ACTIVE) != 0;
+  };
+  if (!readSnapshot())
     return false;
 
   if (s_hdrPolicyCookie.load(std::memory_order_acquire))
   {
     AmlHdrPolicyState state;
-    if (!aml_dv_read_hdr_state(state) || state.outputGeneration != raw.output_generation ||
-        state.outputMetaSeq != raw.meta_seq)
+    if (!aml_dv_read_hdr_state(state) || state.outputGeneration != raw.output_generation)
+      return false;
+
+    // A frame can commit between the two ioctls. Read the matching snapshot once more.
+    if (state.outputMetaSeq != raw.meta_seq &&
+        (!state.outputMetaSeq || !readSnapshot() ||
+         raw.output_generation != state.outputGeneration || raw.meta_seq != state.outputMetaSeq))
       return false;
   }
 
