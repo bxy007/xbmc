@@ -96,8 +96,7 @@ typedef struct
 enum DOVIMode : int
 {
   MODE_NONE = 0,
-  MODE_TOMEL,
-  MODE_TO81
+  MODE_TOMEL
 };
 
 enum DOVICMv40Mode : int
@@ -203,10 +202,6 @@ public:
   void ResetStartDecode();
   void SetAmlogicElStartupGate(bool enabled) { m_amlElStartupGate = enabled; }
   bool CanStartDecode() const;
-  void SetConvertDovi(enum DOVIMode value) { 
-    if (m_convert_dovi != value) InvalidateDoViCache();
-    m_convert_dovi = value; 
-  }
   void SetAppendCMv40(enum DOVICMv40Mode value) {
     if (m_append_cmv40 != value) InvalidateDoViCache();
     m_append_cmv40 = value;

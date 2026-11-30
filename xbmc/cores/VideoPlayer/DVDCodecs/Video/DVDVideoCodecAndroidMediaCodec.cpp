@@ -510,14 +510,11 @@ bool CDVDVideoCodecAndroidMediaCodec::Open(CDVDStreamInfo &hints, CDVDCodecOptio
       m_formatname = "amc-hevc";
 
       const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
-      bool convertDovi{false};
       bool removeDovi{false};
       bool removeHdr10Plus{false};
 
       if (settings)
       {
-        convertDovi = settings->GetBool(CSettings::SETTING_VIDEOPLAYER_CONVERTDOVI);
-
         const std::shared_ptr<CSettingList> allowedHdrFormatsSetting(
             std::dynamic_pointer_cast<CSettingList>(
                 settings->GetSetting(CSettings::SETTING_VIDEOPLAYER_ALLOWEDHDRFORMATS)));
@@ -579,10 +576,6 @@ bool CDVDVideoCodecAndroidMediaCodec::Open(CDVDStreamInfo &hints, CDVDCodecOptio
                 profile = CJNIMediaCodecInfoCodecProfileLevel::DolbyVisionProfileDvheStn;
                 break;
               case 7:
-                // set profile 8 when converting
-                if (convertDovi && CJNIBase::GetSDKVersion() >= 27)
-                  profile = CJNIMediaCodecInfoCodecProfileLevel::DolbyVisionProfileDvheSt;
-
                 // Profile 7 is not commonly supported. Not setting the profile here
                 // allows to pick the first available Dolby Vision codec.
                 // profile = CJNIMediaCodecInfoCodecProfileLevel::DolbyVisionProfileDvheDtb;
@@ -615,17 +608,6 @@ bool CDVDVideoCodecAndroidMediaCodec::Open(CDVDStreamInfo &hints, CDVDCodecOptio
         {
           m_bitstream->SetRemoveDovi(removeDovi);
           m_bitstream->SetRemoveHdr10Plus(removeHdr10Plus);
-
-          // Only set for profile 7, container hint allows to skip parsing unnecessarily
-          if (m_hints.dovi.dv_profile == 7)
-          {
-            CLog::Log(LOGDEBUG,
-                      "CDVDVideoCodecAndroidMediaCodec::Open Dolby Vision compatibility mode "
-                      "enabled: {}",
-                      convertDovi);
-
-            m_bitstream->SetConvertDovi(convertDovi);
-          }
         }
       }
 

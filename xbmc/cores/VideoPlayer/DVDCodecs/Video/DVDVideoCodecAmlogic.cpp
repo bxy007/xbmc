@@ -593,22 +593,8 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
       if (!m_hints.cryptoSession && aml_dv_mode() != DV_MODE_OFF && m_hints.extradata &&
           m_hints.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
       {
-        const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
         aml_dv_refresh_vs10_converting(m_hints.hdrType, m_hints.bitdepth);
         ApplyDynamicDoViSettings(true);
-
-        if (m_hints.dovi.dv_profile == 7)
-        {
-          const auto convertDovi = static_cast<DOVIMode>(
-              settings->GetInt(CSettings::SETTING_VIDEOPLAYER_CONVERTDOVI));
-          if (convertDovi)
-          {
-            CLog::Log(LOGINFO, "{}::{} - DV HEVC bitstream - user chooses to convert to mode [{:d}]",
-                      __MODULE_NAME__, __FUNCTION__, convertDovi);
-            m_bitstream->SetConvertDovi(convertDovi);
-            m_streamMeta.flags.push_back("converted");
-          }
-        }
       }
 
       // The managed decoder receives the original dynamic HDR SEI messages.

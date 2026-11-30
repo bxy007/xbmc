@@ -24147,18 +24147,6 @@ msgctxt "#39195"
 msgid "Enable this option for the best picture quality. Disabling reduces the load on resource-limited systems."
 msgstr ""
 
-#. Title of Dolby Vision RPU conversion setting
-#: system/settings/settings.xml
-msgctxt "#39196"
-msgid "Convert profile 7"
-msgstr ""
-
-#. Help text for setting "Convert Dolby Vision for compatibility" of label #39196
-#: system/settings/settings.xml
-msgctxt "#39197"
-msgid "Convert Dolby Vision profile 7 to profile 7 MEL or profile 8.1"
-msgstr ""
-
 #. Title of "Allowed HDR dynamic metadata formats" setting
 #: system/settings/settings.xml
 msgctxt "#39198"
@@ -26606,18 +26594,6 @@ msgctxt "#69187"
 msgid "Closed caption subtitles"
 msgstr ""
 
-#. Title of Dolby Vision RPU conversion setting
-#: system/settings/settings.xml
-msgctxt "#69196"
-msgid "Convert DV Profile 7 FEL to MEL or to Profile 8.1"
-msgstr ""
-
-#. Help text for setting "Convert Dolby Vision for compatibility" of label #69196
-#: system/settings/settings.xml
-msgctxt "#69197"
-msgid "Convert DV profile 7 FEL to MEL or to profile 8.1. Only use this setting if needed for audio sync issues with SoC S905X4. There is no need to use this setting with SoC S922X."
-msgstr ""
-
 #. Label for setting to override native ASS / SSA subtitle styles
 #: system/settings/settings.xml
 msgctxt "#69202"
@@ -26826,24 +26802,6 @@ msgstr ""
 #: system/settings/settings.xml
 msgctxt "#69239"
 msgid "Matches dithering of GPU-converted SDR GUI elements and subtitles to the 8-bit graphics plane during HDR10, HDR10+, Dolby Vision and HLG playback. Reduces banding in gradients. Has no effect on SDR output or idle HDR10/DV desktops handled directly by Core 2 hardware."
-msgstr ""
-
-#. Dolby Vision RPU Conversion
-#: system/settings/settings.xml
-msgctxt "#69300"
-msgid "Off"
-msgstr ""
-
-#. Dolby Vision RPU Conversion
-#: system/settings/settings.xml
-msgctxt "#69301"
-msgid "to P7MEL"
-msgstr ""
-
-#. Dolby Vision RPU Conversion
-#: system/settings/settings.xml
-msgctxt "#69302"
-msgid "to P8.1"
 msgstr ""
 
 #. Setting label for TrueHD Atmos dialogue normalisation defeat

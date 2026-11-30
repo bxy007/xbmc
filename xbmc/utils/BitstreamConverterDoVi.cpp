@@ -422,16 +422,15 @@ inline DOVIELType GetElTypeFromHeader(const DoviRpuDataHeader* header)
   return DOVIELType::TYPE_NONE;
 }
 
-inline void ConvertDoVi(DOVIMode convertMode,
-                        bool firstFrame,
-                        DoviRpuOpaque* opaque,
-                        const DoviRpuDataHeader*& header,
-                        const DoviVdrDmData*& vdrDmData,
-                        CDVDStreamInfo& hints,
-                        CDataCacheCore& dataCacheCore,
-                        uint8_t*& nalBuf,
-                        int32_t& nalSize,
-                        const DoviData*& rpuData)
+inline void ConvertProfile7ToMel(bool firstFrame,
+                                 DoviRpuOpaque* opaque,
+                                 const DoviRpuDataHeader*& header,
+                                 const DoviVdrDmData*& vdrDmData,
+                                 CDVDStreamInfo& hints,
+                                 CDataCacheCore& dataCacheCore,
+                                 uint8_t*& nalBuf,
+                                 int32_t& nalSize,
+                                 const DoviData*& rpuData)
 {
   if (!header || (header->guessed_profile != 7)) return;
 
@@ -443,7 +442,7 @@ inline void ConvertDoVi(DOVIMode convertMode,
     dataCacheCore.SetVideoSourceDoViStreamInfo(doviStreamInfo);
   }
 
-  if (dovi_convert_rpu_with_mode(opaque, convertMode) < 0)
+  if (dovi_convert_rpu_with_mode(opaque, DOVIMode::MODE_TOMEL) < 0)
     return;
 
   dovi_rpu_free_header(header);
@@ -458,12 +457,7 @@ inline void ConvertDoVi(DOVIMode convertMode,
   nalBuf = const_cast<uint8_t*>(rpuData->data);
   nalSize = rpuData->len;
 
-  hints.dovi.el_present_flag = 0; // EL removed in both conversion cases - to MEL and to P8.1
-  if (convertMode == DOVIMode::MODE_TO81)
-  {
-    hints.dovi.dv_profile = 8;
-    hints.dovi.dv_bl_signal_compatibility_id = 1;
-  }
+  hints.dovi.el_present_flag = 0;
 }
 
 inline void AppendCMv40(DOVICMv40Mode cmv40Mode,
@@ -734,17 +728,9 @@ void CBitstreamConverter::ProcessDoViRpu(
         (opaque && headerNeeded) ? dovi_rpu_get_header(opaque) : nullptr;
     const DoviVdrDmData* vdrDmData = opaque ? dovi_rpu_get_vdr_dm_data(opaque) : nullptr;
 
-    if (opaque && (m_convert_dovi != DOVIMode::MODE_NONE))
-      ConvertDoVi(m_convert_dovi,
-                  m_first_frame,
-                  opaque,
-                  header,
-                  vdrDmData,
-                  m_hints,
-                  m_dataCacheCore,
-                  nalBuf,
-                  nalSize,
-                  rpuData);
+    if (opaque && (m_convert_dovi == DOVIMode::MODE_TOMEL))
+      ConvertProfile7ToMel(m_first_frame, opaque, header, vdrDmData, m_hints, m_dataCacheCore,
+                           nalBuf, nalSize, rpuData);
 
     if (m_append_cmv40 != DOVICMv40Mode::CMV40_NONE)
       AppendCMv40(m_append_cmv40,
