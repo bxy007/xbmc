@@ -268,6 +268,7 @@ public:
   void          Abort();
 
   bool          Enable_vadj1();
+  void          SetDoviSourceMetadata(uint16_t sourceMaxPq, uint8_t sourceProfile);
 
   bool          AddData(uint8_t* data,
                         size_t size,
@@ -315,6 +316,7 @@ private:
   std::string   GetDoViCodecFourCC(unsigned int codec_tag) const;
   void          SetProcessInfoVideoDetails();
   void          ResetFrameTimeoutClock();
+  bool          RegisterHdrSession(uint32_t cookie);
   void          RefreshHdrSession();
 
   DllLibAmCodec   *m_dll;
@@ -327,6 +329,11 @@ private:
   bool             m_manageHdr;
   uint32_t         m_hdrSessionCookie{0};
   uint32_t         m_hdrSessionEpoch{0};
+  uint16_t         m_doviSourceMaxPq{0};
+  uint16_t         m_hdrSessionSourceMaxPq{0};
+  uint8_t          m_doviSourceProfile{0};
+  uint8_t          m_hdrSessionSourceProfile{0};
+  std::chrono::steady_clock::time_point m_hdrSessionMetadataRetry{};
   am_private_t    *am_private;
 
   int              m_speed;

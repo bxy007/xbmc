@@ -1503,6 +1503,8 @@ void CBitstreamConverter::Close()
   m_seenHdrVivid = false;
   m_seenHlgAtc = false;
   m_nativeHdr10PlusActive = false;
+  m_doviSourceMaxPq = 0;
+  m_doviSourceProfile = 0;
   m_first_frame = true;
   m_hdrStaticMetadataInfo = {};
   m_annexbHdrStaticDone = false;
@@ -1554,6 +1556,9 @@ bool CBitstreamConverter::Convert(uint8_t* pData, int iSize, double pts)
           m_inputSize = iSize;
           m_inputBuffer = pData;
           ScanAnnexbHdrStaticMetadata(pData, iSize);
+#ifdef HAVE_LIBDOVI
+          ScanAnnexbDoviSourceMetadata(pData, iSize);
+#endif
           if (m_removeHdr10Plus &&
               (m_initial_hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
                m_initial_hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS))
@@ -2371,6 +2376,52 @@ void CBitstreamConverter::ScanAnnexbHdrStaticMetadata(const uint8_t* pData, int 
   else if (++m_annexbHdrStaticScanCount >= HDR_STATIC_SCAN_FRAME_LIMIT)
     m_annexbHdrStaticDone = true;
 }
+
+#ifdef HAVE_LIBDOVI
+void CBitstreamConverter::ScanAnnexbDoviSourceMetadata(const uint8_t* data, int size)
+{
+  const bool needProfile = !m_hints.dovi.dv_profile && !m_doviSourceProfile;
+  if (m_codec != AV_CODEC_ID_HEVC || size < 6 || (m_doviSourceMaxPq && !needProfile) ||
+      (m_initial_hdrType != StreamHdrType::HDR_TYPE_DOLBYVISION &&
+       !(m_hints.dynamicHdrFormats & STREAM_DYN_HDR_DOVI)))
+    return;
+
+  const uint8_t* const end = data + size;
+  for (const uint8_t* start = avc_find_startcode(data, end); start < end;)
+  {
+    const uint8_t* const nal = start + (start[2] == 1 ? 3 : 4);
+    start = avc_find_startcode(nal, end);
+    const uint8_t* nalEnd = start;
+    while (nalEnd > nal && !nalEnd[-1])
+      --nalEnd;
+    if (nalEnd - nal <= 2 || ((nal[0] >> 1) & 0x3f) != HEVC_NAL_UNSPEC62)
+      continue;
+
+    DoviRpuOpaque* rpu = dovi_parse_unspec62_nalu(nal, nalEnd - nal);
+    if (!rpu)
+      continue;
+
+    if (!m_doviSourceMaxPq)
+    {
+      if (const auto* metadata = dovi_rpu_get_vdr_dm_data(rpu))
+      {
+        LatchDoviSourceMaxPq(metadata->source_max_pq);
+        dovi_rpu_free_vdr_dm_data(metadata);
+      }
+    }
+    if (needProfile)
+    {
+      if (const auto* header = dovi_rpu_get_header(rpu))
+      {
+        m_doviSourceProfile = header->guessed_profile;
+        dovi_rpu_free_header(header);
+      }
+    }
+    dovi_rpu_free(rpu);
+    return;
+  }
+}
+#endif
 
 void CBitstreamConverter::StripAnnexbHdr10Plus(const uint8_t* data, int size)
 {

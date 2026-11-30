@@ -2450,6 +2450,18 @@ void CAMLCodec::Reset()
   SetPollDevice(am_private->vcodec.cntl_handle);
 }
 
+bool CAMLCodec::RegisterHdrSession(uint32_t cookie)
+{
+  if (!aml_dv_hdr_session_start(cookie, m_hints.dynamicHdrFormats, m_hdrSessionCookie,
+                                m_doviSourceMaxPq, m_doviSourceProfile))
+    return false;
+
+  m_hdrSessionSourceMaxPq = m_doviSourceMaxPq;
+  m_hdrSessionSourceProfile = m_doviSourceProfile;
+  m_hdrSessionMetadataRetry = {};
+  return true;
+}
+
 void CAMLCodec::RefreshHdrSession()
 {
   if (!m_manageHdr)
@@ -2459,9 +2471,7 @@ void CAMLCodec::RefreshHdrSession()
   const uint32_t cookie = ReadDecoderHdrProperty(fd, HDR_SESSION_COOKIE);
   const uint32_t epoch = cookie ? ReadDecoderHdrProperty(fd, HDR_SESSION_EPOCH) : 0;
   const uint32_t previousCookie = m_hdrSessionCookie;
-  if (cookie && epoch &&
-      (cookie == previousCookie ||
-       aml_dv_hdr_session_start(cookie, m_hints.dynamicHdrFormats, previousCookie)))
+  if (cookie && epoch && (cookie == previousCookie || RegisterHdrSession(cookie)))
   {
     m_hdrSessionCookie = cookie;
     m_hdrSessionEpoch = epoch;
@@ -2474,6 +2484,27 @@ void CAMLCodec::RefreshHdrSession()
   }
   if (previousCookie && m_hdrSessionCookie != previousCookie)
     aml_dv_hdr_session_end(previousCookie);
+}
+
+void CAMLCodec::SetDoviSourceMetadata(uint16_t sourceMaxPq, uint8_t sourceProfile)
+{
+  if (!m_manageHdr)
+    return;
+
+  m_doviSourceMaxPq = sourceMaxPq;
+  m_doviSourceProfile = m_hints.dovi.dv_profile ? m_hints.dovi.dv_profile : sourceProfile;
+
+  if (!m_hdrSessionCookie || (m_hdrSessionSourceMaxPq == m_doviSourceMaxPq &&
+                             m_hdrSessionSourceProfile == m_doviSourceProfile))
+    return;
+
+  // Keep the current policy if a late metadata update fails and retry on a later packet.
+  const auto now = std::chrono::steady_clock::now();
+  if (now < m_hdrSessionMetadataRetry || RegisterHdrSession(m_hdrSessionCookie))
+    return;
+
+  m_hdrSessionMetadataRetry = now + std::chrono::seconds(1);
+  logM(LOGWARNING, "CAMLCodec: cannot update decoder HDR policy for cookie {}", m_hdrSessionCookie);
 }
 
 bool CAMLCodec::AddData(uint8_t* pData,

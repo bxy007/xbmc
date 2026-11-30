@@ -676,6 +676,12 @@ inline void InjectPtsForFel(DOVIMode convertMode,
 }
 } // namespace
 
+void CBitstreamConverter::LatchDoviSourceMaxPq(uint16_t sourceMaxPq)
+{
+  if (!m_doviSourceMaxPq && sourceMaxPq > 0 && sourceMaxPq <= 4095)
+    m_doviSourceMaxPq = sourceMaxPq;
+}
+
 void CBitstreamConverter::ProcessDoViRpuWrap(
   uint8_t* nalBuf,
   int32_t nalSize,
@@ -722,11 +728,16 @@ void CBitstreamConverter::ProcessDoViRpu(
     else
       m_cached_dovi_rpu_in_nal.clear();
 
-    const bool headerNeeded = (m_convert_dovi != DOVIMode::MODE_NONE) ||
-                              (m_append_cmv40 != DOVICMv40Mode::CMV40_NONE);
+    const bool needSourceProfile = !m_hints.dovi.dv_profile && !m_doviSourceProfile;
+    const bool headerNeeded = needSourceProfile || m_convert_dovi != DOVIMode::MODE_NONE ||
+                              m_append_cmv40 != DOVICMv40Mode::CMV40_NONE;
     const DoviRpuDataHeader* header =
         (opaque && headerNeeded) ? dovi_rpu_get_header(opaque) : nullptr;
     const DoviVdrDmData* vdrDmData = opaque ? dovi_rpu_get_vdr_dm_data(opaque) : nullptr;
+    if (vdrDmData)
+      LatchDoviSourceMaxPq(vdrDmData->source_max_pq);
+    if (needSourceProfile && header)
+      m_doviSourceProfile = header->guessed_profile;
 
     if (opaque && (m_convert_dovi == DOVIMode::MODE_TOMEL))
       ConvertProfile7ToMel(m_first_frame, opaque, header, vdrDmData, m_hints, m_dataCacheCore,

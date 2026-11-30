@@ -1399,6 +1399,10 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
       }
     }
 
+    if (m_Codec)
+      m_Codec->SetDoviSourceMetadata(m_bitstream ? m_bitstream->GetDoviSourceMaxPq() : 0,
+                                    m_bitstream ? m_bitstream->GetDoviSourceProfile() : 0);
+
     if (!m_opened)
     {
       if (effectivePts == DVD_NOPTS_VALUE)

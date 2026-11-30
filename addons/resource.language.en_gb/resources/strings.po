@@ -27618,3 +27618,7 @@ msgstr ""
 msgctxt "#69554"
 msgid "Append if frame peak ≤ display peak + headroom.[CR]Missing L2 also triggers append. LLDV uses Always."
 msgstr ""
+
+msgctxt "#69555"
+msgid "Automatic video processor bypass unavailable. Using normal processing"
+msgstr ""

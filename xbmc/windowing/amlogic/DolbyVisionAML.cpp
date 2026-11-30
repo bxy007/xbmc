@@ -3265,6 +3265,9 @@ void ProcessPendingSettingEvents(void*)
     if (const auto profMode = display_profile_mode_for_setting(id))
     {
       aml_dv_queue_profile_refresh(*profMode);
+      if (*profMode != AmlDisplayProfileMode::SDR &&
+          s->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE_VP_AUTO))
+        needHdrPolicy = true;
       needSyncVsvdb = true;
       continue;
     }
@@ -3371,6 +3374,7 @@ void ProcessPendingSettingEvents(void*)
     if (id == CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE_VP_AUTO)
     {
       needSyncVsvdb = true;
+      needHdrPolicy = true;
       continue;
     }
 

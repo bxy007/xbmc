@@ -200,6 +200,8 @@ public:
   const uint8_t* GetExtraData() const;
   int GetExtraSize() const;
   void ResetStartDecode();
+  uint16_t GetDoviSourceMaxPq() const { return m_doviSourceMaxPq; }
+  uint8_t GetDoviSourceProfile() const { return m_doviSourceProfile; }
   void SetAmlogicElStartupGate(bool enabled) { m_amlElStartupGate = enabled; }
   bool CanStartDecode() const;
   void SetAppendCMv40(enum DOVICMv40Mode value) {
@@ -321,6 +323,8 @@ protected:
   void ProcessSeiPrefixWrap(uint8_t *buf, int32_t nal_size, uint8_t **poutbuf, uint32_t& poutbuf_size, Hdr10PlusMetadata& meta, bool& convert_hdr10plus_meta, HdrVividStats& vivid, bool& convert_vivid);
   void ProcessSeiPrefix(uint8_t *buf, int32_t nal_size, uint8_t **poutbuf, int *poutbuf_size, Hdr10PlusMetadata& meta, bool& convert_hdr10plus_meta, HdrVividStats& vivid, bool& convert_vivid);
   void ScanAnnexbHdrStaticMetadata(const uint8_t* pData, int iSize);
+  void ScanAnnexbDoviSourceMetadata(const uint8_t* data, int size);
+  void LatchDoviSourceMaxPq(uint16_t sourceMaxPq);
   void StripAnnexbHdr10Plus(const uint8_t* data, int size);
 
   void ProcessDoViRpuWrap(uint8_t* buf, int32_t nal_size, uint8_t** poutbuf, uint32_t& poutbuf_size, double pts);
@@ -376,6 +380,8 @@ protected:
   bool m_elSpsReady{false};
   bool m_elPpsReady{false};
   unsigned int m_annexbStartScanCount = 0;
+  uint16_t m_doviSourceMaxPq{0};
+  uint8_t m_doviSourceProfile{0};
   enum DOVIMode m_convert_dovi;
   enum DOVICMv40Mode m_append_cmv40;
   enum DOVICMv40AutoThreshold m_cmv40_auto_threshold{CMV40_AUTO_SOURCE};

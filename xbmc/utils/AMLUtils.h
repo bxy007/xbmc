@@ -186,7 +186,11 @@ void aml_dv_set_vs10_mode(AmlVs10Action action);
 bool aml_dv_hdr_policy_supported();
 constexpr int AML_DYN_HDR_DISCARD_METADATA = 7;
 bool aml_dv_hdr_discard_metadata_supported();
-bool aml_dv_hdr_session_start(uint32_t cookie, uint8_t sourceFormats, uint32_t previousCookie);
+bool aml_dv_hdr_session_start(uint32_t cookie,
+                             uint8_t sourceFormats,
+                             uint32_t previousCookie,
+                             uint16_t sourceMaxPq,
+                             uint8_t sourceDvProfile);
 void aml_dv_hdr_session_end(uint32_t cookie);
 void aml_dv_refresh_hdr_policy();
 void aml_dv_service_hdr_route();
@@ -626,7 +630,8 @@ bool aml_tx_matches_wire_plan(const AmlHdmiTxWireState& tx,
                               const AmlHdmiWirePlan& plan,
                               unsigned int expectedEdidGen,
                               const std::string& expectedMode = {},
-                              int expectedFracRate = -1);
+                              int expectedFracRate = -1,
+                              std::optional<unsigned int> signalDvMode = std::nullopt);
 
 class CVariant;
 
