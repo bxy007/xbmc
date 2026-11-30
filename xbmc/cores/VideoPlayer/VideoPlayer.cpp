@@ -741,16 +741,19 @@ int CSelectionStreams::CountType(StreamType type) const
 
 void CVideoPlayer::SetAVChange(std::string from) const
 {
-  if (m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY) &&
-      !static_cast<CDVDInputStreamBluray*>(m_pInputStream.get())->IsOnFeaturePlaylist() &&
-      !m_bdFeatureStable)
+#if defined(HAVE_LIBBLURAY)
+  if (const auto bluray = GetBlurayInputStream())
   {
-    logM(LOGDEBUG, "VideoPlayer::SetAVChange suppressed [{}] - bluray non-feature or unsettled playlist",
-         from);
-    return;
+    const bool ready = bluray->IsNavMode()
+                           ? bluray->IsOnFeaturePlaylist() || m_bdFeatureStable
+                           : m_State.streamsReady;
+    if (!ready)
+    {
+      logM(LOGDEBUG, "VideoPlayer::SetAVChange suppressed [{}] - Blu-ray playback not ready", from);
+      return;
+    }
   }
-
-  CLog::Log(LOGDEBUG, "VideoPlayer::SetAVChange true [{}]", from);
+#endif
 
   if (CServiceBroker::GetDataCacheCore().GetAVChange())
     return; // already set, do not allow set again until done.
@@ -758,6 +761,7 @@ void CVideoPlayer::SetAVChange(std::string from) const
   const uint64_t generation = CServiceBroker::GetDataCacheCore().NextAVChangeGeneration();
   CServiceBroker::GetDataCacheCore().SetAVChange(true);
   CServiceBroker::GetDataCacheCore().SetAVChangeExtended(true);
+  CLog::Log(LOGDEBUG, "VideoPlayer::SetAVChange true [{}]", from);
 
   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
   const int codecLogoTimeout = settings->GetSetting(CSettings::SETTING_COREELEC_CODECLOGO_TIMEOUT)
@@ -1878,6 +1882,9 @@ void CVideoPlayer::Prepare()
   m_navStopped = false;
   m_discAudioPick = false;
   m_discSubtitlePending = false;
+  m_bdFeatureTagsFired = false;
+  m_bdFeatureActiveSince = 0.0;
+  m_bdFeatureStable = false;
   m_offset_pts = 0;
   ++m_continuityEpoch;
   m_CurrentAudio.lastdts = DVD_NOPTS_VALUE;
@@ -3676,6 +3683,10 @@ void CVideoPlayer::ReportAVStarted()
   if (m_blurayMenu)
     m_HasVideo = true;
 
+  m_State.streamsReady = true;
+  if (const auto bluray = GetBlurayInputStream(); bluray && !bluray->IsNavMode())
+    SetAVChange("BlurayTitleStart");
+
   // m_subtitleSeekGate.Set(7000ms);
   if (m_playerOptions.fullscreen)
   {
@@ -3687,7 +3698,6 @@ void CVideoPlayer::ReportAVStarted()
   m_outboundEvents->Submit([=]() {
     cb->OnAVStarted(fileItem);
   });
-  m_State.streamsReady = true;
 }
 
 void CVideoPlayer::HandlePlaySpeed()
@@ -7785,9 +7795,9 @@ void CVideoPlayer::UpdatePlayState(double timeout)
   m_parseCaptions = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
       CSettings::SETTING_SUBTITLES_PARSECAPTIONS);
 
-  if (m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY))
+#if defined(HAVE_LIBBLURAY)
+  if (const auto bluray = GetBlurayInputStream(); bluray && bluray->IsNavMode())
   {
-    auto* bluray = static_cast<CDVDInputStreamBluray*>(m_pInputStream.get());
     const bool feature = bluray->IsFeaturePlaylistActive();
     if (feature)
     {
@@ -7815,6 +7825,7 @@ void CVideoPlayer::UpdatePlayState(double timeout)
       SetAVChange("FeatureStart");
     }
   }
+#endif
 
   state.dts = DVD_NOPTS_VALUE;
   if (m_CurrentVideo.dts != DVD_NOPTS_VALUE)
