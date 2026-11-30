@@ -3539,6 +3539,18 @@ void CDVDDemuxFFmpeg::FindDolbyVisionLayers()
 
   for (const AVStream* enhancement : enhancements)
   {
+#ifdef HAVE_LIBBLURAY
+    // Match AddStream's PlayItem filter before marking the base as dual-layer.
+    if (bluray && enhancement->id == HDMV_PID_VIDEO_EL &&
+        !bluray->ListsEnhancementLayer(enhancement->id))
+    {
+      CLog::Log(LOGWARNING,
+                "Blu-ray PlayItem does not list Dolby Vision enhancement stream {} (PID 0x{:04x}). "
+                "Skipping dual-layer pairing",
+                enhancement->index, enhancement->id);
+      continue;
+    }
+#endif
     const auto* dependency = av_dict_get(enhancement->metadata, "dovi_dependency_pid", nullptr, 0);
     int basePid = -1;
     if (dependency)
