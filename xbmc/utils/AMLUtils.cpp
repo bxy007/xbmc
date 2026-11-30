@@ -5200,11 +5200,12 @@ static bool aml_display_edid_ready()
 
 unsigned int aml_vs10_by_setting(const std::string setting)
 {
+  const auto s = settings();
   const bool isSdrSetting =
       (setting == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR8 ||
        setting == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR10);
 
-  const unsigned int mode = static_cast<unsigned int>(settings()->GetInt(setting));
+  const unsigned int mode = static_cast<unsigned int>(s->GetInt(setting));
   if (mode == DOLBY_VISION_OUTPUT_MODE_IPT || mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)
   {
     if (aml_display_edid_ready())
@@ -5214,8 +5215,14 @@ unsigned int aml_vs10_by_setting(const std::string setting)
       {
         if (isSdrSetting)
           return DOLBY_VISION_OUTPUT_MODE_BYPASS;
-        return aml_display_support_hdr_pq() ? DOLBY_VISION_OUTPUT_MODE_HDR10
-                                            : DOLBY_VISION_OUTPUT_MODE_SDR10;
+        const bool hdrPq = aml_display_support_hdr_pq();
+        if (hdrPq && setting == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_DV)
+        {
+          const int vp = s->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR);
+          if (vp == 1 || vp == 2)
+            return mode; // The VP uses IPT internally for HDR10 output.
+        }
+        return hdrPq ? DOLBY_VISION_OUTPUT_MODE_HDR10 : DOLBY_VISION_OUTPUT_MODE_SDR10;
       }
     }
   }

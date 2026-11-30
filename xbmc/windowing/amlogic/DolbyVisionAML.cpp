@@ -2622,6 +2622,7 @@ static void migrate_output_layout()
       const int hdrFmt = (oldType == DV_TYPE_PLAYER_LED_HDR2) ? AML_HDMI_FMT_422_12BIT
                                                               : AML_HDMI_FMT_444_12BIT;
       s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_HDR_HDMI_FORMAT, hdrFmt);
+      const bool manualHdrVp = oldVp == 1 || oldVp == 2;
 
       const char* vs10Keys[] = {
           CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR8,
@@ -2633,6 +2634,9 @@ static void migrate_output_layout()
       };
       for (const char* key : vs10Keys)
       {
+        // Manual VP1/VP2 use IPT internally to output HDR10 from Dolby Vision.
+        if (manualHdrVp && key == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_DV)
+          continue;
         const int val = s->GetInt(key);
         if (val == static_cast<int>(DOLBY_VISION_OUTPUT_MODE_IPT) ||
             val == static_cast<int>(DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL))
