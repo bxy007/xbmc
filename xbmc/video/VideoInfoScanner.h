@@ -252,6 +252,8 @@ namespace VIDEO
     std::set<int> m_pathsToClean;
 
   private:
+    bool IsCancelled() const;
+
     static void AddLocalItemArtwork(CGUIListItem::ArtMap& itemArt,
       const std::vector<std::string>& wantedArtTypes, const std::string& itemPath,
       bool addAll, bool exactName);

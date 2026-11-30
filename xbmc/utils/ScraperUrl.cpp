@@ -18,6 +18,7 @@
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/CharsetDetection.h"
+#include "utils/JobManager.h"
 #include "utils/Mime.h"
 #include "utils/StringUtils.h"
 #include "utils/XBMCTinyXML.h"
@@ -302,7 +303,14 @@ bool CScraperUrl::Get(const SUrlEntry& scrURL,
                       XFILE::CCurlFile& http,
                       const std::string& cacheContext)
 {
+  const auto jobs = CServiceBroker::GetJobManager();
+  if (jobs && !jobs->IsRunning())
+    return false;
+
   CURL url(scrURL.m_url);
+  if (url.IsProtocol("http") || url.IsProtocol("https"))
+    url.SetProtocolOption("cancelonshutdown", "true");
+
   http.SetReferer(scrURL.m_spoof);
   std::string strCachePath;
 
@@ -335,6 +343,10 @@ bool CScraperUrl::Get(const SUrlEntry& scrURL,
       return false;
   }
   else if (!http.Get(url.Get(), strHTML1))
+    return false;
+
+  // A cancelled read may still have returned buffered bytes.
+  if (jobs && !jobs->IsRunning())
     return false;
 
   strHTML = strHTML1;

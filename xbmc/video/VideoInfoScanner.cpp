@@ -37,6 +37,7 @@
 #include "tags/VideoInfoTagLoaderFactory.h"
 #include "utils/Digest.h"
 #include "utils/FileExtensionProvider.h"
+#include "utils/JobManager.h"
 #include "utils/RegExp.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
@@ -96,7 +97,8 @@ namespace VIDEO
       if (m_bClean && m_pathsToScan.empty())
       {
         std::set<int> paths;
-        m_database.CleanDatabase(m_handle, paths, false);
+        if (!IsCancelled())
+          m_database.CleanDatabase(m_handle, paths, false);
 
         if (m_handle)
           m_handle->MarkFinished();
@@ -132,7 +134,7 @@ namespace VIDEO
          * occurs.
          */
         std::string directory = *m_pathsToScan.begin();
-        if (m_bStop)
+        if (IsCancelled())
         {
           bCancelled = true;
         }
@@ -151,7 +153,7 @@ namespace VIDEO
           bCancelled = true;
       }
 
-      if (!bCancelled)
+      if (!bCancelled && !IsCancelled())
       {
         if (m_bClean)
           m_database.CleanDatabase(m_handle, m_pathsToClean, false);
@@ -188,6 +190,9 @@ namespace VIDEO
 
   void CVideoInfoScanner::Start(const std::string& strDirectory, bool scanAll)
   {
+    if (IsCancelled())
+      return;
+
     m_strStartDir = strDirectory;
     m_scanAll = scanAll;
     m_pathsToScan.clear();
@@ -217,6 +222,9 @@ namespace VIDEO
       }
     }
     m_database.Close();
+    if (IsCancelled())
+      return;
+
     m_bClean = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bVideoLibraryCleanOnUpdate;
 
     m_bRunning = true;
@@ -231,6 +239,15 @@ namespace VIDEO
     m_bStop = true;
   }
 
+  bool CVideoInfoScanner::IsCancelled() const
+  {
+    if (m_bStop)
+      return true;
+
+    const auto jobs = CServiceBroker::GetJobManager();
+    return jobs && !jobs->IsRunning();
+  }
+
   static void OnDirectoryScanned(const std::string& strDirectory)
   {
     CGUIMessage msg(GUI_MSG_DIRECTORY_SCANNED, 0, 0, 0);
@@ -240,6 +257,9 @@ namespace VIDEO
 
   bool CVideoInfoScanner::DoScan(const std::string& strDirectory)
   {
+    if (IsCancelled())
+      return false;
+
     if (m_handle)
     {
       m_handle->SetText(g_localizeStrings.Get(20415));
@@ -386,13 +406,19 @@ namespace VIDEO
         items.SetPath(URIUtils::GetParentPath(item->GetPath()));
       }
     }
+    if (IsCancelled())
+      return false;
+
     bool foundSomething = false;
     if (!bSkip)
     {
       foundSomething = RetrieveVideoInfo(items, settings.parent_name_root, content);
+      if (IsCancelled())
+        return false;
+
       if (foundSomething)
       {
-        if (!m_bStop && (content == CONTENT_MOVIES || content == CONTENT_MUSICVIDEOS))
+        if (content == CONTENT_MOVIES || content == CONTENT_MUSICVIDEOS)
         {
           m_database.SetPathHash(strDirectory, hash);
           if (m_bClean)
@@ -421,7 +447,7 @@ namespace VIDEO
     {
       CFileItemPtr pItem = items[i];
 
-      if (m_bStop)
+      if (IsCancelled())
         break;
 
       // add video extras to library
@@ -447,11 +473,14 @@ namespace VIDEO
         }
       }
     }
-    return !m_bStop;
+    return !IsCancelled();
   }
 
   bool CVideoInfoScanner::RetrieveVideoInfo(CFileItemList& items, bool bDirNames, CONTENT_TYPE content, bool useLocal, CScraperUrl* pURL, bool fetchEpisodes, CGUIDialogProgress* pDlgProgress)
   {
+    if (IsCancelled())
+      return false;
+
     if (pDlgProgress)
     {
       if (items.Size() > 1 || (items[0]->m_bIsFolder && fetchEpisodes))
@@ -469,7 +498,7 @@ namespace VIDEO
 
     bool FoundSomeInfo = false;
     std::vector<int> seenPaths;
-    for (int i = 0; i < items.Size(); ++i)
+    for (int i = 0; i < items.Size() && !IsCancelled(); ++i)
     {
       CFileItemPtr pItem = items[i];
 
@@ -514,6 +543,9 @@ namespace VIDEO
         FoundSomeInfo = false;
         break;
       }
+      if (IsCancelled())
+        break;
+
       if (ret == INFO_CANCELLED || ret == INFO_ERROR)
       {
         CLog::Log(LOGWARNING,
@@ -558,7 +590,7 @@ namespace VIDEO
         seenPaths.push_back(m_database.GetPathId(pItem->GetPath()));
     }
 
-    if (content == CONTENT_TVSHOWS && ! seenPaths.empty())
+    if (!IsCancelled() && content == CONTENT_TVSHOWS && !seenPaths.empty())
     {
       std::vector<std::pair<int, std::string>> libPaths;
       m_database.GetSubPaths(items.GetPath(), libPaths);
@@ -572,7 +604,7 @@ namespace VIDEO
       pDlgProgress->ShowProgressBar(false);
 
     m_database.Close();
-    return FoundSomeInfo;
+    return !IsCancelled() && FoundSomeInfo;
   }
 
   CInfoScanner::INFO_RET
@@ -615,7 +647,7 @@ namespace VIDEO
     if (idTvShow > -1 && (!isSeason || idSeason > -1) && (fetchEpisodes || !pItem->m_bIsFolder))
     {
       INFO_RET ret = RetrieveInfoForEpisodes(pItem, idTvShow, info2, useLocal, pDlgProgress);
-      if (ret == INFO_ADDED)
+      if (ret == INFO_ADDED && !IsCancelled())
         m_database.SetPathHash(strPath, pItem->GetProperty("hash").asString());
       return ret;
     }
@@ -644,7 +676,7 @@ namespace VIDEO
       if (fetchEpisodes)
       {
         INFO_RET ret = RetrieveInfoForEpisodes(pItem, lResult, info2, useLocal, pDlgProgress);
-        if (ret == INFO_ADDED)
+        if (ret == INFO_ADDED && !IsCancelled())
           m_database.SetPathHash(pItem->GetPath(), pItem->GetProperty("hash").asString());
         return ret;
       }
@@ -685,7 +717,7 @@ namespace VIDEO
         if (fetchEpisodes)
         {
           INFO_RET ret = RetrieveInfoForEpisodes(pItem, lResult, info2, useLocal, pDlgProgress, true);
-          if (ret == INFO_ADDED)
+          if (ret == INFO_ADDED && !IsCancelled())
           {
             m_database.SetPathHash(pItem->GetPath(), pItem->GetProperty("hash").asString());
             return INFO_ADDED;
@@ -716,7 +748,7 @@ namespace VIDEO
     if (fetchEpisodes)
     {
       INFO_RET ret = RetrieveInfoForEpisodes(pItem, lResult, info2, useLocal, pDlgProgress, true);
-      if (ret == INFO_ADDED)
+      if (ret == INFO_ADDED && !IsCancelled())
         m_database.SetPathHash(pItem->GetPath(), pItem->GetProperty("hash").asString());
     }
     return INFO_ADDED;
@@ -927,19 +959,24 @@ namespace VIDEO
                                              CGUIDialogProgress *progress,
                                              bool alreadyHasArt)
   {
+    if (IsCancelled())
+      return INFO_CANCELLED;
+
     // enumerate episodes
     EPISODELIST files;
-    if (!EnumerateSeriesFolder(item, files))
+    const bool enumerated = EnumerateSeriesFolder(item, files);
+    if (IsCancelled() || (progress && progress->IsCanceled()))
+      return INFO_CANCELLED;
+    if (!enumerated)
       return INFO_HAVE_ALREADY;
     if (files.empty()) // no update or no files
       return INFO_NOT_NEEDED;
 
-    if (m_bStop || (progress && progress->IsCanceled()))
-      return INFO_CANCELLED;
-
     CVideoInfoTag showInfo;
     m_database.GetTvShowInfo("", showInfo, showID);
     INFO_RET ret = OnProcessSeriesFolder(files, scraper, useLocal, showInfo, progress);
+    if (IsCancelled())
+      return INFO_CANCELLED;
 
     if (ret == INFO_ADDED)
     {
@@ -956,6 +993,9 @@ namespace VIDEO
           CVideoInfoDownloader loader(scraper);
           CVideoInfoTag tag{showInfo};
           loader.GetArtwork(tag);
+          if (IsCancelled())
+            return INFO_CANCELLED;
+
           showInfo.m_strPictureURL = tag.m_strPictureURL;
         }
         GetSeasonThumbs(showInfo, seasonArt, CVideoThumbLoader::GetArtTypes(MediaTypeSeason), useLocal && !item->IsPlugin());
@@ -1962,7 +2002,7 @@ namespace VIDEO
       if (m_handle)
         m_handle->SetPercentage(100.f*iCurr++/iMax);
 
-      if ((pDlgProgress && pDlgProgress->IsCanceled()) || m_bStop)
+      if ((pDlgProgress && pDlgProgress->IsCanceled()) || IsCancelled())
         return INFO_CANCELLED;
 
       if (m_database.GetEpisodeId(file->strPath, file->iEpisode, file->iSeason) > -1)
@@ -2016,7 +2056,10 @@ namespace VIDEO
           }
 
           CVideoInfoDownloader imdb(scraper);
-          if (!imdb.GetEpisodeList(url, episodes))
+          const bool fetched = imdb.GetEpisodeList(url, episodes);
+          if (IsCancelled())
+            return INFO_CANCELLED;
+          if (!fetched)
             return INFO_NOT_FOUND;
 
           hasEpisodeGuide = true;
@@ -2136,7 +2179,11 @@ namespace VIDEO
         CVideoInfoDownloader imdb(scraper);
         CFileItem item;
         item.SetPath(file->strPath);
-        if (!imdb.GetEpisodeDetails(guide->cScraperUrl, *item.GetVideoInfoTag(), pDlgProgress))
+        const bool fetched =
+            imdb.GetEpisodeDetails(guide->cScraperUrl, *item.GetVideoInfoTag(), pDlgProgress);
+        if (IsCancelled())
+          return INFO_CANCELLED;
+        if (!fetched)
           return INFO_NOT_FOUND; //! @todo should we just skip to the next episode?
 
         // Only set season/epnum from filename when it is not already set by a scraper
@@ -2166,6 +2213,9 @@ namespace VIDEO
                                      const ScraperPtr& scraper,
                                      IVideoInfoTagLoader* loader,
                                      CGUIDialogProgress* pDialog /* = NULL */) const {
+    if (IsCancelled())
+      return false;
+
     CVideoInfoTag movieDetails;
 
     if (m_handle && !url.GetTitle().empty())
@@ -2173,6 +2223,8 @@ namespace VIDEO
 
     CVideoInfoDownloader imdb(scraper);
     bool ret = imdb.GetDetails(uniqueIDs, url, movieDetails, pDialog);
+    if (IsCancelled())
+      return false;
 
     if (ret)
     {
@@ -2431,6 +2483,10 @@ namespace VIDEO
 
   bool CVideoInfoScanner::DownloadFailed(CGUIDialogProgress* pDialog)
   {
+    const auto jobs = CServiceBroker::GetJobManager();
+    if (jobs && !jobs->IsRunning())
+      return false;
+
     if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bVideoScannerIgnoreErrors)
       return true;
 
@@ -2444,6 +2500,9 @@ namespace VIDEO
   }
 
   bool CVideoInfoScanner::ProgressCancelled(CGUIDialogProgress* progress, int heading, const std::string &line1) const {
+    if (IsCancelled())
+      return true;
+
     if (progress)
     {
       progress->SetHeading(CVariant{heading});
@@ -2451,15 +2510,20 @@ namespace VIDEO
       progress->Progress();
       return progress->IsCanceled();
     }
-    return m_bStop;
+    return false;
   }
 
   int CVideoInfoScanner::FindVideo(const std::string &title, int year, const ScraperPtr &scraper, CScraperUrl &url, CGUIDialogProgress *progress)
   {
+    if (IsCancelled())
+      return -1;
+
     MOVIELIST movielist;
     CVideoInfoDownloader imdb(scraper);
     int returncode = imdb.FindMovie(title, year, movielist, progress);
-    if (returncode < 0 || (returncode == 0 && (m_bStop || !DownloadFailed(progress))))
+    if (IsCancelled())
+      return -1;
+    if (returncode < 0 || (returncode == 0 && !DownloadFailed(progress)))
     { // scraper reported an error, or we had an error and user wants to cancel the scan
       m_bStop = true;
       return -1; // cancelled

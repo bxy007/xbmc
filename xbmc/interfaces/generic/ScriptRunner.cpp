@@ -10,6 +10,8 @@
 
 #include "ServiceBroker.h"
 #include "URL.h"
+#include "addons/IAddon.h"
+#include "addons/addoninfo/AddonType.h"
 #include "dialogs/GUIDialogBusy.h"
 #include "dialogs/GUIDialogProgress.h"
 #include "guilib/GUIComponent.h"
@@ -18,6 +20,7 @@
 #include "interfaces/generic/ScriptInvocationManager.h"
 #include "messaging/ApplicationMessenger.h"
 #include "threads/SystemClock.h"
+#include "utils/JobManager.h"
 #include "utils/StringUtils.h"
 #include "utils/log.h"
 
@@ -150,16 +153,36 @@ bool CScriptRunner::WaitOnScriptResult(int scriptId,
   }
   else
   {
+    using ADDON::AddonType;
+    const bool scraper =
+        m_addon && (m_addon->HasType(AddonType::SCRAPER_ALBUMS) ||
+                    m_addon->HasType(AddonType::SCRAPER_ARTISTS) ||
+                    m_addon->HasType(AddonType::SCRAPER_MOVIES) ||
+                    m_addon->HasType(AddonType::SCRAPER_MUSICVIDEOS) ||
+                    m_addon->HasType(AddonType::SCRAPER_TVSHOWS));
+    const auto jobs = scraper ? CServiceBroker::GetJobManager() : nullptr;
+    const auto shuttingDown = [jobs] { return jobs && !jobs->IsRunning(); };
+
     // wait for the script to finish or be cancelled
-    while (!IsCancelled() && CScriptInvocationManager::GetInstance().IsRunning(scriptId) &&
+    while (!shuttingDown() && !IsCancelled() &&
+           CScriptInvocationManager::GetInstance().IsRunning(scriptId) &&
            !m_scriptDone.Wait(20ms))
       ;
 
     // give the script 30 seconds to exit before we attempt to stop it
     XbmcThreads::EndTime<> timer(30s);
-    while (!timer.IsTimePast() && CScriptInvocationManager::GetInstance().IsRunning(scriptId) &&
+    while (!shuttingDown() && !timer.IsTimePast() &&
+           CScriptInvocationManager::GetInstance().IsRunning(scriptId) &&
            !m_scriptDone.Wait(20ms))
       ;
+
+    // The caller removes the callback handle. Stop() will handle any remaining scripts
+    // after the job workers have exited, without holding up a worker on Python.
+    if (shuttingDown())
+    {
+      CLog::Log(LOGINFO, "Cancelling scraper {} during shutdown", name);
+      return false;
+    }
   }
 
   if (cancelled || IsCancelled())

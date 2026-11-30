@@ -47,6 +47,7 @@
 #include "utils/Digest.h"
 #include "utils/FileExtensionProvider.h"
 #include "utils/FileUtils.h"
+#include "utils/JobManager.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/Variant.h"
@@ -62,6 +63,15 @@ using namespace MUSIC_GRABBER;
 using namespace ADDON;
 using KODI::UTILITY::CDigest;
 
+namespace
+{
+bool IsShuttingDown()
+{
+  const auto jobs = CServiceBroker::GetJobManager();
+  return jobs && !jobs->IsRunning();
+}
+}
+
 CMusicInfoScanner::CMusicInfoScanner()
 : m_fileCountReader(this, "MusicFileCounter")
 {
@@ -75,6 +85,12 @@ CMusicInfoScanner::~CMusicInfoScanner() = default;
 
 void CMusicInfoScanner::Process()
 {
+  if (IsShuttingDown())
+  {
+    m_bRunning = false;
+    return;
+  }
+
   m_bStop = false;
   CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::AudioLibrary, "OnScanStarted");
   try
@@ -90,7 +106,8 @@ void CMusicInfoScanner::Process()
     // check if we only need to perform a cleaning
     if (m_bClean && m_pathsToScan.empty())
     {
-      CMusicLibraryQueue::GetInstance().CleanLibrary(false);
+      if (!IsShuttingDown())
+        CMusicLibraryQueue::GetInstance().CleanLibrary(false);
       m_handle = nullptr;
       m_bRunning = false;
 
@@ -125,6 +142,9 @@ void CMusicInfoScanner::Process()
       bool commit = true;
       for (const auto& it : m_pathsToScan)
       {
+        if (IsShuttingDown())
+          break;
+
         if (!CDirectory::Exists(it) && !m_bClean)
         {
           /*
@@ -152,7 +172,7 @@ void CMusicInfoScanner::Process()
                 CSettings::MUSICLIBRARY_ARTWORK_LEVEL_NONE)
               RetrieveLocalArt();
 
-            if (m_flags & SCAN_ONLINE)
+            if ((m_flags & SCAN_ONLINE) && !IsShuttingDown())
               // Download additional album and artist information for the recently added albums.
               // This also identifies any local artist art if it exists, and gives it priority,
               // otherwise it is set to the first available from the remote art that was scraped.
@@ -166,7 +186,7 @@ void CMusicInfoScanner::Process()
         }
       }
 
-      if (commit)
+      if (commit && !IsShuttingDown())
       {
         CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetLibraryInfoProvider().ResetLibraryBools();
 
@@ -200,7 +220,7 @@ void CMusicInfoScanner::Process()
     }
     if (m_scanType == 1) // load album info
     {
-      for (auto it = m_pathsToScan.begin(); it != m_pathsToScan.end(); ++it)
+      for (auto it = m_pathsToScan.begin(); it != m_pathsToScan.end() && !IsShuttingDown(); ++it)
       {
         CQueryParams params;
         CDirectoryNode::GetDatabaseInfo(*it, params);
@@ -231,7 +251,7 @@ void CMusicInfoScanner::Process()
     }
     if (m_scanType == 2) // load artist info
     {
-      for (auto it = m_pathsToScan.begin(); it != m_pathsToScan.end(); ++it)
+      for (auto it = m_pathsToScan.begin(); it != m_pathsToScan.end() && !IsShuttingDown(); ++it)
       {
         CQueryParams params;
         CDirectoryNode::GetDatabaseInfo(*it, params);
@@ -263,7 +283,8 @@ void CMusicInfoScanner::Process()
       }
     }
     //propagate artist sort names to albums and songs
-    if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bMusicLibraryArtistSortOnUpdate)
+    if (!IsShuttingDown() &&
+        CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bMusicLibraryArtistSortOnUpdate)
       m_musicDatabase.UpdateArtistSortNames();
   }
   catch (...)
@@ -467,6 +488,9 @@ static std::string Prettify(const std::string& strDirectory)
 
 bool CMusicInfoScanner::DoScan(const std::string& strDirectory)
 {
+  if (IsShuttingDown())
+    return false;
+
   if (m_handle)
   {
     m_handle->SetTitle(g_localizeStrings.Get(506)); //"Checking media files..."
@@ -491,6 +515,10 @@ bool CMusicInfoScanner::DoScan(const std::string& strDirectory)
   // load subfolder
   CFileItemList items;
   CDirectory::GetDirectory(strDirectory, items, CServiceBroker::GetFileExtensionProvider().GetMusicExtensions() + "|.jpg|.tbn|.lrc|.cdg", DIR_FLAG_DEFAULTS);
+
+  // Finish the existing remove-and-replace operation once it has started.
+  if (IsShuttingDown())
+    return false;
 
   // sort and get the path hash.  Note that we don't filter .cue sheet items here as we want
   // to detect changes in the .cue sheet as well.  The .cue sheet items only need filtering
@@ -547,7 +575,7 @@ bool CMusicInfoScanner::DoScan(const std::string& strDirectory)
   {
     CFileItemPtr pItem = items[i];
 
-    if (m_bStop)
+    if (m_bStop || IsShuttingDown())
       break;
     // if we have a directory item (non-playlist) we then recurse into that folder
     if (pItem->m_bIsFolder && !pItem->IsParentFolder() && !pItem->IsPlayList())
@@ -559,7 +587,7 @@ bool CMusicInfoScanner::DoScan(const std::string& strDirectory)
       }
     }
   }
-  return !m_bStop;
+  return !m_bStop && !IsShuttingDown();
 }
 
 CInfoScanner::INFO_RET CMusicInfoScanner::ScanTags(const CFileItemList& items,
@@ -1294,11 +1322,14 @@ CMusicInfoScanner::UpdateDatabaseAlbumInfo(CAlbum& album,
   std::string origAlbum(album.strAlbum);
 
   bool stop(false);
-  while (!stop)
+  while (!stop && !IsShuttingDown())
   {
     stop = true;
     CLog::Log(LOGDEBUG, "{} downloading info for: {}", __FUNCTION__, album.strAlbum);
     albumDownloadStatus = DownloadAlbumInfo(album, scraper, albumInfo, !bAllowSelection, pDialog);
+    if (IsShuttingDown())
+      break;
+
     if (albumDownloadStatus == INFO_NOT_FOUND)
     {
       if (pDialog && bAllowSelection)
@@ -1336,6 +1367,9 @@ CMusicInfoScanner::UpdateDatabaseAlbumInfo(CAlbum& album,
   // to get info but should not change outside merge
   album.strAlbum = origAlbum;
   album.strArtistDesc = origArtist;
+
+  if (IsShuttingDown())
+    return INFO_CANCELLED;
 
   if (albumDownloadStatus == INFO_ADDED)
   {
@@ -1375,11 +1409,14 @@ CMusicInfoScanner::UpdateDatabaseArtistInfo(CArtist& artist,
   std::string origArtist(artist.strArtist);
 
   bool stop(false);
-  while (!stop)
+  while (!stop && !IsShuttingDown())
   {
     stop = true;
     CLog::Log(LOGDEBUG, "{} downloading info for: {}", __FUNCTION__, artist.strArtist);
     artistDownloadStatus = DownloadArtistInfo(artist, scraper, artistInfo, !bAllowSelection, pDialog);
+    if (IsShuttingDown())
+      break;
+
     if (artistDownloadStatus == INFO_NOT_FOUND)
     {
       if (pDialog && bAllowSelection)
@@ -1405,6 +1442,9 @@ CMusicInfoScanner::UpdateDatabaseArtistInfo(CArtist& artist,
   // Restore original artist name, possibly changed by manual entry to get info
   // but should not change outside merge
   artist.strArtist = origArtist;
+
+  if (IsShuttingDown())
+    return INFO_CANCELLED;
 
   if (artistDownloadStatus == INFO_ADDED)
   {
@@ -1530,6 +1570,9 @@ CMusicInfoScanner::DownloadAlbumInfo(const CAlbum& album,
     return INFO_ERROR;
   }
 
+  if (IsShuttingDown())
+    return INFO_CANCELLED;
+
   if (!scraper.GetAlbumCount())
   {
     scraper.FindAlbumInfo(album.strAlbum, album.GetAlbumArtistString());
@@ -1552,6 +1595,9 @@ CMusicInfoScanner::DownloadAlbumInfo(const CAlbum& album,
     if (!info->IsPython())
       ScannerWait(1000);
   }
+
+  if (IsShuttingDown())
+    return INFO_CANCELLED;
 
   CGUIDialogSelect *pDlg = nullptr;
   int iSelectedAlbum=0;
@@ -1674,6 +1720,9 @@ CMusicInfoScanner::DownloadAlbumInfo(const CAlbum& album,
       return INFO_NOT_FOUND;
 
   }
+
+  if (IsShuttingDown())
+    return INFO_CANCELLED;
 
   scraper.LoadAlbumInfo(iSelectedAlbum);
   while (!scraper.Completed())
@@ -1804,6 +1853,9 @@ CMusicInfoScanner::DownloadArtistInfo(const CArtist& artist,
       CLog::Log(LOGERROR, "Unable to find an url in nfo file: {}", strNfo);
   }
 
+  if (IsShuttingDown())
+    return INFO_CANCELLED;
+
   if (!scraper.GetArtistCount())
   {
     scraper.FindArtistInfo(artist.strArtist);
@@ -1826,6 +1878,9 @@ CMusicInfoScanner::DownloadArtistInfo(const CArtist& artist,
     if (!info->IsPython())
       ScannerWait(1000);
   }
+
+  if (IsShuttingDown())
+    return INFO_CANCELLED;
 
   int iSelectedArtist = 0;
   if (result == CInfoScanner::NO_NFO && !bMusicBrainz)
@@ -1901,6 +1956,9 @@ CMusicInfoScanner::DownloadArtistInfo(const CArtist& artist,
   */
   if (!info->IsPython())
     ScannerWait(1000);
+
+  if (IsShuttingDown())
+    return INFO_CANCELLED;
 
   scraper.LoadArtistInfo(iSelectedArtist, artist.strArtist);
   while (!scraper.Completed())
@@ -2311,6 +2369,9 @@ void CMusicInfoScanner::Run()
 // Recurse through all folders we scan and count files
 int CMusicInfoScanner::CountFilesRecursively(const std::string& strPath, int depth)
 {
+  if (IsShuttingDown())
+    return 0;
+
   static constexpr int MAX_COUNT_DEPTH{256};
   if (depth >= MAX_COUNT_DEPTH)
   {
