@@ -1310,7 +1310,14 @@ std::string URIUtils::GetBlurayPath(const std::string& path, bool isDiscImage)
     newPath = url.Get();
   }
   else if (IsBDFile(path))
+  {
     newPath = GetDiscBasePath(path);
+    std::string folder{newPath};
+    RemoveSlashAtEnd(folder);
+    // libbluray resolves BDMV paths relative to the disc root.
+    if (StringUtils::EqualsNoCase(GetFileName(folder), "BDMV"))
+      newPath = GetParentPath(folder);
+  }
 
   if (!newPath.empty())
   {
