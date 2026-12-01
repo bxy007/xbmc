@@ -22,10 +22,14 @@
 
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
+#define KODI_FRAGMENT_PRECISION highp
 #else
 precision mediump float;
+#define KODI_FRAGMENT_PRECISION mediump
 #endif
-#if defined(KODI_PREMULTIPLIED_ALPHA) && (defined(KODI_TRANSFER_PQ) || defined(KODI_HDR_PGS_PQ_OUTPUT))
+#if defined(KODI_HDR_PGS_SDR_OUTPUT)
+uniform KODI_FRAGMENT_PRECISION sampler2D m_samp0;
+#elif defined(KODI_PREMULTIPLIED_ALPHA) && (defined(KODI_TRANSFER_PQ) || defined(KODI_HDR_PGS_PQ_OUTPUT))
 uniform highp sampler2D m_samp0;
 #else
 uniform sampler2D m_samp0;
@@ -42,7 +46,7 @@ uniform float m_sdrPgsPeak;
 uniform float m_sdrPgsSaturation;
 #endif
 
-highp float interleavedGradientNoise(highp vec2 co)
+KODI_FRAGMENT_PRECISION float interleavedGradientNoise(KODI_FRAGMENT_PRECISION vec2 co)
 {
   // Stable screen-space noise for dithering with lower ALU cost than sin-based hashing.
   return fract(52.9829189 * fract(0.06711056 * co.x + 0.00583715 * co.y));
@@ -125,7 +129,7 @@ vec3 convertGuiForPqOutput(vec3 x)
   return clamp(x, vec3(0.0), vec3(1.0));
 }
 
-#if defined(KODI_HDR_PGS_PQ_OUTPUT) || defined(KODI_HDR_PGS_SDR_OUTPUT)
+#if defined(KODI_HDR_PGS_PQ_OUTPUT)
 vec3 decodePQ(vec3 x)
 {
   const float ST2084_m1 = 2610.0 / (4096.0 * 4.0);
@@ -140,9 +144,7 @@ vec3 decodePQ(vec3 x)
   vec3 den = max(vec3(ST2084_c2) - vec3(ST2084_c3) * p, vec3(1e-6));
   return pow(max(num / den, vec3(1e-10)), vec3(1.0 / ST2084_m1));
 }
-#endif
 
-#if defined(KODI_HDR_PGS_PQ_OUTPUT)
 vec3 encodePQ(vec3 x)
 {
   const float ST2084_m1 = 2610.0 / (4096.0 * 4.0);
@@ -217,24 +219,66 @@ vec3 convertSdrImageSubsForPqOutput(vec3 x)
 #endif
 
 #if defined(KODI_HDR_PGS_SDR_OUTPUT)
-vec3 convertHdrPgsForSdrOutput(vec3 pq)
+uniform bool m_hdrPgsSdrGamma24;
+
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+const highp float kPowEps = 1e-10;
+#else
+// Keep the pow floor above the FP16 minimum normal.
+const mediump float kPowEps = 6.2e-5;
+#endif
+
+KODI_FRAGMENT_PRECISION vec3 decodePQForSdrOutput(KODI_FRAGMENT_PRECISION vec3 pq)
 {
-  const mat3 bt2020ToBt709 = mat3(
+  const KODI_FRAGMENT_PRECISION float m1 = 2610.0 / 16384.0;
+  const KODI_FRAGMENT_PRECISION float m2 = 2523.0 / 32.0;
+  const KODI_FRAGMENT_PRECISION float c1 = 3424.0 / 4096.0;
+  const KODI_FRAGMENT_PRECISION float c2 = 2413.0 / 128.0;
+  const KODI_FRAGMENT_PRECISION float c3 = 2392.0 / 128.0;
+
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+  // Evaluate 1 - p as 1 - exp(-t), with t bounded by -log(c1) at PQ black.
+  highp vec3 t = -log(clamp(pq, 7.309559e-7, 1.0)) * (1.0 / m2);
+  highp vec3 tail = 1.0 / 6.0 + t * (-1.0 / 24.0 + t * (1.0 / 120.0 - t / 720.0));
+  highp vec3 delta = t * (1.0 + t * (-0.5 + t * tail));
+#else
+  mediump vec3 clampedPq = clamp(pq, 0.0, 1.0);
+  mediump vec3 delta = vec3(1.0) - pow(max(clampedPq, vec3(kPowEps)), vec3(1.0 / m2)) *
+      step(vec3(kPowEps), clampedPq);
+#endif
+  KODI_FRAGMENT_PRECISION vec3 num = max(vec3(1.0 - c1) - delta, vec3(0.0));
+  KODI_FRAGMENT_PRECISION vec3 den = vec3(c2 - c3) + c3 * delta;
+  KODI_FRAGMENT_PRECISION vec3 ratio = num / den;
+  return pow(max(ratio, vec3(kPowEps)), vec3(1.0 / m1)) * step(vec3(kPowEps), ratio);
+}
+
+KODI_FRAGMENT_PRECISION vec3 convertHdrPgsForSdrOutput(KODI_FRAGMENT_PRECISION vec3 pq)
+{
+  const KODI_FRAGMENT_PRECISION mat3 bt2020ToBt709 = mat3(
       1.6605, -0.1246, -0.0182,
      -0.5876,  1.1329, -0.1006,
      -0.0728, -0.0083,  1.1187);
 
-  vec3 linear = decodePQ(pq) * 100.0;
-  linear = bt2020ToBt709 * linear;
-  linear = max(linear, vec3(0.0));
-  float maxC = max(max(linear.r, linear.g), linear.b);
-  if (maxC > 1.0)
-    linear /= maxC;
-  vec3 luma = vec3(dot(linear, vec3(0.2126, 0.7152, 0.0722)));
-  linear = mix(luma, linear, 1.0);
-  linear = pow(max(clamp(linear, vec3(0.0), vec3(1.0)), vec3(1e-10)), vec3(0.45));
-  float dither = (interleavedGradientNoise(gl_FragCoord.xy) - 0.5) * mix(1.0 / 1024.0, 1.0 / 255.0, step(0.5, m_guiDither8));
-  return clamp(linear + vec3(dither), vec3(0.0), vec3(1.0));
+  KODI_FRAGMENT_PRECISION vec3 linear = decodePQForSdrOutput(pq) * (10000.0 / 203.0);
+  linear = max(bt2020ToBt709 * linear, vec3(0.0));
+  const KODI_FRAGMENT_PRECISION float k = 0.60;
+  const KODI_FRAGMENT_PRECISION float w = 0.40;
+  KODI_FRAGMENT_PRECISION float x = max(linear.r, max(linear.g, linear.b));
+  if (x > k)
+  {
+    KODI_FRAGMENT_PRECISION float d = x - k;
+    linear *= (k * w + d) / (x * (w + d));
+  }
+
+  KODI_FRAGMENT_PRECISION vec3 encoded =
+      mix(vec3(0.0), pow(max(linear, vec3(kPowEps)), vec3(1.0 / 2.4)),
+          step(vec3(kPowEps), linear));
+  if (!m_hdrPgsSdrGamma24)
+    encoded = mix(1.055 * encoded - 0.055, 12.92 * linear, step(linear, vec3(0.0031308)));
+
+  KODI_FRAGMENT_PRECISION float dither = (interleavedGradientNoise(gl_FragCoord.xy) - 0.5) *
+      mix(1.0 / 1024.0, 1.0 / 255.0, step(0.5, m_guiDither8));
+  return clamp(encoded + vec3(dither), vec3(0.0), vec3(1.0));
 }
 #endif
 
@@ -252,7 +296,7 @@ void main ()
   gl_FragColor = rgb;
 #else
 #if defined(KODI_PREMULTIPLIED_ALPHA)
-  highp float pmaAlpha = rgb.a;
+  KODI_FRAGMENT_PRECISION float pmaAlpha = rgb.a;
 #if defined(KODI_HDR_PGS_PQ_OUTPUT) || (defined(KODI_SDR_IMAGE_SUBS) && defined(KODI_TRANSFER_PQ))
   const bool quantizePq = true;
 #elif defined(KODI_TRANSFER_PQ)

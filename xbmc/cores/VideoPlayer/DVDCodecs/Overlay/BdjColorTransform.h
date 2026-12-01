@@ -46,11 +46,12 @@ struct BakeKey
   bool srgbDecode{false};
   float peak{1.0f};
   float saturation{1.0f};
+  bool hdrPgsSdrGamma24{false};
 
   bool operator==(const BakeKey& o) const
   {
     return mode == o.mode && limitedRange == o.limitedRange && srgbDecode == o.srgbDecode &&
-           peak == o.peak && saturation == o.saturation;
+           peak == o.peak && saturation == o.saturation && hdrPgsSdrGamma24 == o.hdrPgsSdrGamma24;
   }
 
   bool operator!=(const BakeKey& o) const { return !(*this == o); }
@@ -80,12 +81,14 @@ struct ColorLuts
   static constexpr uint32_t kSqrtLutSize = 1025u;                       // 1 KB L1 LUT for pow045
 
   std::array<float, 256> pqDecode{};
-  std::array<float, 256> pqDecode100{};
+  std::array<float, 256> pqDecode203{};
   std::array<float, 256> srgbDecode{};
   std::array<float, 256> gammaInv045{};
   std::array<uint8_t, 256> limitedRange{};
   std::array<uint8_t, kLutSize> pow045{};
   std::array<uint8_t, kLutSize> pqEncode{};
+  std::array<uint8_t, kLutSize> srgbEncode{};
+  std::array<uint8_t, kLutSize> powInv24{};
   std::array<uint8_t, kSqrtLutSize> sqrtPow045{};
 
   static double EvalDecodePQ(double x)
@@ -129,7 +132,7 @@ struct ColorLuts
       const double x = static_cast<double>(i) / 255.0;
       const double pqLin = EvalDecodePQ(x);
       pqDecode[i] = static_cast<float>(pqLin);
-      pqDecode100[i] = static_cast<float>(pqLin * 100.0);
+      pqDecode203[i] = static_cast<float>(pqLin * (10000.0 / 203.0));
       srgbDecode[i] = static_cast<float>(
           x < 0.04045 ? (x / 12.92) : std::pow(std::max((x + 0.055) / 1.055, 1e-10), 2.4));
       gammaInv045[i] = static_cast<float>(std::pow(std::max(x, 1e-10), 1.0 / 0.45));
@@ -144,9 +147,14 @@ struct ColorLuts
       const double x = static_cast<double>(fval);
       pow045[idx] = Quantize8(std::pow(std::max(x, 1e-10), 0.45));
       pqEncode[idx] = Quantize8(EvalEncodePQ(x));
+      const double gamma24 = std::pow(x, 1.0 / 2.4);
+      powInv24[idx] = Quantize8(gamma24);
+      srgbEncode[idx] = Quantize8(x <= 0.0031308 ? 12.92 * x : 1.055 * gamma24 - 0.055);
     }
     pow045[kLutSize - 1u] = 255u;
     pqEncode[kLutSize - 1u] = 255u;
+    srgbEncode[kLutSize - 1u] = 255u;
+    powInv24[kLutSize - 1u] = 255u;
 
     sqrtPow045[0] = 0u;
     for (uint32_t i = 1u; i < kSqrtLutSize; ++i)
@@ -219,6 +227,9 @@ struct PreparedContext
   }
 };
 
+inline constexpr float kHdrPgsSdrKnee = 0.60f;
+inline constexpr float kHdrPgsSdrWidth = 0.40f;
+
 inline uint32_t ConvertPixel(uint32_t rawArgb, const PreparedContext& ctx)
 {
   const uint32_t a = rawArgb >> 24;
@@ -242,24 +253,26 @@ inline uint32_t ConvertPixel(uint32_t rawArgb, const PreparedContext& ctx)
 
     case BakeMode::HDR_PGS_SDR_OUT:
     {
-      const float lr = luts.pqDecode100[r];
-      const float lg = luts.pqDecode100[g];
-      const float lb = luts.pqDecode100[b];
+      const float lr = luts.pqDecode203[r];
+      const float lg = luts.pqDecode203[g];
+      const float lb = luts.pqDecode203[b];
       // Column-major mat3 bt2020ToBt709 matching gles_shader_texture_noblend.frag
       float r7 = std::max(0.0f, 1.6605f * lr - 0.5876f * lg - 0.0728f * lb);
       float g7 = std::max(0.0f, -0.1246f * lr + 1.1329f * lg - 0.0083f * lb);
       float b7 = std::max(0.0f, -0.0182f * lr - 0.1006f * lg + 1.1187f * lb);
-      const float maxC = std::max(r7, std::max(g7, b7));
-      if (maxC > 1.0f)
+      const float x = std::max(r7, std::max(g7, b7));
+      if (x > kHdrPgsSdrKnee)
       {
-        const float inv = 1.0f / maxC;
-        r7 *= inv;
-        g7 *= inv;
-        b7 *= inv;
+        const float d = x - kHdrPgsSdrKnee;
+        const float scale = (kHdrPgsSdrKnee * kHdrPgsSdrWidth + d) / (x * (kHdrPgsSdrWidth + d));
+        r7 *= scale;
+        g7 *= scale;
+        b7 *= scale;
       }
-      outR = ColorLuts::LookupFloat(r7, luts.pow045);
-      outG = ColorLuts::LookupFloat(g7, luts.pow045);
-      outB = ColorLuts::LookupFloat(b7, luts.pow045);
+      const auto& encode = ctx.key.hdrPgsSdrGamma24 ? luts.powInv24 : luts.srgbEncode;
+      outR = ColorLuts::LookupFloat(r7, encode);
+      outG = ColorLuts::LookupFloat(g7, encode);
+      outB = ColorLuts::LookupFloat(b7, encode);
       break;
     }
 
@@ -500,10 +513,10 @@ inline void Convert4PixelsNeonT(const uint32_t px[4], const PreparedContext& ctx
   }
   else if constexpr (Mode == BakeMode::HDR_PGS_SDR_OUT)
   {
-    const float* pq100 = luts.pqDecode100.data();
-    const float32x4_t lr = {pq100[r0], pq100[r1], pq100[r2], pq100[r3]};
-    const float32x4_t lg = {pq100[g0], pq100[g1], pq100[g2], pq100[g3]};
-    const float32x4_t lb = {pq100[b0], pq100[b1], pq100[b2], pq100[b3]};
+    const float* pq203 = luts.pqDecode203.data();
+    const float32x4_t lr = {pq203[r0], pq203[r1], pq203[r2], pq203[r3]};
+    const float32x4_t lg = {pq203[g0], pq203[g1], pq203[g2], pq203[g3]};
+    const float32x4_t lb = {pq203[b0], pq203[b1], pq203[b2], pq203[b3]};
     const float32x4_t vZero = vdupq_n_f32(0.0f);
     const float32x4_t vOne = vdupq_n_f32(1.0f);
 
@@ -514,15 +527,20 @@ inline void Convert4PixelsNeonT(const uint32_t px[4], const PreparedContext& ctx
     float32x4_t b7 = vmaxq_f32(
         vZero, vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(lr, -0.0182f), lg, -0.1006f), lb, 1.1187f));
 
-    const float32x4_t maxC = vmaxq_f32(vOne, vmaxq_f32(r7, vmaxq_f32(g7, b7)));
-    const float32x4_t inv = FastRecipNeon(maxC);
-    r7 = vmulq_f32(r7, inv);
-    g7 = vmulq_f32(g7, inv);
-    b7 = vmulq_f32(b7, inv);
+    const float32x4_t knee = vdupq_n_f32(kHdrPgsSdrKnee);
+    const float32x4_t maxC = vmaxq_f32(r7, vmaxq_f32(g7, b7));
+    // Keep the reciprocal's denominator positive even in black and below-knee lanes.
+    const float32x4_t x = vmaxq_f32(maxC, knee);
+    const float32x4_t d = vsubq_f32(x, knee);
+    const float32x4_t den = vmulq_f32(x, vaddq_f32(vdupq_n_f32(kHdrPgsSdrWidth), d));
+    const float32x4_t num = vaddq_f32(vdupq_n_f32(kHdrPgsSdrKnee * kHdrPgsSdrWidth), d);
+    const float32x4_t scale =
+        vbslq_f32(vcgtq_f32(maxC, knee), vmulq_f32(num, FastRecipNeon(den)), vOne);
 
-    const uint8_t* sqrtLut = luts.sqrtPow045.data();
-    PackAndPremultiply4NeonU8(a8, LookupPow045_4Neon(r7, sqrtLut), LookupPow045_4Neon(g7, sqrtLut),
-                              LookupPow045_4Neon(b7, sqrtLut), Limited, luts, out);
+    const uint8_t* encode = ctx.key.hdrPgsSdrGamma24 ? luts.powInv24.data() : luts.srgbEncode.data();
+    PackAndPremultiply4NeonU8(a8, LookupFloat4Neon(vmulq_f32(r7, scale), encode),
+                             LookupFloat4Neon(vmulq_f32(g7, scale), encode),
+                             LookupFloat4Neon(vmulq_f32(b7, scale), encode), Limited, luts, out);
   }
   else if constexpr (Mode == BakeMode::HDR_PGS_PQ_OUT)
   {

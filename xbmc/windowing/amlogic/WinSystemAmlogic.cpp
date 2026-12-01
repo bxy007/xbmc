@@ -605,6 +605,11 @@ float CWinSystemAmlogic::GetGuiSrgbDecode() const
   return settings->GetBool(CSettings::SETTING_VIDEOSCREEN_GUISRGBTRANSFER) ? 1.0f : 0.0f;
 }
 
+bool CWinSystemAmlogic::UseGamma24ForHdrPgsSdrOutput() const
+{
+  return aml_gui_uses_core2_sdr() && GetGuiSrgbDecode() < 0.5f;
+}
+
 float CWinSystemAmlogic::GetGuiDither8Bit() const
 {
   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();

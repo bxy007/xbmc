@@ -109,7 +109,6 @@ BDJ_COLOR::BakeKey QueryCurrentOverlayBakeKey(bool isHdrPqAuthored)
   const GuiHdr guiHdr = gfx.GetGuiHdr();
   const bool pqOutput = gfx.IsTransferPQ();
   key.limitedRange = winSystem->UseLimitedColor();
-  key.srgbDecode = winSystem->GetGuiSrgbDecode() > 0.5f;
 
   const auto settingsComp = CServiceBroker::GetSettingsComponent();
   const auto settings = settingsComp ? settingsComp->GetSettings() : nullptr;
@@ -135,6 +134,7 @@ BDJ_COLOR::BakeKey QueryCurrentOverlayBakeKey(bool isHdrPqAuthored)
     else
     {
       key.mode = BDJ_COLOR::BakeMode::HDR_PGS_SDR_OUT;
+      key.hdrPgsSdrGamma24 = winSystem->UseGamma24ForHdrPgsSdrOutput();
     }
   }
   else
@@ -142,6 +142,7 @@ BDJ_COLOR::BakeKey QueryCurrentOverlayBakeKey(bool isHdrPqAuthored)
     if (pqOutput)
     {
       key.mode = BDJ_COLOR::BakeMode::SDR_SUBS_PQ_OUT;
+      key.srgbDecode = winSystem->GetGuiSrgbDecode() > 0.5f;
       key.peak = settings
                      ? static_cast<float>(std::clamp(
                            settings->GetInt(CSettings::SETTING_VIDEOSCREEN_SDRPGSPEAKLUMINANCE), 0,
@@ -925,13 +926,14 @@ void COverlayTextureGLES::Render(SRenderState& state)
   if (m_bakedRaw)
   {
     LOG_THROTTLE_ONCHANGE(LOGDEBUG, LOGVIDEO,
-                          (static_cast<int>(m_uploadedBakeKey.mode) << 2) |
-                              (m_isHdrPqAuthored ? 2 : 0) |
-                              (m_uploadedBakeKey.limitedRange ? 1 : 0),
+                          (static_cast<int>(m_uploadedBakeKey.mode) << 3) |
+                              (m_isHdrPqAuthored ? 4 : 0) |
+                              (m_uploadedBakeKey.limitedRange ? 2 : 0) |
+                              (m_uploadedBakeKey.hdrPgsSdrGamma24 ? 1 : 0),
                           1000,
-                          "overlay shader -> raw-baked (mode={} isHdrPqAuthored={} limited={})",
+                          "overlay shader -> raw-baked (mode={} isHdrPqAuthored={} limited={} gamma24={})",
                           static_cast<int>(m_uploadedBakeKey.mode), m_isHdrPqAuthored,
-                          m_uploadedBakeKey.limitedRange);
+                          m_uploadedBakeKey.limitedRange, m_uploadedBakeKey.hdrPgsSdrGamma24);
   }
   renderSystem->EnableGUIShader(texMethod);
 

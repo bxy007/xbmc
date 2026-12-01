@@ -105,6 +105,7 @@ void CGLESShader::OnCompiledAndLinked()
   m_sdrPgsPeak = glGetUniformLocation(ProgramHandle(), "m_sdrPgsPeak");
   m_sdrPgsSaturation = glGetUniformLocation(ProgramHandle(), "m_sdrPgsSaturation");
   m_guiSrgbDecode = glGetUniformLocation(ProgramHandle(), "m_guiSrgbDecode");
+  m_hdrPgsSdrGamma24 = glGetUniformLocation(ProgramHandle(), "m_hdrPgsSdrGamma24");
   m_guiDither8 = glGetUniformLocation(ProgramHandle(), "m_guiDither8");
   m_guiTransferBypass = glGetUniformLocation(ProgramHandle(), "m_guiTransferBypass");
   m_guiCompositeDither = glGetUniformLocation(ProgramHandle(), "m_guiCompositeDither");
@@ -221,6 +222,7 @@ namespace
 std::atomic<float> g_frameGuiSdrPeak{1.0f};
 std::atomic<float> g_frameGuiSdrSaturation{1.0f};
 std::atomic<float> g_frameGuiSrgbDecode{0.0f};
+std::atomic<bool> g_frameHdrPgsSdrGamma24{false};
 std::atomic<float> g_frameGuiDither8{0.0f};
 std::atomic<float> g_frameGuiCompositeDither{1.0f};
 }
@@ -233,6 +235,7 @@ void CGLESShader::RefreshFrameGuiValues()
   g_frameGuiSdrPeak.store(winSystem->GetGuiSdrPeakLuminance(), std::memory_order_relaxed);
   g_frameGuiSdrSaturation.store(winSystem->GetGuiSdrSaturation(), std::memory_order_relaxed);
   g_frameGuiSrgbDecode.store(winSystem->GetGuiSrgbDecode(), std::memory_order_relaxed);
+  g_frameHdrPgsSdrGamma24.store(winSystem->UseGamma24ForHdrPgsSdrOutput(), std::memory_order_relaxed);
   g_frameGuiDither8.store(winSystem->GetGuiDither8Bit(), std::memory_order_relaxed);
   const auto settingsComponent = CServiceBroker::GetSettingsComponent();
   const auto advSettings = settingsComponent ? settingsComponent->GetAdvancedSettings() : nullptr;
@@ -393,6 +396,9 @@ bool CGLESShader::OnEnabled()
 
   if (m_guiSrgbDecode >= 0)
     glUniform1f(m_guiSrgbDecode, currentSrgbDecode);
+  if (m_hdrPgsSdrGamma24 >= 0)
+    glUniform1i(m_hdrPgsSdrGamma24,
+                g_frameHdrPgsSdrGamma24.load(std::memory_order_relaxed) ? 1 : 0);
   if (m_guiDither8 >= 0)
     glUniform1f(m_guiDither8, currentDither8);
   if (m_guiCompositeDither >= 0)

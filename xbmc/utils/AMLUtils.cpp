@@ -486,7 +486,9 @@ static std::atomic<unsigned int> s_dirtyDisplayProfiles{0};
 static std::atomic<bool> aml_linux_force_422{false};
 static std::atomic<bool> aml_hdr10plus_attr_override{false};
 static std::atomic<int> s_activeDvHdmiFormat{AML_HDMI_FMT_AUTO};
-bool aml_linux_osd_sdr8 = true;
+static constexpr auto DV_ENABLE_PATH = "/sys/module/amdolby_vision/parameters/dolby_vision_enable";
+static constexpr auto DV_OSD_SDR8_PATH = "/sys/module/amdolby_vision/parameters/aml_linux_osd_sdr8";
+static std::atomic<bool> s_guiCore2Sdr{false};
 static std::atomic<bool> s_guiPqIsFinalStage{false};
 static std::atomic<bool> s_pendingPqOutputState{false};
 static std::atomic<bool> aml_bdj_overlay_active{false};
@@ -866,6 +868,24 @@ static bool aml_write_hdmi_setting(const char* path, const T& value)
   if (!output)
     CLog::Log(LOGERROR, "Failed to write HDMI setting {}", path);
   return static_cast<bool>(output);
+}
+
+// Read back the Core2 input selection at DV/OSD transitions for the renderers.
+static bool aml_sync_gui_core2_sdr()
+{
+  const bool dvEnabled = aml_is_dv_enable();
+  const auto sdr8 = dvEnabled && aml_dv_dolby_vision_mode() != DOLBY_VISION_OUTPUT_MODE_BYPASS
+                        ? CSysfsPath(DV_OSD_SDR8_PATH).GetOrDefault<std::string>()
+                        : std::string{};
+  s_guiCore2Sdr.store(sdr8 == "Y" || sdr8 == "1", std::memory_order_relaxed);
+  return dvEnabled;
+}
+
+static bool aml_enable_dv_engine()
+{
+  const bool written = aml_write_hdmi_setting(DV_ENABLE_PATH, 'Y');
+  aml_sync_gui_core2_sdr();
+  return written;
 }
 
 static bool aml_is_ipt_output(unsigned int mode)
@@ -3315,6 +3335,7 @@ void aml_dv_service_hdr_route()
     AmlHdmiWirePlan plan;
     int64_t deadline{0};
     bool reloaded{false};
+    bool core2Synced{false};
     int64_t nextVerification{0};
   };
   static PreparedWire prepared;
@@ -3461,6 +3482,12 @@ void aml_dv_service_hdr_route()
     if (now >= prepared.deadline)
       reject();
     return;
+  }
+  if (!prepared.core2Synced)
+  {
+    // Managed routes can enable or disable the engine in the kernel.
+    aml_sync_gui_core2_sdr();
+    prepared.core2Synced = true;
   }
   const bool dvSignal = tx.eotf == "DV-Std" || tx.eotf == "DV-LL";
   if (ipt ? tx.dvTransport <= 0 || tx.eotf != (mode == DOLBY_VISION_OUTPUT_MODE_IPT
@@ -3789,7 +3816,7 @@ static std::optional<unsigned int> aml_dv_on_impl(
                                DOLBY_VISION_FORCE_OUTPUT_MODE) &&
         aml_dv_update_disc_vsif_hold(mode) &&
         aml_write_hdmi_setting("/sys/module/amdolby_vision/parameters/dolby_vision_mode", mode) &&
-        aml_write_hdmi_setting("/sys/module/amdolby_vision/parameters/dolby_vision_enable", 'Y') &&
+        aml_enable_dv_engine() &&
         aml_request_dv_wire_packet() && aml_wait_ipt_exit_ack(mode, previousTx.edidGen))
     {
       if (s_dvTargetModeFollows)
@@ -3830,7 +3857,7 @@ static std::optional<unsigned int> aml_dv_on_impl(
        !aml_write_hdmi_setting("/sys/module/amdolby_vision/parameters/dolby_vision_mode", mode)) ||
       !aml_write_hdmi_setting("/sys/module/amdolby_vision/parameters/dolby_vision_policy",
                              DOLBY_VISION_FORCE_OUTPUT_MODE) ||
-      !aml_write_hdmi_setting("/sys/module/amdolby_vision/parameters/dolby_vision_enable", 'Y'))
+      !aml_enable_dv_engine())
   {
     vs10_conversion.store(was_converting, std::memory_order_relaxed);
     return std::nullopt;
@@ -4018,16 +4045,14 @@ static bool aml_dv_off_impl(bool restoreFollows,
   if (modeChange) aml_dv_toggle_frame(DOLBY_VISION_OUTPUT_MODE_BYPASS);
   {
     CAmlDvWireStep step("dv_enable_N");
-    constexpr auto enablePath = "/sys/module/amdolby_vision/parameters/dolby_vision_enable";
-    if (playbackExit)
-    {
-      if (!aml_write_hdmi_setting(enablePath, "N") || aml_is_dv_enable())
-        return false;
-    }
-    else if (desktopWireWriteFollows)
-      aml_write_hdmi_setting(enablePath, "N");
+    bool written = true;
+    if (playbackExit || desktopWireWriteFollows)
+      written = aml_write_hdmi_setting(DV_ENABLE_PATH, "N");
     else
-      CSysfsPath(enablePath, "N");
+      CSysfsPath(DV_ENABLE_PATH, "N");
+    const bool dvEnabled = aml_sync_gui_core2_sdr();
+    if (playbackExit && (!written || dvEnabled))
+      return false;
   }
   if (playbackExit)
     aml_apply_pq_output_state(*playbackExit);
@@ -4720,7 +4745,10 @@ static void aml_dv_close_impl(uint64_t closeGen)
   }
   else if (CServiceBroker::GetDataCacheCore().GetVideoHdrType() != StreamHdrType::HDR_TYPE_NONE &&
            !gui_wants_engine)
-    CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_enable", "N");
+  {
+    CSysfsPath(DV_ENABLE_PATH, "N");
+    aml_sync_gui_core2_sdr();
+  }
 
   if (aml_kodi_restore_cd_cs() && !aml_is_dv_enable() && !gui_wants_engine)
   {
@@ -4862,7 +4890,7 @@ void aml_dv_push_osd_srgb()
 
 bool aml_is_dv_enable()
 {
-  CSysfsPath dolby_vision_enable{"/sys/module/amdolby_vision/parameters/dolby_vision_enable"};
+  CSysfsPath dolby_vision_enable{DV_ENABLE_PATH};
   return (dolby_vision_enable.Exists() && StringUtils::EqualsNoCase(dolby_vision_enable.Get<std::string>().value(), "Y"));
 }
 
@@ -5338,7 +5366,7 @@ static bool aml_dv_use_sdr_gui(StreamHdrType hdrType, unsigned int mode)
   // graphics; idle and SDR playback can leave transfer/gamut mapping to Core2.
   return aml_dv_hdr_output_mode(mode) &&
          (!aml_dv_playback_active() || !aml_dv_hdr_or_dv_content(hdrType)) &&
-         CSysfsPath("/sys/module/amdolby_vision/parameters/aml_linux_osd_sdr8").Exists();
+         CSysfsPath(DV_OSD_SDR8_PATH).Exists();
 }
 
 static std::atomic<bool> s_guiHardwareSdr{false};
@@ -5346,6 +5374,11 @@ static std::atomic<bool> s_guiHardwareSdr{false};
 bool aml_gui_uses_hardware_sdr()
 {
   return s_guiHardwareSdr.load(std::memory_order_relaxed);
+}
+
+bool aml_gui_uses_core2_sdr()
+{
+  return s_guiCore2Sdr.load(std::memory_order_relaxed);
 }
 
 void aml_set_linux_osd_sdr8(StreamHdrType hdrType, unsigned int /* bitDepth */,
@@ -5365,22 +5398,24 @@ void aml_set_linux_osd_sdr8(StreamHdrType hdrType, unsigned int /* bitDepth */,
   else
     sdr8 = false;
 
-  aml_linux_osd_sdr8 = sdr8;
-  CSysfsPath osdSdr8{"/sys/module/amdolby_vision/parameters/aml_linux_osd_sdr8"};
+  CSysfsPath osdSdr8{DV_OSD_SDR8_PATH};
   if (osdSdr8.Exists())
   {
     const auto previous = osdSdr8.Get<std::string>();
     const bool wasSdr8 = previous && (*previous == "Y" || *previous == "1");
     osdSdr8.Set(sdr8);
-    if (sdr8 && aml_is_dv_enable())
+    const bool dvEnabled = aml_sync_gui_core2_sdr();
+    if (sdr8 && dvEnabled)
       aml_dv_reset_osd_max();
-    if (previous && wasSdr8 != sdr8 && aml_is_dv_enable())
+    if (previous && wasSdr8 != sdr8 && dvEnabled)
     {
       // The parameter has no setter callback. Re-evaluate Core2's g_format
       // without reloading HDMI or waiting for the next video frame.
       aml_dv_toggle_frame(aml_dv_dolby_vision_mode());
     }
   }
+  else
+    s_guiCore2Sdr.store(false, std::memory_order_relaxed);
   logComponentM(LOGDEBUG, LOGVIDEO, "amdolby_vision aml_linux_osd_sdr8 [{}]", sdr8 ? "true" : "false");
 }
 

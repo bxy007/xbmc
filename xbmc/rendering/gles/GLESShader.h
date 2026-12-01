@@ -91,6 +91,7 @@ protected:
   GLint m_sdrPgsPeak;
   GLint m_sdrPgsSaturation;
   GLint m_guiSrgbDecode;
+  GLint m_hdrPgsSdrGamma24{-1};
   GLint m_guiDither8;
   GLint m_guiTransferBypass{-1};
   GLint m_guiCompositeDither{-1};

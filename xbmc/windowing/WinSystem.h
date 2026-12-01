@@ -221,6 +221,7 @@ public:
   virtual float GetGuiSdrPeakLuminance() const { return .0f; }
   virtual float GetGuiSdrSaturation() const { return .0f; }
   virtual float GetGuiSrgbDecode() const { return .0f; }
+  virtual bool UseGamma24ForHdrPgsSdrOutput() const { return false; }
   virtual float GetGuiDither8Bit() const { return .0f; }
   virtual bool HasSystemSdrPeakLuminance() { return false; }
 

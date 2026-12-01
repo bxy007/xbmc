@@ -42,6 +42,7 @@ public:
   float GetGuiSdrPeakLuminance() const override;
   float GetGuiSdrSaturation() const override;
   float GetGuiSrgbDecode() const override;
+  bool UseGamma24ForHdrPgsSdrOutput() const override;
   float GetGuiDither8Bit() const override;
   bool GuiPqIsFinalStage() const;
 
