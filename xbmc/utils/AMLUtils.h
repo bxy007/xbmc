@@ -227,7 +227,11 @@ void aml_set_perf_governors_for_playback();
 void aml_restore_governors_after_playback();
 
 unsigned int aml_dv_dolby_vision_mode();
-void aml_dv_open(StreamHdrType hdrType, unsigned int bitDepth, AVColorPrimaries colorPrimaries = AVCOL_PRI_UNSPECIFIED, bool swDecoded = false);
+void aml_dv_open(StreamHdrType hdrType,
+                 unsigned int bitDepth,
+                 AVColorPrimaries colorPrimaries = AVCOL_PRI_UNSPECIFIED,
+                 bool swDecoded = false,
+                 uint32_t wireCookie = 0);
 void aml_dv_close();
 bool aml_dv_decoder_enabled();
 bool aml_dv_apply_pending_output();

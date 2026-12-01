@@ -2019,7 +2019,7 @@ bool CAMLCodec::OpenDecoder(bool restart)
   // compatibility before configuring the output, including the first open.
   SetProcessInfoVideoDetails();
 
-  if (!restart)
+  if (!restart && !m_manageHdr)
     aml_dv_open(m_hints.hdrType, m_hints.bitdepth, m_hints.colorPrimaries);
 
   // Setup Codec for DV Content
@@ -2151,6 +2151,10 @@ bool CAMLCodec::OpenDecoder(bool restart)
   }
 
   RefreshHdrSession();
+  // Managed startup can select wire ownership only after decoder registration.
+  if (!restart && m_manageHdr)
+    aml_dv_open(m_hints.hdrType, m_hints.bitdepth, m_hints.colorPrimaries, false,
+                m_hdrSessionCookie);
   am_private->dumpdemux = false;
   dumpfile_open(am_private);
 
@@ -3585,7 +3589,9 @@ std::string CAMLCodec::GetHDRStaticMetadata() const
           am_private->gcodec.dec_mode == STREAM_TYPE_STREAM)
         stream << "hevc_fel_preroll:1;";
       else if (m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
-               m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS)
+               m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS ||
+               (m_manageHdr && (m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR_VIVID ||
+                                (m_hints.dynamicHdrFormats & STREAM_DYN_HDR_VIVID))))
         AppendHdrStaticMetadata(stream, m_hints);
       config_data = stream.str();
       break;

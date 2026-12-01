@@ -502,6 +502,8 @@ struct PendingDvOutput
   StreamHdrType hdrType;
   unsigned int bitDepth;
   AVColorPrimaries colorPrimaries;
+  uint64_t playbackGeneration;
+  uint32_t wireCookie;
 };
 // Accessed under s_dvCoreMutex. Decoder setup can precede HDMI activation.
 static std::optional<PendingDvOutput> s_pendingDvOutput;
@@ -3326,7 +3328,8 @@ void aml_dv_service_hdr_route()
       req.mode > AMDV_TARGET_ORIGINAL)
     return;
 
-  s_pendingDvOutput.reset();
+  if (s_pendingDvOutput && s_pendingDvOutput->wireCookie == cookie)
+    s_pendingDvOutput.reset();
 
   struct PreparedWire
   {
@@ -3452,6 +3455,12 @@ void aml_dv_service_hdr_route()
             static_cast<int>(CServiceBroker::GetDataCacheCore().GetVideoDoViStreamMetadata().source_max_pq));
       }
       aml_dv_set_sdr_source_max_nits(aml_dv_sdr_boost_param());
+    }
+    if (mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL &&
+        !aml_write_hdmi_setting("/sys/class/amhdmitx/amhdmitx0/attr", plan.fmtAttr))
+    {
+      reject();
+      return;
     }
     if (aml_dv_edid_generation() != tx.edidGen ||
         cookie != s_hdrPolicyCookie.load(std::memory_order_acquire) ||
@@ -3604,7 +3613,8 @@ static std::optional<unsigned int> aml_dv_on_impl(
     const std::string* targetMode,
     const AmlDvRuntimePlan* precomputedPlan,
     std::optional<unsigned int>* pendingIptExit = nullptr,
-    const AmlVs10LiveRequest* liveRequest = nullptr)
+    const AmlVs10LiveRequest* liveRequest = nullptr,
+    bool managedWire = false)
 {
   CDVCoreGuard dvlock(__FUNCTION__);
   if (!dvlock.Owns())
@@ -3864,7 +3874,18 @@ static std::optional<unsigned int> aml_dv_on_impl(
   }
 
   bool deferDisplayRefresh = s_dvTargetModeFollows;
-  if (modeChange)
+  const bool stdDv = mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL && dv_type == DV_TYPE_DISPLAY_LED;
+  if (managedWire && stdDv)
+  {
+    // The render tick approves the first frame's token before the TX can emit its VSIF.
+    if (!s_dvTargetModeFollows)
+    {
+      aml_dv_trigger_update_resolution(StreamHdrType::HDR_TYPE_DOLBYVISION);
+      if (auto* window = dynamic_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem()))
+        window->CancelVideoModeSwitch();
+    }
+  }
+  else if (modeChange)
   {
     aml_dv_toggle_frame(mode);
 
@@ -3872,7 +3893,7 @@ static std::optional<unsigned int> aml_dv_on_impl(
     // Work around CD 12 bit issue for DV-Std shoule be CD 8 bit.
     // Wait for Dolby VSIF being output before trigging the update resolution so logic has correct input to work from.
     // The update resolution will cause the hdmi mode switch logic in the kernel to set the colour bit depth correctly in DV-Std.
-    if ((mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL) && (dv_type == DV_TYPE_DISPLAY_LED))
+    if (stdDv)
       aml_dv_wait_dv_std_vsif_packet();
 
     if ((mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL) || (mode == DOLBY_VISION_OUTPUT_MODE_IPT))
@@ -4392,6 +4413,7 @@ static bool aml_dv_open_impl(StreamHdrType hdrType,
                              AVColorPrimaries colorPrimaries,
                              bool swDecoded,
                              bool allowDeferred,
+                             uint32_t wireCookie,
                              const RESOLUTION_INFO* targetRes = nullptr,
                              const std::string* targetMode = nullptr,
                              const AmlDvRuntimePlan* precomputedPlan = nullptr,
@@ -4406,9 +4428,13 @@ static bool aml_dv_open_impl(StreamHdrType hdrType,
     logM(LOGERROR, "aml_dv_open: skipped, the DV-core lock holder is stalled");
     return false;
   }
+  if (wireCookie && wireCookie != s_hdrPolicyCookie.load(std::memory_order_acquire))
+    return false;
+
   if (allowDeferred)
   {
     s_pendingDeferredCloseGen.store(0, std::memory_order_release);
+    s_pendingDvOutput.reset();
     s_dvPlaybackSessionGen.fetch_add(1, std::memory_order_acq_rel);
     s_dvPlaybackActive.store(true, std::memory_order_release);
     if (aml_dv_is_desktop_preview_active())
@@ -4449,7 +4475,9 @@ static bool aml_dv_open_impl(StreamHdrType hdrType,
               ADJUST_REFRESHRATE_OFF &&
           cache.GetVideoFps() > 0 && cache.GetVideoWidth() > 0 && cache.GetVideoHeight() > 0)
       {
-        s_pendingDvOutput = PendingDvOutput{hdrType, bitDepth, colorPrimaries};
+        s_pendingDvOutput = PendingDvOutput{hdrType, bitDepth, colorPrimaries,
+                                            s_dvPlaybackSessionGen.load(std::memory_order_relaxed),
+                                            wireCookie};
         aml_dv_trigger_update_resolution(StreamHdrType::HDR_TYPE_DOLBYVISION);
         if (window->DeferVideoModeSwitch())
         {
@@ -4510,7 +4538,8 @@ static bool aml_dv_open_impl(StreamHdrType hdrType,
       if (dv_mode == DV_MODE_ON_DEMAND)
         aml_dv_reset_osd_max();
       const auto applied =
-          aml_dv_on_impl(vs10_mode, false, targetRes, targetMode, precomputedPlan, pendingIptExit);
+          aml_dv_on_impl(vs10_mode, false, targetRes, targetMode, precomputedPlan, pendingIptExit,
+                         nullptr, wireCookie != 0);
       vs10_mode = applied ? *applied : aml_live_dv_output_mode();
       aml_set_linux_osd_sdr8(hdrType, bitDepth, vs10_mode);
       if (!applied)
@@ -4547,16 +4576,29 @@ static bool aml_dv_open_impl(StreamHdrType hdrType,
   return true;
 }
 
-void aml_dv_open(StreamHdrType hdrType, unsigned int bitDepth, AVColorPrimaries colorPrimaries, bool swDecoded)
+void aml_dv_open(StreamHdrType hdrType,
+                 unsigned int bitDepth,
+                 AVColorPrimaries colorPrimaries,
+                 bool swDecoded,
+                 uint32_t wireCookie)
 {
-  aml_dv_open_impl(hdrType, bitDepth, colorPrimaries, swDecoded, true);
+  aml_dv_open_impl(hdrType, bitDepth, colorPrimaries, swDecoded, true, wireCookie);
+}
+
+static bool aml_dv_pending_output_current(const PendingDvOutput& pending)
+{
+  return s_dvPlaybackActive.load(std::memory_order_relaxed) &&
+         pending.playbackGeneration == s_dvPlaybackSessionGen.load(std::memory_order_relaxed) &&
+         (!pending.wireCookie ||
+          pending.wireCookie == s_hdrPolicyCookie.load(std::memory_order_acquire));
 }
 
 bool aml_dv_decoder_enabled()
 {
   CDVCoreGuard dvlock(__FUNCTION__);
   return dvlock.Owns() &&
-         (aml_is_dv_enable() || (s_dvPlaybackActive && s_pendingDvOutput.has_value()));
+         (aml_is_dv_enable() ||
+          (s_pendingDvOutput && aml_dv_pending_output_current(*s_pendingDvOutput)));
 }
 
 static bool aml_dv_precheck_pending_output(const RESOLUTION_INFO& res,
@@ -4569,7 +4611,7 @@ static bool aml_dv_precheck_pending_output(const RESOLUTION_INFO& res,
   CDVCoreGuard dvlock(__FUNCTION__);
   if (!dvlock.Owns())
     return false;
-  if (!s_pendingDvOutput || !s_dvPlaybackActive)
+  if (!s_pendingDvOutput || !aml_dv_pending_output_current(*s_pendingDvOutput))
     return true;
 
   const auto pending = s_pendingDvOutput.value();
@@ -4616,7 +4658,7 @@ static bool aml_dv_apply_pending_output_for_target(const RESOLUTION_INFO* target
     return false;
   const auto pending = s_pendingDvOutput.value();
   s_pendingDvOutput.reset();
-  if (!s_dvPlaybackActive)
+  if (!aml_dv_pending_output_current(pending))
     return false;
 
   struct TargetModeScope
@@ -4627,7 +4669,7 @@ static bool aml_dv_apply_pending_output_for_target(const RESOLUTION_INFO* target
   } targetModeScope(targetRes && targetMode);
   logM(LOGDEBUG, "DV startup output activation adjacent to target mode write");
   return aml_dv_open_impl(pending.hdrType, pending.bitDepth, pending.colorPrimaries, false, false,
-                          targetRes, targetMode, precomputedPlan, pendingIptExit) &&
+                          pending.wireCookie, targetRes, targetMode, precomputedPlan, pendingIptExit) &&
          aml_is_dv_enable() &&
          (!precomputedPlan || aml_dv_dolby_vision_mode() == precomputedPlan->effectiveMode);
 }
@@ -5533,7 +5575,7 @@ static GuiHdr aml_gui_hdr(StreamHdrType hdrType, unsigned int bitDepth)
   return GuiHdr::SDR;
 }
 
-static void aml_set_gui_hdr(StreamHdrType hdrType, unsigned int bitDepth)
+[[maybe_unused]] static void aml_set_gui_hdr(StreamHdrType hdrType, unsigned int bitDepth)
 {
   const GuiHdr guiHdr = aml_gui_hdr(hdrType, bitDepth);
   CServiceBroker::GetWinSystem()->GetGfxContext().SetGuiHdr(guiHdr);
@@ -6166,6 +6208,10 @@ static bool aml_set_display_resolution_impl(const RESOLUTION_INFO& res,
     }
     prepared_dv_wire_plan = true;
   }
+  const bool managedStd = prepared_dv_wire_plan &&
+                          dv_wire_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL &&
+                          dv_wire_type == DV_TYPE_DISPLAY_LED && aml_dv_playback_active() &&
+                          s_hdrPolicyCookie.load(std::memory_order_acquire) != 0;
 
   if (stereoMode)
     aml_handle_display_stereo_mode(*stereoMode);
@@ -6190,7 +6236,8 @@ static bool aml_set_display_resolution_impl(const RESOLUTION_INFO& res,
     CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_deep_color", dv_wire_plan.coreDeepColor12);
     // Sync DV/LLDV VSIF tunnel mode BEFORE display_mode.Set("null"/mode) while VOUT vsync is active,
     // so hdmitx selects colourspace/colourdepth for the new VIC using the updated tunnel policy.
-    if ((dv_wire_mode == DOLBY_VISION_OUTPUT_MODE_IPT ||
+    if (!managedStd &&
+        (dv_wire_mode == DOLBY_VISION_OUTPUT_MODE_IPT ||
          dv_wire_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL) &&
         cur_mode != "null" && !cur_mode.empty())
       aml_dv_toggle_frame(dv_wire_mode, true);
@@ -6221,7 +6268,8 @@ static bool aml_set_display_resolution_impl(const RESOLUTION_INFO& res,
       const auto nativeWire = prepared_dv_wire_plan ? std::nullopt : aml_dv_native_hdr_wire_request();
       if (prepared_dv_wire_plan)
       {
-        if (pendingIptExit || !aml_dv_eotf_override_active() || dv_wire_plan.useLldvRgb444 ||
+        if (managedStd || pendingIptExit || !aml_dv_eotf_override_active() ||
+            dv_wire_plan.useLldvRgb444 ||
             (dv_wire_mode == DOLBY_VISION_OUTPUT_MODE_IPT && dv_wire_type == DV_TYPE_PLAYER_LED_LLDV))
         {
           CAmlDvWireStep step("attr_pre");
@@ -6266,6 +6314,10 @@ static bool aml_set_display_resolution_impl(const RESOLUTION_INFO& res,
           return false;
         std::lock_guard<std::mutex> cdcs(s_cdCsStateMutex);
         s_lastAppliedWireAttr = dv_wire_plan.fmtAttr;
+      }
+      else if (managedStd)
+      {
+        aml_request_dv_wire_packet();
       }
       else if (prepared_dv_wire_plan && mode != "null" && !mode.empty() &&
           (dv_wire_mode == DOLBY_VISION_OUTPUT_MODE_IPT ||
