@@ -1137,6 +1137,8 @@ void CDVDInputStreamBluray::Close()
   }
   m_endedTitleTime = 0;
   m_titleEndWait = false;
+  m_playItemStill = false;
+  m_bdStillActive = false;
   m_lastPictureTime = -1;
   m_presentedTime = -1;
   m_clockTime = -1;
@@ -1408,9 +1410,24 @@ bool CDVDInputStreamBluray::IsClipCodecCompatible(const BLURAY_CLIP_INFO* a,
 
 void CDVDInputStreamBluray::ProcessEvent() {
 
-  if (m_event.event == BD_EVENT_PLAYITEM || m_event.event == BD_EVENT_PLAYLIST ||
-      m_event.event == BD_EVENT_SEEK || m_event.event == BD_EVENT_ANGLE ||
-      m_event.event == BD_EVENT_DISCONTINUITY || m_event.event == BD_EVENT_READ_ERROR)
+  const bool newStreamPosition = m_event.event == BD_EVENT_PLAYITEM ||
+                                 m_event.event == BD_EVENT_PLAYLIST ||
+                                 m_event.event == BD_EVENT_SEEK ||
+                                 m_event.event == BD_EVENT_DISCONTINUITY;
+  if (newStreamPosition)
+  {
+    // Read() may already have moved the read hold to HOLD_HELD for this event.
+    if (m_hold == HOLD_STILL)
+      m_hold = HOLD_HELD;
+
+    if (std::exchange(m_playItemStill, false) && !m_bdStillActive)
+    {
+      int still = 0;
+      m_player->OnDiscNavResult(&still, BD_EVENT_STILL);
+    }
+  }
+
+  if (newStreamPosition || m_event.event == BD_EVENT_ANGLE || m_event.event == BD_EVENT_READ_ERROR)
   {
     std::lock_guard lock(m_clipTableMutex);
     if (++m_clipEpoch == 0)
@@ -1499,6 +1516,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
 
   case BD_EVENT_STILL_TIME:
     logComponentM(LOGDEBUG, LOGBLURAY, "CDVDInputStreamBluray - BD_EVENT_STILL_TIME {}", m_event.param);
+    m_playItemStill = true;
     pid = m_event.param;
     m_player->OnDiscNavResult(static_cast<void*>(&pid), BD_EVENT_STILL_TIME);
     m_hold = HOLD_STILL;
@@ -1866,6 +1884,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
     logComponentM(LOGDEBUG, LOGBLURAY, "CDVDInputStreamBluray - BD_EVENT_PLAYLIST_STOP: flush buffers");
     m_subtitleSelectGen.fetch_add(1, std::memory_order_release);
     m_titleEndWait = false;
+    m_playItemStill = false;
     m_menuRestorePlaylist = (m_menu && m_hasMenuOverlay) ? m_playlist : MAX_PLAYLIST_ID + 1;
     m_menu = false;
     m_menuBurstObserved = false;
@@ -3245,19 +3264,6 @@ CDVDInputStream::ENextStream CDVDInputStreamBluray::NextStream()
   bool programStop = false;
   const auto processEvent = [this, &clipKnown, &programJump, &programStop]
   {
-    // Once the disc provides a new stream position, release the previous play item's still.
-    if (m_hold == HOLD_STILL &&
-        (m_event.event == BD_EVENT_PLAYLIST || m_event.event == BD_EVENT_PLAYITEM ||
-         m_event.event == BD_EVENT_SEEK || m_event.event == BD_EVENT_DISCONTINUITY))
-    {
-      m_hold = HOLD_HELD;
-      if (!m_bdStillActive)
-      {
-        int still = 0;
-        m_player->OnDiscNavResult(&still, BD_EVENT_STILL);
-      }
-    }
-
     switch (m_event.event)
     {
       case BD_EVENT_PLAYITEM:

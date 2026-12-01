@@ -403,6 +403,7 @@ protected:
   std::optional<bool> m_pgVisiblePending;
   std::atomic_bool m_bdjGraphicsActive{false};
   std::atomic<uint32_t> m_uoMask{0};
+  bool m_playItemStill = false;
   bool m_bdStillActive = false;
   bool m_topMenuIsBdj = false;
   static constexpr size_t FLUSH_WINDOW = 5;
