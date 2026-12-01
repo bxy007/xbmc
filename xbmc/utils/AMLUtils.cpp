@@ -4173,6 +4173,7 @@ static AmlVs10Actions aml_resolve_vs10_actions(const AmlVs10ActionInputs& inputs
     actions.nativeDvType = DV_TYPE_PLAYER_LED_LLDV;
 
   const bool dvSource = inputs.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION;
+  actions.dvSource = dvSource;
   if (dvSource && inputs.vpWireUsable &&
       aml_vs10_vp_supported(inputs.configuredVp, inputs.hdrPq, inputs.dvLl))
     actions.originalVp = inputs.configuredVp;
@@ -4225,6 +4226,28 @@ static AmlVs10Actions aml_resolve_vs10_actions(const AmlVs10ActionInputs& inputs
   return actions;
 }
 
+static AmlVs10Actions aml_resolve_managed_vs10_actions(const AmlHdrPolicyState& state)
+{
+  AmlVs10Actions actions;
+  actions.dvSource = state.selectedFormat == AMDV_DYN_FMT_DOVI;
+  for (size_t i = 0; i < actions.available.size(); ++i)
+    actions.available[i] = state.availableActions & (1u << i);
+  if (actions.dvSource)
+    actions.available[static_cast<size_t>(AmlVs10Action::DV)] = false;
+
+  if (state.committedMode == AMDV_TARGET_PENDING || state.pendingMode != AMDV_TARGET_PENDING ||
+      state.selectedAction < AMDV_VS10_OVERRIDE_ORIGINAL ||
+      state.selectedAction > AMDV_VS10_OVERRIDE_DV)
+    return actions;
+
+  auto selected = static_cast<AmlVs10Action>(state.selectedAction - AMDV_VS10_OVERRIDE_ORIGINAL);
+  if (selected == AmlVs10Action::DV && actions.dvSource && aml_is_ipt_output(state.committedMode))
+    selected = AmlVs10Action::Original;
+  if (actions.IsAvailable(selected))
+    actions.selected = selected;
+  return actions;
+}
+
 static bool aml_display_edid_ready();
 
 static AmlVs10Actions aml_dv_get_vs10_actions(StreamHdrType hdrType, unsigned int outputMode)
@@ -4238,23 +4261,8 @@ static AmlVs10Actions aml_dv_get_vs10_actions(StreamHdrType hdrType, unsigned in
 
   if (s_hdrPolicyCookie.load(std::memory_order_acquire))
   {
-    AmlVs10Actions actions;
     AmlHdrPolicyState state;
-    if (aml_dv_read_hdr_state(state))
-    {
-      for (size_t i = 0; i < actions.available.size(); ++i)
-        actions.available[i] = state.availableActions & (1u << i);
-      if (state.committedMode != AMDV_TARGET_PENDING && state.pendingMode == AMDV_TARGET_PENDING &&
-          state.selectedAction >= AMDV_VS10_OVERRIDE_ORIGINAL &&
-          state.selectedAction <= AMDV_VS10_OVERRIDE_DV)
-      {
-        const auto selected =
-            static_cast<AmlVs10Action>(state.selectedAction - AMDV_VS10_OVERRIDE_ORIGINAL);
-        if (actions.IsAvailable(selected))
-          actions.selected = selected;
-      }
-    }
-    return actions;
+    return aml_dv_read_hdr_state(state) ? aml_resolve_managed_vs10_actions(state) : AmlVs10Actions{};
   }
 
   inputs.hdrType = hdrType;
@@ -4304,6 +4312,9 @@ void aml_dv_set_vs10_mode(AmlVs10Action action)
   auto& cache = CServiceBroker::GetDataCacheCore();
   const auto hdrType = cache.GetVideoHdrType();
   const auto actions = aml_dv_get_vs10_actions(hdrType, aml_dv_effective_output_mode());
+  // Keep the legacy DV command usable as a request for native output on DV sources.
+  if (action == AmlVs10Action::DV && actions.dvSource)
+    action = AmlVs10Action::Original;
   if (!actions.IsAvailable(action))
   {
     if (action != AmlVs10Action::Original && aml_dv_playback_active() && aml_dv_enabled() &&

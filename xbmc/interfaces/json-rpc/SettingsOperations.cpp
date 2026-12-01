@@ -207,6 +207,8 @@ static bool IsHiddenModalCoreElecSettingWritable(const std::string& canonicalId)
 {
 #if defined(HAS_LIBAMCODEC)
   static const std::unordered_set<std::string> kWritableAllowlist = {
+      // Legacy add-ons use the hidden Dolby Vision mode mirror.
+      CSettings::SETTING_COREELEC_AMLOGIC_DV_MODE,
       // Display Device: Dolby Vision profile
       CSettings::SETTING_COREELEC_AMLOGIC_DV_VSVDB_INJECT,
       CSettings::SETTING_COREELEC_AMLOGIC_DV_DISPLAY_DV_HDMI_FORMAT,

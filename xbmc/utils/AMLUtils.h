@@ -177,6 +177,7 @@ struct AmlVs10Actions
   std::optional<AmlVs10Action> selected;
   std::optional<DV_TYPE> nativeDvType;
   unsigned int originalVp{0};
+  bool dvSource{false};
 
   bool IsAvailable(AmlVs10Action action) const { return available[static_cast<size_t>(action)]; }
 };
