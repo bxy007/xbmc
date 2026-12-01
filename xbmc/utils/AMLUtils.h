@@ -284,7 +284,13 @@ private:
 class CAmlHdmiWireGuard
 {
 public:
-  explicit CAmlHdmiWireGuard(const char* tag);
+  enum class Acquire
+  {
+    Wait,
+    TryOnce,
+  };
+
+  explicit CAmlHdmiWireGuard(const char* tag, Acquire mode = Acquire::Wait);
   ~CAmlHdmiWireGuard();
   bool Serialised() const { return m_owns; }
   CAmlHdmiWireGuard(const CAmlHdmiWireGuard&) = delete;
