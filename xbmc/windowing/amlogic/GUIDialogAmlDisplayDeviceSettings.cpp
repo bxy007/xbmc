@@ -54,6 +54,7 @@ constexpr const char* ID_PRIM_BY = "aml.disp.prim.by";
 constexpr const char* ID_MAX_LUM = "aml.disp.maxlum";
 constexpr const char* ID_PROJ_CALC = "aml.disp.projcalc";
 constexpr const char* ID_MIN_LUM = "aml.disp.minlum";
+constexpr const char* ID_SDR_MAPPING_FLOOR = "aml.disp.sdrmappingfloor";
 constexpr const char* ID_WP_PRESET = "aml.disp.wp";
 constexpr const char* ID_WP_INFO = "aml.disp.wp.info";
 constexpr const char* ID_WP_X = "aml.disp.wpx";
@@ -68,6 +69,11 @@ struct ScopedBoolFlag
   explicit ScopedBoolFlag(bool& f) : flag(f), prev(f) { flag = true; }
   ~ScopedBoolFlag() { flag = prev; }
 };
+
+std::string FormatSdrMappingFloor(const AmlDisplayProfileConfig& profile)
+{
+  return StringUtils::Format("{:.5f} nit", aml_get_sdr_vsvdb_mapping_floor(profile));
+}
 
 } // namespace
 
@@ -453,13 +459,14 @@ void CGUIDialogAmlDisplayDeviceSettings::InitializeSettings()
   {
     if (auto btn = AddButton(groupParams, ID_PROJ_CALC, 69435, SettingLevel::Basic))
       btn->SetHelp(69503);
-  }
 
-  // Target minimum luminance
-  const float minLumUpper = (m_mode == AmlDisplayProfileMode::SDR) ? 0.50f : 1.00f;
-  if (auto sMin = AddEdit(groupParams, ID_MIN_LUM, 69428, SettingLevel::Basic,
-                          static_cast<float>(eff.minLumNits),
-                          0.0f, 0.001f, minLumUpper, false, 69428))
+    // Keep the read-only row focusable so its help text can be shown.
+    AddInfoLabelButton(groupParams, ID_SDR_MAPPING_FLOOR, 69556, SettingLevel::Basic,
+                       FormatSdrMappingFloor(eff), true, 69557);
+  }
+  else if (auto sMin = AddEdit(groupParams, ID_MIN_LUM, 69428, SettingLevel::Basic,
+                               static_cast<float>(eff.minLumNits),
+                               0.0f, 0.001f, 1.00f, false, 69428))
   {
     sMin->SetHelp(69504);
     sMin->SetEnabled(editable);
@@ -530,6 +537,17 @@ void CGUIDialogAmlDisplayDeviceSettings::RefreshReadOnlySummaries()
   if (auto w = std::dynamic_pointer_cast<CSettingString>(GetSetting(ID_WP_INFO)))
     w->SetValue(FormatWhitePointSummary(eff));
   UpdateSettings();
+}
+
+void CGUIDialogAmlDisplayDeviceSettings::RefreshSdrMappingFloor(const AmlDisplayProfileConfig& eff)
+{
+  if (const auto floor = std::dynamic_pointer_cast<CSettingString>(GetSetting(ID_SDR_MAPPING_FLOOR)))
+  {
+    ScopedBoolFlag guard(m_syncingControls);
+    floor->SetValue(FormatSdrMappingFloor(eff));
+    if (const auto ctrl = GetSettingControl(ID_SDR_MAPPING_FLOOR))
+      ctrl->UpdateFromSetting(true);
+  }
 }
 
 void CGUIDialogAmlDisplayDeviceSettings::UpdateSdrOsdSliderBoundsInPlace(
@@ -649,6 +667,7 @@ void CGUIDialogAmlDisplayDeviceSettings::SyncControlsFromDraft(bool syncAllValue
   if (auto w = std::dynamic_pointer_cast<CSettingString>(GetSetting(ID_WP_INFO)))
     w->SetValue(FormatWhitePointSummary(eff));
 
+  RefreshSdrMappingFloor(eff);
   UpdateSdrOsdSliderBoundsInPlace(eff);
   UpdateSettings();
 
@@ -702,12 +721,16 @@ void CGUIDialogAmlDisplayDeviceSettings::OnSettingChanged(const std::shared_ptr<
     m_draft.maxLumNits = std::clamp(std::static_pointer_cast<const CSettingInt>(setting)->GetValue(),
                                    AML_DISPLAY_PEAK_MIN_NITS, maxUpper);
     if (m_mode == AmlDisplayProfileMode::SDR)
-      UpdateSdrOsdSliderBoundsInPlace(EffectiveDisplayConfig());
+    {
+      const auto eff = EffectiveDisplayConfig();
+      RefreshSdrMappingFloor(eff);
+      UpdateSdrOsdSliderBoundsInPlace(eff);
+    }
   }
   else if (id == ID_MIN_LUM)
   {
-    const double minUpper = (m_mode == AmlDisplayProfileMode::SDR) ? 0.50 : 1.00;
-    m_draft.minLumNits = std::clamp(static_cast<double>(std::static_pointer_cast<const CSettingNumber>(setting)->GetValue()), 0.0, minUpper);
+    m_draft.minLumNits =
+        std::clamp(std::static_pointer_cast<const CSettingNumber>(setting)->GetValue(), 0.0, 1.00);
   }
   else if (id == ID_WP_PRESET)
   {

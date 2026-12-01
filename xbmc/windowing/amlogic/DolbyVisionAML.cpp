@@ -90,6 +90,53 @@ static const int max_direct_to_nits_lut_2_adj[32] = {
 
 namespace
 {
+// dovi5 PQ12ToL in Q18, at 2055 + 65 * maxIdx and 20 * minIdx respectively.
+constexpr std::array<uint32_t, 32> SDR_VSVDB_V2_MAX_Q18{
+    24599237,   28808322,   33684140,   39327509,   45855198,   53401786,   62123732,
+    72199191,   83834954,   97269927,   112782557,  130690816,  151364859,  175233660,
+    202798827,  234635287,  271414746,  313918679,  363064529,  419908635,  485690547,
+    561859189,  650123687,  752462681,  871210071,  1009109217, 1169414421, 1355917453,
+    1573118284, 1826341126, 2121943702, 2467389674};
+constexpr std::array<uint32_t, 32> SDR_VSVDB_V2_MIN_Q18{
+    0,     167,   580,   1240,  2169,   3390,   4931,   6822,   9092,   11775,  14907,
+    18523, 22662, 27365, 32674, 38635,  45295,  52703,  60911,  69975,  79952,  90902,
+    102889, 115979, 130241, 145750, 162581, 180815, 200537, 221835, 244800, 269532};
+
+struct SdrVsvdbLuminance
+{
+  bool useV1;
+  int maxIdx;
+  int minIdx;
+  uint64_t maxQ18;
+};
+
+constexpr uint64_t aml_sdr_vsvdb_min_q18(bool useV1, int minIdx)
+{
+  return useV1 ? (static_cast<uint64_t>(minIdx) * minIdx * (1ULL << 18)) / (127ULL * 127ULL)
+               : SDR_VSVDB_V2_MIN_Q18[minIdx];
+}
+
+SdrVsvdbLuminance aml_resolve_sdr_vsvdb_luminance(int maxNits)
+{
+  // Only the internal SDR mapping uses the closest of the two target grids.
+  const int idx1 = find_closest_lut_index(maxNits, max_direct_to_nits_lut, 128);
+  const int idx2 = find_closest_lut_index(maxNits, max_direct_to_nits_lut_2_adj, 32);
+  const bool useV1 = maxNits >= 100 && std::abs(max_direct_to_nits_lut[idx1] - maxNits) <=
+                                       std::abs(max_direct_to_nits_lut_2_adj[idx2] - maxNits);
+  const int maxIdx = useV1 ? idx1 : idx2;
+  const uint64_t maxQ18 = useV1 ? static_cast<uint64_t>(100 + 50 * maxIdx) << 18
+                                : SDR_VSVDB_V2_MAX_Q18[maxIdx];
+
+  // Core 3 Mode 3 scales the mapped peak to 100 nit and has a fixed 0.005-nit
+  // BT.1886 floor. Allow up to 100 / 19800 nit at its input, which raises
+  // theoretical black by less than 0.25 of a 12-bit limited-range code.
+  int minIdx = useV1 ? 127 : 31;
+  while (19800ULL * aml_sdr_vsvdb_min_q18(useV1, minIdx) > maxQ18)
+    --minIdx;
+
+  return {useV1, maxIdx, minIdx, maxQ18};
+}
+
 double aml_nits_to_pq12(double nits)
 {
   if (nits <= 0.0)
@@ -131,15 +178,10 @@ std::array<int, 6> aml_quantize_vsvdb_primaries(const std::array<double, 6>& pri
   return codes;
 }
 
-std::string aml_encode_vsvdb_v1_from_params(int maxLumNits,
-                                            double minLumNits,
-                                            const std::array<double, 6>& prim)
+std::string aml_encode_vsvdb_v1_from_codes(int maxIdx,
+                                          int minIdx,
+                                          const std::array<double, 6>& prim)
 {
-  const int maxIdx = find_closest_lut_index(std::clamp(maxLumNits, 100, 6450),
-                                            max_direct_to_nits_lut, 128);
-  const int minIdx = std::clamp(
-      static_cast<int>(std::lround(127.0 * std::sqrt(std::max(0.0, minLumNits)))), 0, 127);
-
   const auto [rx, ry, gx, gy, bx, by] = aml_quantize_vsvdb_primaries(prim);
 
   unsigned char byte[7];
@@ -158,16 +200,22 @@ std::string aml_encode_vsvdb_v1_from_params(int maxLumNits,
   return ss.str();
 }
 
-std::string aml_encode_vsvdb_v2_from_params(enum DV_TYPE dv_type,
-                                            int maxLumNits,
+std::string aml_encode_vsvdb_v1_from_params(int maxLumNits,
                                             double minLumNits,
                                             const std::array<double, 6>& prim)
 {
-  const int maxIdx = find_closest_lut_index(std::clamp(maxLumNits, 94, 10000),
-                                            max_direct_to_nits_lut_2_adj, 32);
+  const int maxIdx = find_closest_lut_index(std::clamp(maxLumNits, 100, 6450),
+                                            max_direct_to_nits_lut, 128);
   const int minIdx = std::clamp(
-      static_cast<int>(std::lround(aml_nits_to_pq12(std::max(0.0, minLumNits)) / 20.0)), 0, 31);
+      static_cast<int>(std::lround(127.0 * std::sqrt(std::max(0.0, minLumNits)))), 0, 127);
+  return aml_encode_vsvdb_v1_from_codes(maxIdx, minIdx, prim);
+}
 
+std::string aml_encode_vsvdb_v2_from_codes(DV_TYPE dv_type,
+                                          int maxIdx,
+                                          int minIdx,
+                                          const std::array<double, 6>& prim)
+{
   const auto [rx, ry, gx, gy, bx, by] = aml_quantize_vsvdb_primaries(prim);
 
   const int dvTypeBits = (dv_type == DV_TYPE_DISPLAY_LED) ? 2 : 1;
@@ -187,6 +235,18 @@ std::string aml_encode_vsvdb_v2_from_params(enum DV_TYPE dv_type,
     ss << std::hex << std::uppercase << std::setw(2) << std::setfill('0')
        << static_cast<int>(byte[i]);
   return ss.str();
+}
+
+std::string aml_encode_vsvdb_v2_from_params(DV_TYPE dv_type,
+                                            int maxLumNits,
+                                            double minLumNits,
+                                            const std::array<double, 6>& prim)
+{
+  const int maxIdx = find_closest_lut_index(std::clamp(maxLumNits, 94, 10000),
+                                            max_direct_to_nits_lut_2_adj, 32);
+  const int minIdx = std::clamp(
+      static_cast<int>(std::lround(aml_nits_to_pq12(std::max(0.0, minLumNits)) / 20.0)), 0, 31);
+  return aml_encode_vsvdb_v2_from_codes(dv_type, maxIdx, minIdx, prim);
 }
 } // namespace
 
@@ -1132,27 +1192,32 @@ bool aml_rpc_apply_display_profile_setting(const std::string& id,
   return true;
 }
 
+double aml_get_sdr_vsvdb_mapping_floor(const AmlDisplayProfileConfig& prof)
+{
+  const auto luminance = aml_resolve_sdr_vsvdb_luminance(prof.maxLumNits);
+  return luminance.maxQ18 / ((1ULL << 18) * 20000.0);
+}
+
 std::string aml_build_vsvdb_payload_for_profile(const AmlDisplayProfileConfig& prof,
                                                 const std::array<double, 6>& prim,
                                                 AmlDisplayProfileMode mode, DV_TYPE type,
                                                 int sourceMaxPq)
 {
   const int maxNits = prof.maxLumNits;
-  bool useV1;
   if (mode == AmlDisplayProfileMode::SDR)
   {
-    // Only the internal SDR mapping uses the closest of the two target grids.
-    const int idx1 = find_closest_lut_index(maxNits, max_direct_to_nits_lut, 128);
-    const int idx2 = find_closest_lut_index(maxNits, max_direct_to_nits_lut_2_adj, 32);
-    useV1 = maxNits >= 100 && std::abs(max_direct_to_nits_lut[idx1] - maxNits) <=
-                               std::abs(max_direct_to_nits_lut_2_adj[idx2] - maxNits);
+    const auto luminance = aml_resolve_sdr_vsvdb_luminance(maxNits);
+    return luminance.useV1
+               ? aml_encode_vsvdb_v1_from_codes(luminance.maxIdx, luminance.minIdx, prim)
+               : aml_encode_vsvdb_v2_from_codes(DV_TYPE_PLAYER_LED_LLDV, luminance.maxIdx,
+                                                luminance.minIdx, prim);
   }
-  else
-    useV1 = aml_dv_vsvdb_v1_enabled() &&
-            !(mode == AmlDisplayProfileMode::DV && type == DV_TYPE_DISPLAY_LED) &&
-            maxNits >= 400 && !(maxNits > 6450 && sourceMaxPq == 4095);
 
-  // VS10 HDR10/SDR uses the low-latency engine even on a TV-led receiver.
+  const bool useV1 = aml_dv_vsvdb_v1_enabled() &&
+                     !(mode == AmlDisplayProfileMode::DV && type == DV_TYPE_DISPLAY_LED) &&
+                     maxNits >= 400 && !(maxNits > 6450 && sourceMaxPq == 4095);
+
+  // VS10 HDR10 uses the low-latency engine even on a TV-led receiver.
   const auto blockType = mode == AmlDisplayProfileMode::DV ? type : DV_TYPE_PLAYER_LED_LLDV;
   return useV1 ? aml_encode_vsvdb_v1_from_params(maxNits, prof.minLumNits, prim)
                : aml_encode_vsvdb_v2_from_params(blockType, maxNits, prof.minLumNits, prim);

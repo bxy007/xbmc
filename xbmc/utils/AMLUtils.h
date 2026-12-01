@@ -536,6 +536,8 @@ bool aml_validate_vsvdb_primaries(const std::array<double, 6>& prim);
 void aml_dv_push_hdr10_dynamic_l1();
 bool aml_parse_custom_primaries(const std::string& str, std::array<double, 6>& outPrim);
 std::string aml_format_custom_primaries(const std::array<double, 6>& prim);
+// Core 3's nominal SDR floor in the effective profile's decoded VSVDB luminance range.
+double aml_get_sdr_vsvdb_mapping_floor(const AmlDisplayProfileConfig& prof);
 std::string aml_build_vsvdb_payload_for_profile(const AmlDisplayProfileConfig& prof,
                                                 const std::array<double, 6>& prim,
                                                 AmlDisplayProfileMode mode, DV_TYPE type,

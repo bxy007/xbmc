@@ -44,6 +44,7 @@ private:
   std::string FormatPrimariesSummary(const AmlDisplayProfileConfig& eff) const;
   std::string FormatWhitePointSummary(const AmlDisplayProfileConfig& eff) const;
   void RefreshReadOnlySummaries();
+  void RefreshSdrMappingFloor(const AmlDisplayProfileConfig& eff);
   void UpdateSdrOsdSliderBoundsInPlace(const AmlDisplayProfileConfig& eff);
   void SyncControlsFromDraft(bool syncAllValues);
   std::string m_loadedSkinId;

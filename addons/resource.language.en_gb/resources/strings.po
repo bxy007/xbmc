@@ -27622,3 +27622,11 @@ msgstr ""
 msgctxt "#69555"
 msgid "Automatic video processor bypass unavailable. Using normal processing"
 msgstr ""
+
+msgctxt "#69556"
+msgid "SDR mapping floor (automatic)"
+msgstr ""
+
+msgctxt "#69557"
+msgid "Core 3 Mode 3 uses a hardware-fixed 0.005–100 nit BT.1886 OETF (20,000:1). The displayed floor is the decoded VSVDB peak divided by 20,000. VSVDB quantisation limits how closely the encoded minimum can match this floor."
+msgstr ""
