@@ -101,6 +101,12 @@ void CStaticListProvider::Fetch(std::vector<std::shared_ptr<CGUIListItem>>& item
   }
 }
 
+void CStaticListProvider::FreeResources(bool immediately)
+{
+  for (const auto& item : m_items)
+    item->FreeMemory(immediately);
+}
+
 void CStaticListProvider::SetDefaultItem(int item, bool always)
 {
   m_defaultItem = item;

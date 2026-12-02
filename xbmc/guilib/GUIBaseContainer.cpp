@@ -223,17 +223,19 @@ void CGUIBaseContainer::ProcessItem(float posX,
     item->SetInvalid();
   if (focused)
   {
-    if (!item->GetFocusedLayout())
+    const bool newFocusedLayout = !item->GetFocusedLayout();
+    if (newFocusedLayout)
     {
       item->SetFocusedLayout(std::make_unique<CGUIListItemLayout>(*m_focusedLayout, this));
     }
     if (item->GetFocusedLayout())
     {
-      if (item != m_lastItem || !HasFocus())
+      const bool resetFocus = newFocusedLayout || item != m_lastItem;
+      if (resetFocus || !HasFocus())
       {
         item->GetFocusedLayout()->SetFocusedItem(0);
       }
-      if (item != m_lastItem && HasFocus())
+      if (resetFocus && HasFocus())
       {
         item->GetFocusedLayout()->ResetAnimation(ANIM_TYPE_UNFOCUS);
         unsigned int subItem = 1;
@@ -560,8 +562,8 @@ bool CGUIBaseContainer::OnMessage(CGUIMessage& message)
     }
     else if (message.GetMessage() == GUI_MSG_REFRESH_THUMBS)
     {
-      if (m_listProvider)
-        m_listProvider->FreeResources(true);
+      FreeItemResources(true);
+      MarkDirtyRegion();
     }
     else if (message.GetMessage() == GUI_MSG_MOVE_OFFSET)
     {
@@ -1006,15 +1008,29 @@ void CGUIBaseContainer::AllocResources()
 void CGUIBaseContainer::FreeResources(bool immediately)
 {
   CGUIControl::FreeResources(immediately);
-  if (m_listProvider)
+  FreeItemResources(immediately);
+  if (m_listProvider && immediately)
   {
-    if (immediately)
-    {
-      Reset();
-      m_listProvider->Reset();
-    }
+    Reset();
+    m_listProvider->Reset();
   }
   m_scroller.Stop();
+}
+
+void CGUIBaseContainer::FreeItemResources(bool immediately)
+{
+  if (m_listProvider)
+    m_listProvider->FreeResources(immediately);
+
+  // The provider may already have replaced the list that this container still holds.
+  for (const auto& item : m_items)
+    item->FreeMemory(immediately);
+  if (m_lastItem)
+  {
+    m_lastItem->FreeMemory(immediately);
+    m_lastItem.reset();
+  }
+  InvalidateMemoryRanges();
 }
 
 void CGUIBaseContainer::UpdateLayout(bool updateAllItems)

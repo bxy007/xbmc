@@ -17,6 +17,9 @@
 #include "GUITexture.h"
 #include "guilib/guiinfo/GUIInfoLabel.h"
 
+#include <chrono>
+#include <memory>
+#include <optional>
 #include <vector>
 
 /*!
@@ -38,10 +41,16 @@ public:
       m_fadeTime = fadeTime;
       m_fading = false;
     };
-    ~CFadingTexture()
+    ~CFadingTexture() { FreeResources(false); }
+
+    void FreeResources(bool immediately)
     {
-      m_texture->FreeResources();
-    };
+      if (m_texture)
+      {
+        m_texture->FreeResources(immediately);
+        m_texture.reset();
+      }
+    }
 
     std::unique_ptr<CGUITexture> m_texture; ///< texture to fade out
     unsigned int m_fadeTime; ///< time to fade out (ms)
@@ -108,9 +117,7 @@ protected:
   KODI::GUILIB::GUIINFO::CGUIInfoLabel m_info;
 
   std::unique_ptr<CGUITexture> m_texture;
-  std::vector<CFadingTexture *> m_fadingTextures;
-  std::string m_currentTexture;
-  std::string m_currentFallback;
+  std::vector<std::unique_ptr<CFadingTexture>> m_fadingTextures;
 
   unsigned int m_crossFadeTime;
   unsigned int m_currentFadeTime;
@@ -118,5 +125,27 @@ protected:
 
   // Cached diffuse color to avoid redundant UpdateDiffuseColor calls
   UTILS::COLOR::Color m_lastDiffuseColor{0xFFFFFFFF};
+
+private:
+  struct TextureFallback
+  {
+    std::string provider;
+    std::string skin;
+  };
+
+  bool IsHiding();
+  void ClearPendingTexture();
+  void SetTextureFileName(const std::string& filename, bool useCache);
+  void UpdateCurrentFallback(std::string&& providerFallback, const std::string& skinFallback);
+
+  std::string m_currentTexture;
+  TextureFallback m_currentFallback;
+
+  // Only standalone crossfading large images are debounced during rapid scrolling.
+  const bool m_allowDebounce;
+  std::string m_pendingTexture;
+  TextureFallback m_pendingFallback;
+  std::optional<std::chrono::steady_clock::time_point> m_lastObservedChangeTime;
+  std::optional<std::chrono::steady_clock::time_point> m_pendingCommitTime;
 };
 

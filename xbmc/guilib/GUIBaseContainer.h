@@ -235,6 +235,7 @@ protected:
 
 private:
   bool OnContextMenu() const;
+  void FreeItemResources(bool immediately);
 
   // Only these ranges can still have item layouts after the last cleanup.
   // The first cleanup after a list replacement must inspect all items.

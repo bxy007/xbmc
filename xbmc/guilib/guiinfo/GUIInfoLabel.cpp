@@ -80,8 +80,8 @@ const std::string& CGUIInfoLabel::GetLabel(int contextWindow,
 
   if (!m_infoFallback.empty())
   {
-    needsUpdate |=
-        LabelNeedsUpdate(contextWindow, preferImage, fallback, m_infoFallback) && m_label.empty();
+    needsUpdate |= LabelNeedsUpdate(contextWindow, preferImage,
+                                    m_infoLabel.empty() ? fallback : nullptr, m_infoFallback);
   }
 
   return CacheLabel(needsUpdate);
@@ -121,7 +121,8 @@ const std::string& CGUIInfoLabel::GetItemLabel(const CGUIListItem* item,
       needsUpdate |= ItemLabelNeedsUpdate(item, preferImages, fallback, m_infoLabel);
 
     if (!m_infoFallback.empty())
-      needsUpdate |= ItemLabelNeedsUpdate(item, preferImages, fallback, m_infoFallback);
+      needsUpdate |= ItemLabelNeedsUpdate(item, preferImages,
+                                          m_infoLabel.empty() ? fallback : nullptr, m_infoFallback);
   }
   else
   {

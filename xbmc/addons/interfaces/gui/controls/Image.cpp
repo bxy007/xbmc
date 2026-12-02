@@ -8,10 +8,14 @@
 
 #include "Image.h"
 
+#include "ServiceBroker.h"
 #include "addons/binary-addons/AddonDll.h"
 #include "addons/kodi-dev-kit/include/kodi/gui/controls/Image.h"
 #include "guilib/GUIImage.h"
 #include "utils/log.h"
+#include "windowing/WinSystem.h"
+
+#include <mutex>
 
 using namespace KODI;
 
@@ -68,6 +72,7 @@ void Interface_GUIControlImage::set_filename(KODI_HANDLE kodiBase,
     return;
   }
 
+  std::lock_guard lock(CServiceBroker::GetWinSystem()->GetGfxContext());
   control->SetFileName(filename, false, use_cache);
 }
 

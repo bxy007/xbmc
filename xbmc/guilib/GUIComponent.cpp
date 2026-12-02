@@ -46,10 +46,15 @@ void CGUIComponent::Init()
   CServiceBroker::RegisterGUI(this);
 }
 
-void CGUIComponent::Deinit() const {
-  CServiceBroker::UnregisterGUI();
+void CGUIComponent::Deinit() const
+{
+  if (CServiceBroker::GetGUI() != this)
+    return;
 
   m_pWindowManager->DeInitialize();
+  m_pLargeTextureManager->CleanupAll();
+
+  CServiceBroker::UnregisterGUI();
 }
 
 CGUIWindowManager& CGUIComponent::GetWindowManager() const {

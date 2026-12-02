@@ -2165,6 +2165,14 @@ bool CApplication::Cleanup()
     appPower->m_globalScreensaverInhibitor.Release();
     appPower->m_screensaverInhibitor.Release();
 
+    if (m_pGUI)
+    {
+      // Stop() joins the job workers and UnloadSkin() releases window control resources.
+      // Drain the remaining textures while the graphics context is still available.
+      m_pGUI->GetLargeTextureManager().CleanupAll();
+      m_pGUI->GetTextureManager().FreeUnusedTextures();
+    }
+
     CRenderSystemBase *renderSystem = CServiceBroker::GetRenderSystem();
     if (renderSystem)
       renderSystem->DestroyRenderSystem();

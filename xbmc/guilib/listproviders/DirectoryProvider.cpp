@@ -25,6 +25,7 @@
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/ExecString.h"
+#include "utils/Job.h"
 #include "utils/JobManager.h"
 #include "utils/PlayerUtils.h"
 #include "utils/SortUtils.h"
@@ -48,7 +49,16 @@ using namespace XFILE;
 using namespace KODI::MESSAGING;
 using namespace PVR;
 
-class CDirectoryJob : public CJob
+struct CDirectoryProvider::JobCallbackState
+{
+  explicit JobCallbackState(CDirectoryProvider& provider) : provider(&provider) {}
+
+  std::mutex mutex;
+  // Completion and destruction both hold the mutex while accessing this pointer.
+  CDirectoryProvider* provider;
+};
+
+class CDirectoryProvider::CDirectoryJob : public CJob, public IJobCallback
 {
 public:
   CDirectoryJob(const std::string& url,
@@ -56,15 +66,24 @@ public:
                 SortDescription sort,
                 int limit,
                 CDirectoryProvider::BrowseMode browse,
-                int parentID)
+                int parentID,
+                std::shared_ptr<JobCallbackState> callbackState)
     : m_url(url),
       m_target(target),
       m_sort(sort),
       m_limit(limit),
       m_browse(browse),
-      m_parentID(parentID)
+      m_parentID(parentID),
+      m_callbackState(std::move(callbackState))
   { }
   ~CDirectoryJob() override = default;
+
+  void OnJobComplete(unsigned int jobID, bool success, CJob*) override
+  {
+    std::lock_guard lock(m_callbackState->mutex);
+    if (m_callbackState->provider)
+      m_callbackState->provider->OnJobComplete(jobID, success, *this);
+  }
 
   const char* GetType() const override { return "directory"; }
   bool operator==(const CJob *job) const override
@@ -167,11 +186,12 @@ public:
     }
   }
 
-  const std::vector<CGUIStaticItemPtr> &GetItems() const { return m_items; }
-  const std::string &GetTarget() const { return m_target; }
-  std::vector<InfoTagType> GetItemTypes(std::vector<InfoTagType> &itemTypes) const
+  std::vector<CGUIStaticItemPtr> TakeItems() { return std::move(m_items); }
+  std::string TakeTarget() { return std::move(m_target); }
+  std::vector<InfoTagType> GetItemTypes() const
   {
-    itemTypes.clear();
+    std::vector<InfoTagType> itemTypes;
+    itemTypes.reserve(m_thumbloaders.size());
     for (const auto& i : m_thumbloaders)
       itemTypes.push_back(i.first);
     return itemTypes;
@@ -185,10 +205,11 @@ private:
   int m_parentID;
   std::vector<CGUIStaticItemPtr> m_items;
   std::map<InfoTagType, std::shared_ptr<CThumbLoader> > m_thumbloaders;
+  const std::shared_ptr<JobCallbackState> m_callbackState;
 };
 
 CDirectoryProvider::CDirectoryProvider(const TiXmlElement* element, int parentID)
-  : IListProvider(parentID)
+  : IListProvider(parentID), m_jobCallbackState(std::make_shared<JobCallbackState>(*this))
 {
   assert(element);
   if (!element->NoChildren())
@@ -227,15 +248,22 @@ CDirectoryProvider::CDirectoryProvider(const CDirectoryProvider& other)
     m_limit(other.m_limit),
     m_browse(other.m_browse),
     m_currentUrl(other.m_currentUrl),
-    m_currentTarget(other.m_currentTarget),
     m_currentSort(other.m_currentSort),
     m_currentLimit(other.m_currentLimit),
-    m_currentBrowse(other.m_currentBrowse)
+    m_currentBrowse(other.m_currentBrowse),
+    m_jobCallbackState(std::make_shared<JobCallbackState>(*this))
 {
+  std::lock_guard lock(other.m_section);
+  m_currentTarget = other.m_currentTarget;
 }
 
 CDirectoryProvider::~CDirectoryProvider()
 {
+  // A job owns its callback and may already be dispatching it when cancelled.
+  {
+    std::lock_guard lock(m_jobCallbackState->mutex);
+    m_jobCallbackState->provider = nullptr;
+  }
   Reset();
 }
 
@@ -244,7 +272,7 @@ std::unique_ptr<IListProvider> CDirectoryProvider::Clone()
   return std::make_unique<CDirectoryProvider>(*this);
 }
 
-bool CDirectoryProvider::Update(bool forceRefresh)
+bool CDirectoryProvider::Update(bool /* forceRefresh */)
 {
   // we never need to force refresh here
   bool changed = false;
@@ -257,7 +285,10 @@ bool CDirectoryProvider::Update(bool forceRefresh)
   fireJob |= UpdateBrowse();
   fireJob &= !m_currentUrl.empty();
 
+  // Destroy retired items on the GUI thread after releasing the provider lock.
+  decltype(m_retiredItems) retiredItems;
   std::lock_guard lock(m_section);
+  retiredItems.swap(m_retiredItems);
 
   if (m_updateState == INVALIDATED)
     fireJob = true;
@@ -271,10 +302,10 @@ bool CDirectoryProvider::Update(bool forceRefresh)
     CLog::Log(LOGDEBUG, "CDirectoryProvider[{}]: refreshing..", m_currentUrl);
     if (m_jobID)
       CServiceBroker::GetJobManager()->CancelJob(m_jobID);
-    m_jobID = CServiceBroker::GetJobManager()->AddJob(
-        new CDirectoryJob(m_currentUrl, m_target.GetLabel(m_parentID, false), m_currentSort,
-                          m_currentLimit, m_currentBrowse, m_parentID),
-        this);
+    auto* job = new CDirectoryJob(m_currentUrl, m_target.GetLabel(m_parentID, false), m_currentSort,
+                                  m_currentLimit, m_currentBrowse, m_parentID,
+                                  m_jobCallbackState);
+    m_jobID = CServiceBroker::GetJobManager()->AddJob(job, job);
   }
 
   if (!changed)
@@ -286,7 +317,7 @@ bool CDirectoryProvider::Update(bool forceRefresh)
 }
 
 void CDirectoryProvider::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
-                                  const std::string& sender,
+                                  const std::string& /* sender */,
                                   const std::string& message,
                                   const CVariant& data)
 {
@@ -333,9 +364,9 @@ void CDirectoryProvider::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
 
 void CDirectoryProvider::Fetch(std::vector<std::shared_ptr<CGUIListItem>>& items)
 {
+  items.clear();
   std::lock_guard lock(m_section);
 
-  items.clear();
   for (const auto& i : m_items)
   {
     if (i->IsVisible())
@@ -397,13 +428,15 @@ void CDirectoryProvider::OnFavouritesEvent(const CFavouritesService::FavouritesU
 
 void CDirectoryProvider::Reset()
 {
+  decltype(m_items) items;
+  decltype(m_retiredItems) retiredItems;
+  unsigned int jobID;
   {
     std::lock_guard lock(m_section);
 
-    if (m_jobID)
-      CServiceBroker::GetJobManager()->CancelJob(m_jobID);
-    m_jobID = 0;
-    m_items.clear();
+    jobID = std::exchange(m_jobID, 0u);
+    items.swap(m_items);
+    retiredItems.swap(m_retiredItems);
     m_currentTarget.clear();
     m_currentUrl.clear();
     m_itemTypes.clear();
@@ -413,6 +446,9 @@ void CDirectoryProvider::Reset()
     m_currentBrowse = BrowseMode::AUTO;
     m_updateState = OK;
   }
+
+  if (jobID)
+    CServiceBroker::GetJobManager()->CancelJob(jobID);
 
   std::lock_guard subscriptionLock(m_subscriptionSection);
 
@@ -429,25 +465,44 @@ void CDirectoryProvider::Reset()
 
 void CDirectoryProvider::FreeResources(bool immediately)
 {
-  std::lock_guard lock(m_section);
+  decltype(m_items) items;
+  decltype(m_retiredItems) retiredItems;
+  {
+    std::lock_guard lock(m_section);
+    items = m_items;
+    retiredItems.swap(m_retiredItems);
+  }
 
-  for (const auto& item : m_items)
+  for (const auto& item : items)
     item->FreeMemory(immediately);
+
+  for (const auto& batch : retiredItems)
+  {
+    for (const auto& item : batch)
+      item->FreeMemory(immediately);
+  }
 }
 
-void CDirectoryProvider::OnJobComplete(unsigned int jobID, bool success, CJob *job)
+void CDirectoryProvider::OnJobComplete(unsigned int jobID, bool success, CDirectoryJob& job)
 {
   std::lock_guard lock(m_section);
+  if (jobID != m_jobID)
+    return;
+
+  m_jobID = 0;
 
   if (success)
   {
-    m_items = static_cast<CDirectoryJob*>(job)->GetItems();
-    m_currentTarget = static_cast<CDirectoryJob*>(job)->GetTarget();
-    static_cast<CDirectoryJob*>(job)->GetItemTypes(m_itemTypes);
+    auto itemTypes = job.GetItemTypes();
+    if (!m_items.empty())
+      m_retiredItems.emplace_back().swap(m_items);
+
+    m_items = job.TakeItems();
+    m_currentTarget = job.TakeTarget();
+    m_itemTypes = std::move(itemTypes);
     if (m_updateState == OK)
       m_updateState = DONE;
   }
-  m_jobID = 0;
 }
 
 std::string CDirectoryProvider::GetTarget(const CFileItem& item) const
@@ -525,7 +580,7 @@ protected:
 
   bool OnChooseSelected() override
   {
-    m_provider.OnContextMenu(m_item);
+    std::as_const(m_provider).OnContextMenu(m_item);
     return true;
   }
 
@@ -657,7 +712,7 @@ bool CDirectoryProvider::OnContextMenu(const std::shared_ptr<CFileItem>& fileIte
 bool CDirectoryProvider::OnContextMenu(const std::shared_ptr<CGUIListItem>& item)
 {
   auto fileItem = std::static_pointer_cast<CFileItem>(item);
-  return OnContextMenu(fileItem);
+  return std::as_const(*this).OnContextMenu(fileItem);
 }
 
 bool CDirectoryProvider::IsUpdating() const

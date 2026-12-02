@@ -14,17 +14,16 @@
 */
 
 #include "GUIImage.h"
-#include "threads/CriticalSection.h"
-#include "utils/Job.h"
 #include "utils/Stopwatch.h"
 
+#include <memory>
 #include <vector>
 
 /*!
  \ingroup controls
  \brief
  */
-class CGUIMultiImage : public CGUIControl, public IJobCallback
+class CGUIMultiImage : public CGUIControl
 {
 public:
   CGUIMultiImage(int parentID, int controlID, float posX, float posY, float width, float height, const CTextureInfo& texture, unsigned int timePerImage, unsigned int fadeTime, bool randomized, bool loop, unsigned int timeToPauseAtEnd);
@@ -51,23 +50,14 @@ public:
 
 protected:
   void LoadDirectory();
+  void ApplyDirectoryResult();
   void OnDirectoryLoaded();
   void CancelLoading();
   void ResetMultiImage();
 
-  enum DIRECTORY_STATUS { UNLOADED = 0, LOADING, LOADED, READY };
-  void OnJobComplete(unsigned int jobID, bool success, CJob *job) override;
-
-  class CMultiImageJob : public CJob
-  {
-  public:
-    explicit CMultiImageJob(const std::string &path);
-    bool DoWork() override;
-    const char* GetType() const override { return "multiimage"; }
-
-    std::vector<std::string> m_files;
-    std::string              m_path;
-  };
+  enum DIRECTORY_STATUS { UNLOADED = 0, LOADING, READY };
+  struct JobState;
+  class CMultiImageJob;
 
   KODI::GUILIB::GUIINFO::CGUIInfoLabel m_texturePath;
   std::string m_currentPath;
@@ -83,7 +73,7 @@ protected:
 
   CGUIImage m_image;
 
-  CCriticalSection m_section;
+  const std::shared_ptr<JobState> m_jobState;
   DIRECTORY_STATUS m_directoryStatus;
   unsigned int m_jobID;
 };

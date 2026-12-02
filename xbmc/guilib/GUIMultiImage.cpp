@@ -21,14 +21,44 @@
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <exception>
 #include <mutex>
+#include <utility>
 
 using namespace KODI::GUILIB;
 using namespace XFILE;
 
+struct CGUIMultiImage::JobState
+{
+  std::mutex mutex;
+  uint64_t generation = 0;
+  bool cancelled = false;
+  bool completed = false;
+  uint64_t completedGeneration = 0;
+  std::vector<std::string> files;
+};
+
+class CGUIMultiImage::CMultiImageJob : public CJob
+{
+public:
+  CMultiImageJob(const std::string& path, std::shared_ptr<JobState> state, uint64_t generation);
+  bool DoWork() override;
+  const char* GetType() const override { return "multiimage"; }
+
+private:
+  void LoadFiles(std::vector<std::string>& files) const;
+
+  const std::string m_path;
+  const std::shared_ptr<JobState> m_state;
+  const uint64_t m_generation;
+};
+
 CGUIMultiImage::CGUIMultiImage(int parentID, int controlID, float posX, float posY, float width, float height, const CTextureInfo& texture, unsigned int timePerImage, unsigned int fadeTime, bool randomized, bool loop, unsigned int timeToPauseAtEnd)
     : CGUIControl(parentID, controlID, posX, posY, width, height),
-      m_image(0, 0, posX, posY, width, height, texture)
+      m_image(0, 0, posX, posY, width, height, texture),
+      m_jobState(std::make_shared<JobState>())
 {
   m_currentImage = 0;
   m_timePerImage = timePerImage + fadeTime;
@@ -43,7 +73,10 @@ CGUIMultiImage::CGUIMultiImage(int parentID, int controlID, float posX, float po
 }
 
 CGUIMultiImage::CGUIMultiImage(const CGUIMultiImage &from)
-  : CGUIControl(from), m_texturePath(from.m_texturePath), m_imageTimer(), m_files(), m_image(from.m_image)
+  : CGUIControl(from),
+    m_texturePath(from.m_texturePath),
+    m_image(from.m_image),
+    m_jobState(std::make_shared<JobState>())
 {
   m_timePerImage = from.m_timePerImage;
   m_timeToPauseAtEnd = from.m_timeToPauseAtEnd;
@@ -76,14 +109,10 @@ void CGUIMultiImage::UpdateVisibility(const CGUIListItem *item)
   }
 
   // we are either delayed or visible, so we can allocate our resources
-  if (m_directoryStatus == UNLOADED)
-    LoadDirectory();
-
   if (!m_bAllocated)
     AllocResources();
-
-  if (m_directoryStatus == LOADED)
-    OnDirectoryLoaded();
+  else if (m_directoryStatus == UNLOADED)
+    LoadDirectory();
 }
 
 void CGUIMultiImage::UpdateInfo(const CGUIListItem *item)
@@ -108,8 +137,9 @@ void CGUIMultiImage::UpdateInfo(const CGUIListItem *item)
 
 void CGUIMultiImage::Process(unsigned int currentTime, CDirtyRegionList &dirtyregions)
 {
-  // Set a viewport so that we don't render outside the defined area
-  if (m_directoryStatus == READY && !m_files.empty())
+  if (m_directoryStatus == LOADING)
+    ApplyDirectoryResult();
+  else if (m_directoryStatus == READY && !m_files.empty())
   {
     unsigned int nextImage = m_currentImage + 1;
     if (nextImage >= m_files.size())
@@ -132,9 +162,10 @@ void CGUIMultiImage::Process(unsigned int currentTime, CDirtyRegionList &dirtyre
       }
     }
   }
-  else if (m_directoryStatus != LOADING)
+  else
     m_image.SetFileName("");
 
+  // Set a viewport so that we don't render outside the defined area
   if (CServiceBroker::GetWinSystem()->GetGfxContext().SetClipRegion(m_posX, m_posY, m_width, m_height))
   {
     if (m_image.SetColorDiffuse(m_diffuseColor))
@@ -154,7 +185,7 @@ void CGUIMultiImage::Render()
   CGUIControl::Render();
 }
 
-bool CGUIMultiImage::OnAction(const CAction &action)
+bool CGUIMultiImage::OnAction(const CAction&)
 {
   return false;
 }
@@ -186,9 +217,9 @@ void CGUIMultiImage::AllocResources()
 
 void CGUIMultiImage::FreeResources(bool immediately)
 {
+  CancelLoading();
   m_image.FreeResources(immediately);
   m_currentImage = 0;
-  CancelLoading();
   m_files.clear();
   CGUIControl::FreeResources(immediately);
 }
@@ -240,11 +271,38 @@ void CGUIMultiImage::LoadDirectory()
     return;
   }
   // slow(er) checks necessary - do them in the background
-  std::lock_guard lock(m_section);
+  const auto jobManager = CServiceBroker::GetJobManager();
+  if (jobManager)
+  {
+    uint64_t generation;
+    {
+      std::lock_guard lock(m_jobState->mutex);
+      m_jobState->cancelled = false;
+      generation = m_jobState->generation;
+    }
+    m_jobID = jobManager->AddJob(
+        new CMultiImageJob(m_currentPath, m_jobState, generation), nullptr, CJob::PRIORITY_NORMAL);
+  }
 
-  m_directoryStatus = LOADING;
-  m_jobID = CServiceBroker::GetJobManager()->AddJob(new CMultiImageJob(m_currentPath), this,
-                                                    CJob::PRIORITY_NORMAL);
+  if (m_jobID)
+    m_directoryStatus = LOADING;
+  else
+    OnDirectoryLoaded();
+}
+
+void CGUIMultiImage::ApplyDirectoryResult()
+{
+  {
+    std::lock_guard lock(m_jobState->mutex);
+    if (!m_jobState->completed || m_jobState->completedGeneration != m_jobState->generation)
+      return;
+
+    m_files = std::move(m_jobState->files);
+    m_jobState->completed = false;
+  }
+
+  m_jobID = 0;
+  OnDirectoryLoaded();
 }
 
 void CGUIMultiImage::OnDirectoryLoaded()
@@ -253,7 +311,7 @@ void CGUIMultiImage::OnDirectoryLoaded()
   if (m_randomized)
     KODI::UTILS::RandomShuffle(m_files.begin(), m_files.end());
   else
-    sort(m_files.begin(), m_files.end());
+    std::sort(m_files.begin(), m_files.end());
 
   // flag as loaded - no point in constantly reloading them
   m_directoryStatus = READY;
@@ -262,10 +320,20 @@ void CGUIMultiImage::OnDirectoryLoaded()
 
 void CGUIMultiImage::CancelLoading()
 {
-  std::lock_guard lock(m_section);
+  {
+    std::lock_guard lock(m_jobState->mutex);
+    ++m_jobState->generation;
+    m_jobState->cancelled = true;
+    m_jobState->completed = false;
+    m_jobState->files.clear();
+  }
 
-  if (m_directoryStatus == LOADING)
-    CServiceBroker::GetJobManager()->CancelJob(m_jobID);
+  if (m_jobID)
+  {
+    if (const auto jobManager = CServiceBroker::GetJobManager())
+      jobManager->CancelJob(m_jobID);
+    m_jobID = 0;
+  }
   m_directoryStatus = UNLOADED;
 }
 
@@ -274,17 +342,7 @@ void CGUIMultiImage::ResetMultiImage()
   m_imageTimer.StartZero();
   m_currentImage = 0;
   m_image.SetFileName(m_files.empty() ? "" : m_files[0]);
-}
-
-void CGUIMultiImage::OnJobComplete(unsigned int jobID, bool success, CJob *job)
-{
-  std::lock_guard lock(m_section);
-  
-  if (m_directoryStatus == LOADING && strncmp(job->GetType(), "multiimage", 10) == 0)
-  {
-    m_files = ((CMultiImageJob *)job)->m_files;
-    m_directoryStatus = LOADED;
-  }
+  MarkDirtyRegion();
 }
 
 void CGUIMultiImage::SetInfo(const GUIINFO::CGUIInfoLabel &info)
@@ -299,19 +357,53 @@ std::string CGUIMultiImage::GetDescription() const
   return m_image.GetDescription();
 }
 
-CGUIMultiImage::CMultiImageJob::CMultiImageJob(const std::string &path)
-  : m_path(path)
+CGUIMultiImage::CMultiImageJob::CMultiImageJob(const std::string& path,
+                                            std::shared_ptr<JobState> state,
+                                            uint64_t generation)
+  : m_path(path), m_state(std::move(state)), m_generation(generation)
 {
 }
 
 bool CGUIMultiImage::CMultiImageJob::DoWork()
+{
+  std::vector<std::string> files;
+  std::exception_ptr error;
+  try
+  {
+    LoadFiles(files);
+  }
+  catch (...)
+  {
+    // Complete the request even if loading fails. The job worker still logs the error.
+    error = std::current_exception();
+  }
+
+  if (error)
+    files.clear();
+
+  {
+    std::lock_guard lock(m_state->mutex);
+    if (!m_state->cancelled && m_state->generation == m_generation)
+    {
+      m_state->files = std::move(files);
+      m_state->completed = true;
+      m_state->completedGeneration = m_generation;
+    }
+  }
+
+  if (error)
+    std::rethrow_exception(error);
+  return true;
+}
+
+void CGUIMultiImage::CMultiImageJob::LoadFiles(std::vector<std::string>& files) const
 {
   // check to see if we have a single image or a folder of images
   CFileItem item(m_path, false);
   item.FillInMimeType();
   if (item.IsPicture() || StringUtils::StartsWithNoCase(item.GetMimeType(), "image/"))
   {
-    m_files.push_back(m_path);
+    files.push_back(m_path);
   }
   else
   {
@@ -319,7 +411,7 @@ bool CGUIMultiImage::CMultiImageJob::DoWork()
     // m_path is relative (as are all skin paths)
     std::string realPath = CServiceBroker::GetGUI()->GetTextureManager().GetTexturePath(m_path, true);
     if (realPath.empty())
-      return true;
+      return;
 
     URIUtils::AddSlashAtEnd(realPath);
     CFileItemList items;
@@ -328,8 +420,7 @@ bool CGUIMultiImage::CMultiImageJob::DoWork()
     {
       CFileItem* pItem = items[i].get();
       if (pItem && (pItem->IsPicture() || StringUtils::StartsWithNoCase(pItem->GetMimeType(), "image/")))
-        m_files.push_back(pItem->GetPath());
+        files.push_back(pItem->GetPath());
     }
   }
-  return true;
 }

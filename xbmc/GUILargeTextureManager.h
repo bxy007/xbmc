@@ -9,40 +9,9 @@
 #pragma once
 
 #include "guilib/TextureManager.h"
-#include "threads/CriticalSection.h"
-#include "utils/Job.h"
 
 #include <memory>
 #include <string>
-#include <unordered_map>
-#include <utility>
-#include <vector>
-
-class CTexture;
-
-/*!
- \ingroup textures,jobs
- \brief Image loader job class
-
- Used by the CGUILargeTextureManager to perform asynchronous loading of textures.
-
- \sa CGUILargeTextureManager and CJob
- */
-class CImageLoader : public CJob
-{
-public:
-  CImageLoader(const std::string &path, const bool useCache);
-  ~CImageLoader() override;
-
-  /*!
-   \brief Work function that loads in a particular image.
-   */
-  bool DoWork() override;
-
-  bool          m_use_cache; ///< Whether or not to use any caching with this image
-  std::string    m_path; ///< path of image to load
-  std::unique_ptr<CTexture> m_texture; ///< Texture object to load the image into \sa CTexture.
-};
 
 /*!
  \ingroup textures
@@ -51,22 +20,16 @@ public:
  Used to load textures for the user interface asynchronously, allowing fluid framerates
  while background loading textures.
 
- \sa IJobCallback, CGUITexture
+ \sa CGUITexture
  */
-class CGUILargeTextureManager : public IJobCallback
+class CGUILargeTextureManager
 {
 public:
   CGUILargeTextureManager();
-  ~CGUILargeTextureManager() override;
+  ~CGUILargeTextureManager();
 
-  /*!
-   \brief Callback from CImageLoader on completion of a loaded image
-
-   Transfers texture information from the loading job to our allocated texture list.
-
-   \sa CImageLoader, IJobCallback
-   */
-  void OnJobComplete(unsigned int jobID, bool success, CJob *job) override;
+  CGUILargeTextureManager(const CGUILargeTextureManager&) = delete;
+  CGUILargeTextureManager& operator=(const CGUILargeTextureManager&) = delete;
 
   /*!
    \brief Request a texture to be loaded in the background.
@@ -77,12 +40,14 @@ public:
 
    \param path path of the image to load.
    \param texture texture object to hold the resulting texture
-   \param orientation orientation of resulting texture
    \param firstRequest true if this is the first time we are requesting this texture
    \return true if the image exists, else false.
    \sa CGUITextureArray and CGUITexture
    */
-  bool GetImage(const std::string &path, CTextureArray &texture, bool firstRequest, bool useCache = true);
+  bool GetImage(const std::string& path,
+                CTextureArray& texture,
+                bool firstRequest,
+                bool useCache = true);
 
   /*!
    \brief Request a texture to be unloaded.
@@ -95,7 +60,7 @@ public:
    \param immediately if set true the image is immediately unloaded once its reference count reaches zero
                       rather than being unloaded after a delay.
    */
-  void ReleaseImage(const std::string &path, bool immediately = false);
+  void ReleaseImage(const std::string& path, bool immediately = false);
 
   /*!
    \brief Cleanup images that are no longer in use.
@@ -108,41 +73,10 @@ public:
    */
   void CleanupUnusedImages(bool immediately = false);
 
+  // Drain all textures during shutdown while the GUI and graphics context are still available.
+  void CleanupAll();
+
 private:
-  class CLargeTexture
-  {
-  public:
-    explicit CLargeTexture(const std::string &path);
-    virtual ~CLargeTexture();
-
-    void AddRef();
-    bool DecrRef(bool deleteImmediately);
-    bool DeleteIfRequired(bool deleteImmediately = false) const;
-    void SetTexture(std::unique_ptr<CTexture> texture);
-
-    const std::string& GetPath() const { return m_path; }
-    const CTextureArray& GetTexture() const { return m_texture; }
-
-  private:
-    static const unsigned int TIME_TO_DELETE = 5000;
-
-    unsigned int m_refCount;
-    std::string m_path;
-    CTextureArray m_texture;
-    unsigned int m_timeToDelete;
-  };
-
-  void QueueImage(const std::string &path, bool useCache = true);
-
-  std::vector< std::pair<unsigned int, CLargeTexture *> > m_queued;
-  std::vector<CLargeTexture *> m_allocated;
-  typedef std::vector<CLargeTexture *>::iterator listIterator;
-  typedef std::vector< std::pair<unsigned int, CLargeTexture *> >::iterator queueIterator;
-
-  // O(1) lookup maps for path-based searches
-  std::unordered_map<std::string, CLargeTexture*> m_allocatedLookup;
-  std::unordered_map<std::string, CLargeTexture*> m_queuedLookup;
-
-  CCriticalSection m_listSection;
+  struct JobState;
+  const std::shared_ptr<JobState> m_state;
 };
-

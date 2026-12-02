@@ -15,8 +15,8 @@
 #include "guilib/GUIStaticItem.h"
 #include "interfaces/IAnnouncer.h"
 #include "threads/CriticalSection.h"
-#include "utils/Job.h"
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -38,10 +38,7 @@ enum class InfoTagType
   PVR,
 };
 
-class CDirectoryProvider :
-  public IListProvider,
-  public IJobCallback,
-  public ANNOUNCEMENT::IAnnouncer
+class CDirectoryProvider : public IListProvider, public ANNOUNCEMENT::IAnnouncer
 {
 public:
   typedef enum
@@ -80,9 +77,12 @@ public:
   bool IsUpdating() const override;
   void FreeResources(bool immediately) override;
 
-  // callback from directory job
-  void OnJobComplete(unsigned int jobID, bool success, CJob *job) override;
 private:
+  class CDirectoryJob;
+  struct JobCallbackState;
+
+  void OnJobComplete(unsigned int jobID, bool success, CDirectoryJob& job);
+
   UpdateState m_updateState = OK;
   unsigned int m_jobID = 0;
   KODI::GUILIB::GUIINFO::CGUIInfoLabel m_url;
@@ -97,8 +97,10 @@ private:
   unsigned int m_currentLimit{0};
   BrowseMode m_currentBrowse{BrowseMode::AUTO};
   std::vector<CGUIStaticItemPtr> m_items;
+  std::vector<std::vector<CGUIStaticItemPtr>> m_retiredItems;
   std::vector<InfoTagType> m_itemTypes;
   mutable CCriticalSection m_section;
+  const std::shared_ptr<JobCallbackState> m_jobCallbackState;
 
   bool UpdateURL();
   bool UpdateLimit();
