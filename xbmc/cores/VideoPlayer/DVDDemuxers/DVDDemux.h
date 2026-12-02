@@ -124,6 +124,20 @@ public:
   std::shared_ptr<ADDON::IAddonProvider> externalInterfaces;
 };
 
+// AVS2 sequences may replace the stream's color description. Keep the FFmpeg
+// container hints separately from the first sequence found during probing.
+struct Avs2ContainerMetadata
+{
+  AVColorRange colorRange;
+  AVColorSpace colorSpace;
+  AVColorPrimaries colorPrimaries;
+  AVColorTransferCharacteristic colorTransferCharacteristic;
+  StreamHdrType hdrType;
+  bool transferInferred;
+  std::shared_ptr<AVMasteringDisplayMetadata> masteringMetadata;
+  std::shared_ptr<AVContentLightMetadata> contentLightMetadata;
+};
+
 class CDemuxStreamVideo : public CDemuxStream
 {
 public:
@@ -171,6 +185,7 @@ public:
 
   std::shared_ptr<AVMasteringDisplayMetadata> masteringMetaData;
   std::shared_ptr<AVContentLightMetadata> contentLightMetaData;
+  std::shared_ptr<const Avs2ContainerMetadata> avs2ContainerMetadata;
 
   std::string stereo_mode; // expected stereo mode
   StreamHdrType hdr_type = StreamHdrType::HDR_TYPE_NONE; // type of HDR for this stream (hdr10, etc)

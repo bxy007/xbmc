@@ -153,6 +153,13 @@ bool aml_support_hevc_10bit();
 AML_SUPPORT_H264_4K2K aml_support_h264_4k2k();
 bool aml_support_vp9();
 bool aml_support_av1();
+struct AmlAvs2Capabilities
+{
+  int maxWidth{};
+  int maxHeight{};
+  int maxBitDepth{};
+};
+AmlAvs2Capabilities aml_get_avs2_capabilities();
 bool aml_support_dolby_vision();
 bool aml_dolby_vision_enabled();
 bool aml_dv_enabled();

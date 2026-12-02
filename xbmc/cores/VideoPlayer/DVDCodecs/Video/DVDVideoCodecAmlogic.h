@@ -13,11 +13,14 @@
 #include "settings/lib/ISettingCallback.h"
 #include "threads/CriticalSection.h"
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
+#include "utils/AMLUtils.h"
+#include "utils/AVS2Utils.h"
 #include "utils/BitstreamConverter.h"
 #include "utils/VC1BitstreamParser.h"
 #include "AMLFrameMetadata.h"
 
 #include <cstddef>
+#include <optional>
 #include <atomic>
 #include <chrono>
 #include <list>
@@ -237,6 +240,33 @@ private:
   bool m_metaLeadLogged{false};
   bool m_dualLayer{false};
   bool m_stripHdr10Plus{false};
+  struct Avs2Sequence
+  {
+    // B0 followed by its extensions in bitstream order.
+    std::vector<std::vector<uint8_t>> headers;
+    AVS2::StreamMeta meta;
+  };
+  std::shared_ptr<Avs2Sequence> m_avs2Sequence;
+  std::shared_ptr<Avs2Sequence> m_avs2ReplaySequence;
+  AmlAvs2Capabilities m_avs2Caps{};
+  double m_avs2ContainerAspect{0.0};
+  bool m_avs2SequencePrefix{false};
+  bool m_avs2HintsDirty{false};
+  bool m_avs2DropSlices{false};
+  std::vector<uint8_t> m_avs2PendingPrefix;
+  std::vector<uint8_t> m_avs2Combined;
+  size_t m_avs2PacketOffset{0};
+  std::optional<AVS2::PictureTiming> m_avs2KeyOrder;
+  double m_avs2KeyPts{DVD_NOPTS_VALUE};
+  int m_avs2LeadGuardPictures{0};
+  bool RememberAvs2Header(const AVS2::Unit& unit);
+  bool IsAvs2LeadingPicture(const AVS2::Unit& unit, double pts);
+  bool PrepareAvs2Packet(const DemuxPacket& packet, double pts);
+  bool SupportsAvs2Hints() const;
+  void ApplyAvs2Hints();
+  void PublishAvs2Hints();
+  void ResetAvs2Access();
+  void RestoreAvs2Sequence();
   int m_nalLengthSize{0};
   double m_lastCommitPts{0.0};
   std::string m_av1HintMdcv;

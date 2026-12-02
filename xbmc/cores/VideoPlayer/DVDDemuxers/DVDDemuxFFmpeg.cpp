@@ -34,8 +34,10 @@
 #include "settings/SettingsComponent.h"
 #include "threads/SystemClock.h"
 #include "utils/AMLUtils.h"
+#include "utils/AVS2Utils.h"
 #include "utils/BitstreamConverter.h"
 #include "utils/FontUtils.h"
+#include "utils/HDRMetadataUtils.h"
 #include "utils/HevcSei.h"
 #include "utils/LangCodeExpander.h"
 #include "utils/StereoAspect.h"
@@ -56,6 +58,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -158,12 +161,255 @@ StreamHdrType DynamicStreamHdrType(uint8_t formats,
   return base;
 }
 
+void SetVideoColors(CDemuxStreamVideo& stream,
+                    const AVCodecParameters& par,
+                    StreamHdrType hdrType,
+                    const AVS2::StreamMeta* avs2 = nullptr)
+{
+  stream.colorPrimaries = par.color_primaries;
+  stream.colorSpace = par.color_space;
+  stream.colorTransferCharacteristic = par.color_trc;
+  stream.colorRange = par.color_range;
+  if (avs2 && avs2->hasSde)
+  {
+    if (stream.colorPrimaries == AVCOL_PRI_UNSPECIFIED)
+      stream.colorPrimaries = avs2->colorPrimaries;
+    if (stream.colorSpace == AVCOL_SPC_UNSPECIFIED)
+      stream.colorSpace = avs2->colorSpace;
+    if (stream.colorRange == AVCOL_RANGE_UNSPECIFIED)
+      stream.colorRange = avs2->colorRange;
+    if (stream.colorTransferCharacteristic == AVCOL_TRC_UNSPECIFIED &&
+        avs2->colorTransfer != AVCOL_TRC_UNSPECIFIED)
+    {
+      stream.colorTransferCharacteristic = avs2->colorTransfer;
+      if (hdrType != StreamHdrType::HDR_TYPE_DOLBYVISION)
+      {
+        if (avs2->colorTransfer == AVCOL_TRC_ARIB_STD_B67)
+          hdrType = StreamHdrType::HDR_TYPE_HLG;
+        else if (avs2->colorTransfer == AVCOL_TRC_SMPTE2084)
+          hdrType = StreamHdrType::HDR_TYPE_HDR10;
+        else
+          hdrType = StreamHdrType::HDR_TYPE_NONE;
+      }
+    }
+  }
+  stream.transferInferred = false;
+  stream.hdr_type =
+      DynamicStreamHdrType(stream.dynamicHdrFormats, stream.colorTransferCharacteristic, hdrType);
+
+  if (stream.hdr_type == StreamHdrType::HDR_TYPE_NONE)
+  {
+    const bool sdrHd = par.width > 1024 || par.height >= 600;
+    if (stream.colorPrimaries == AVCOL_PRI_UNSPECIFIED)
+      stream.colorPrimaries = sdrHd ? AVCOL_PRI_BT709 : AVCOL_PRI_SMPTE170M;
+    if (stream.colorSpace == AVCOL_SPC_UNSPECIFIED)
+      stream.colorSpace = sdrHd ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M;
+    if (stream.colorTransferCharacteristic == AVCOL_TRC_UNSPECIFIED)
+      stream.colorTransferCharacteristic = sdrHd ? AVCOL_TRC_BT709 : AVCOL_TRC_SMPTE170M;
+    if (stream.colorRange == AVCOL_RANGE_UNSPECIFIED)
+      stream.colorRange = AVCOL_RANGE_MPEG;
+  }
+  else if (stream.hdr_type == StreamHdrType::HDR_TYPE_HDR10PLUS ||
+           stream.hdr_type == StreamHdrType::HDR_TYPE_HDR10 ||
+           stream.hdr_type == StreamHdrType::HDR_TYPE_HLG)
+  {
+    if (stream.colorPrimaries == AVCOL_PRI_UNSPECIFIED)
+      stream.colorPrimaries = AVCOL_PRI_BT2020;
+    if (stream.colorSpace == AVCOL_SPC_UNSPECIFIED)
+      stream.colorSpace = AVCOL_SPC_BT2020_NCL;
+    if (stream.colorTransferCharacteristic == AVCOL_TRC_UNSPECIFIED ||
+        (stream.hdr_type == StreamHdrType::HDR_TYPE_HLG &&
+         stream.colorTransferCharacteristic == AVCOL_TRC_BT2020_10))
+    {
+      if (stream.hdr_type == StreamHdrType::HDR_TYPE_HDR10 &&
+          stream.colorTransferCharacteristic == AVCOL_TRC_UNSPECIFIED)
+      {
+        bool confirmedPq = false;
+        if (par.codec_id == AV_CODEC_ID_HEVC && par.extradata && par.extradata_size > 0)
+        {
+          const auto vui = CBitstreamConverter::hevc_extract_sps_vui_transfer(
+              par.extradata, par.extradata_size);
+          confirmedPq = vui && *vui == AVCOL_TRC_SMPTE2084;
+        }
+        stream.transferInferred = !confirmedPq;
+      }
+      stream.colorTransferCharacteristic =
+          stream.hdr_type == StreamHdrType::HDR_TYPE_HLG ? AVCOL_TRC_ARIB_STD_B67
+                                                        : AVCOL_TRC_SMPTE2084;
+    }
+    if (stream.colorRange == AVCOL_RANGE_UNSPECIFIED)
+      stream.colorRange = AVCOL_RANGE_MPEG;
+  }
+  else if (stream.hdr_type == StreamHdrType::HDR_TYPE_DOLBYVISION)
+  {
+    if (stream.colorPrimaries == AVCOL_PRI_UNSPECIFIED)
+      stream.colorPrimaries = AVCOL_PRI_BT2020;
+    if (stream.colorTransferCharacteristic == AVCOL_TRC_UNSPECIFIED)
+      stream.colorTransferCharacteristic = AVCOL_TRC_SMPTE2084;
+    if (stream.colorSpace == AVCOL_SPC_UNSPECIFIED)
+      stream.colorSpace = AVCOL_SPC_BT2020_NCL;
+  }
+}
+
 bool IsHvccExtradata(const uint8_t* data, size_t size, uint8_t& nalLengthSize)
 {
   if (!data || size < 23 || !(data[0] || data[1] || data[2] > 1))
     return false;
   nalLengthSize = (data[21] & 0x3) + 1;
   return nalLengthSize >= 1 && nalLengthSize <= 4;
+}
+
+// Keep FFmpeg's stream parameters and the Kodi stream in agreement. ReadInternal
+// compares their dimensions to detect genuine stream changes.
+void CompleteAvs2Parameters(AVCodecParameters& par, const AVS2::StreamMeta& meta)
+{
+  if (meta.hasSeq)
+  {
+    if (par.width <= 0)
+      par.width = meta.width;
+    if (par.height <= 0)
+      par.height = meta.height;
+    if (par.profile == AV_PROFILE_UNKNOWN)
+      par.profile = meta.profile;
+    if (par.level == AV_LEVEL_UNKNOWN)
+      par.level = meta.level;
+  }
+}
+
+struct InitialAvs2Probe
+{
+  AVS2::StreamMeta meta;
+  // Only extradata is owned by the stream for the whole probe. Packet pointers
+  // are valid only inside the peek callback.
+  AVS2::Unit extraSequence{};
+  bool started{false};
+  bool finished{false};
+
+  void Inspect(const uint8_t* data, size_t size, bool extradata = false)
+  {
+    if (finished || (meta.hasSeq && meta.hasSde && meta.hasHdrStatic))
+      return;
+    AVS2::ForEachUnit(data, size, [&](const AVS2::Unit& unit)
+    {
+      if (finished)
+        return;
+      if (unit.code == 0xb0)
+      {
+        const bool differsFromExtradata =
+            extraSequence.data && (unit.size != extraSequence.size ||
+                                   std::memcmp(unit.data, extraSequence.data, unit.size) != 0);
+        if (started || differsFromExtradata || unit.size > AVS2::MAX_HEADER_BYTES ||
+            !AVS2::ParseUnit(unit, meta))
+        {
+          finished = true;
+          return;
+        }
+        if (extradata)
+          extraSequence = unit;
+        started = true;
+      }
+      else if (unit.code == 0xb5 && unit.size > 4 && unit.size <= AVS2::MAX_HEADER_BYTES)
+      {
+        const unsigned id = unit.data[4] >> 4;
+        if ((id == 2 && !meta.hasSde) || (id == 10 && !meta.hasHdrStatic))
+          started |= AVS2::ParseUnit(unit, meta);
+      }
+      else if (unit.code == 0xb1)
+        finished = true;
+      else if (unit.code <= 0xaf || unit.code == 0xb3 || unit.code == 0xb6)
+        started = true;
+    });
+    // Containers may duplicate their configuration in the first access unit.
+    if (extradata)
+      started = false;
+  }
+};
+
+// FFmpeg's AVS2 extract_extradata filter only terminates at a picture start.
+// Live TS can deliver the sequence header separately, before the first picture.
+void ExtractAvs2Sequence(AVCodecParameters& par, const AVPacket& pkt)
+{
+  if (!pkt.data || pkt.size <= 0)
+    return;
+
+  std::array<AVS2::Unit, 3> headers{}; // sequence, sequence display, mastering display
+  AVS2::StreamMeta meta;
+  const auto collect = [&](const uint8_t* data, size_t size)
+  {
+    bool found = false;
+    bool seenSequence = false;
+    bool done = false;
+    AVS2::ForEachUnit(data, size, [&](const AVS2::Unit& unit)
+    {
+      if (done)
+        return;
+      if (unit.code == 0xb0)
+      {
+        AVS2::StreamMeta seq;
+        if (seenSequence || unit.size > AVS2::MAX_HEADER_BYTES || !AVS2::ParseUnit(unit, seq))
+        {
+          done = headers[0].data != nullptr;
+          return;
+        }
+        found = true;
+        seenSequence = true;
+        meta = seq;
+        headers = {};
+        headers[0] = unit;
+      }
+      else if (headers[0].data)
+      {
+        if (unit.code == 0xb5)
+        {
+          if (unit.size > 4 && unit.size <= AVS2::MAX_HEADER_BYTES && AVS2::ParseUnit(unit, meta))
+          {
+            headers[(unit.data[4] >> 4) == 2 ? 1 : 2] = unit;
+            found = true;
+          }
+        }
+        else if (unit.code != 0xb2) // User data may separate sequence extensions.
+          done = true;
+      }
+    });
+    return found;
+  };
+  if (par.extradata && par.extradata_size > 0)
+    collect(par.extradata, static_cast<size_t>(par.extradata_size));
+  if (!collect(pkt.data, static_cast<size_t>(pkt.size)) || !headers[0].data)
+    return;
+
+  const size_t size = headers[0].size + headers[1].size + headers[2].size;
+  if (par.extradata && static_cast<size_t>(par.extradata_size) == size)
+  {
+    size_t offset = 0;
+    bool same = true;
+    for (const auto& header : headers)
+    {
+      if (header.size && std::memcmp(par.extradata + offset, header.data, header.size) != 0)
+        same = false;
+      offset += header.size;
+    }
+    if (same)
+      return;
+  }
+
+  // AVCodecParameters owns this padded buffer until reset or avformat_close_input.
+  uint8_t* copy = static_cast<uint8_t*>(av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE));
+  if (!copy)
+    return;
+  size_t offset = 0;
+  for (const auto& header : headers)
+  {
+    if (header.size)
+    {
+      std::memcpy(copy + offset, header.data, header.size);
+      offset += header.size;
+    }
+  }
+  av_freep(&par.extradata);
+  par.extradata = copy;
+  par.extradata_size = static_cast<int>(size);
+  CompleteAvs2Parameters(par, meta);
 }
 
 uint8_t InspectT35HdrFormats(const uint8_t* data, size_t size)
@@ -290,114 +536,6 @@ HevcPacketHdrProbeResult InspectHevcPacketHdrMetadata(const uint8_t* data,
   }
 
   return result;
-}
-
-std::shared_ptr<AVMasteringDisplayMetadata> MakeAvMasteringMetadata(
-    const MasteringDisplayColourVolume& mdcv)
-{
-  auto meta = std::make_shared<AVMasteringDisplayMetadata>();
-  // Rec. ITU-T H.265 D.3.27 orders primaries as [0]=Green, [1]=Blue, [2]=Red.
-  // FFmpeg AVMasteringDisplayMetadata orders display_primaries as [0]=Red, [1]=Green, [2]=Blue.
-  static constexpr int kSeiToAvPrimary[3] = {2, 0, 1};
-  bool hasPrimaries = (mdcv.whitePoint.x != 0 || mdcv.whitePoint.y != 0);
-  for (int i = 0; i < 3; ++i)
-  {
-    const DisplayPrimary& src = mdcv.displayPrimaries[kSeiToAvPrimary[i]];
-    if (src.x != 0 || src.y != 0)
-      hasPrimaries = true;
-    meta->display_primaries[i][0] = AVRational{static_cast<int>(src.x), 50000};
-    meta->display_primaries[i][1] = AVRational{static_cast<int>(src.y), 50000};
-  }
-  meta->white_point[0] = AVRational{static_cast<int>(mdcv.whitePoint.x), 50000};
-  meta->white_point[1] = AVRational{static_cast<int>(mdcv.whitePoint.y), 50000};
-  meta->has_primaries = hasPrimaries ? 1 : 0;
-
-  if (mdcv.maxLuminance > 0)
-  {
-    const int maxLum = static_cast<int>(
-        std::min<uint32_t>(mdcv.maxLuminance, static_cast<uint32_t>(INT_MAX)));
-    const int minLum = static_cast<int>(
-        std::min<uint32_t>(mdcv.minLuminance, static_cast<uint32_t>(INT_MAX)));
-    meta->max_luminance = AVRational{maxLum, 1};
-    meta->min_luminance = AVRational{minLum, 10000};
-    meta->has_luminance = 1;
-  }
-
-  if (!meta->has_primaries && !meta->has_luminance)
-    return nullptr;
-
-  return meta;
-}
-
-bool MergeAvMasteringMetadata(std::shared_ptr<AVMasteringDisplayMetadata>& dst,
-                              const MasteringDisplayColourVolume& mdcv)
-{
-  auto probed = MakeAvMasteringMetadata(mdcv);
-  if (!probed)
-    return false;
-
-  if (!dst)
-  {
-    dst = std::move(probed);
-    return true;
-  }
-
-  const bool needPrimaries = !dst->has_primaries && probed->has_primaries;
-  const bool dstHasValidLuminance =
-      dst->has_luminance && dst->max_luminance.den > 0 && dst->max_luminance.num > 0;
-  const bool needLuminance = !dstHasValidLuminance && probed->has_luminance;
-  if (!needPrimaries && !needLuminance)
-    return false;
-
-  auto merged = std::make_shared<AVMasteringDisplayMetadata>(*dst);
-  if (needPrimaries)
-  {
-    for (int i = 0; i < 3; ++i)
-    {
-      merged->display_primaries[i][0] = probed->display_primaries[i][0];
-      merged->display_primaries[i][1] = probed->display_primaries[i][1];
-    }
-    merged->white_point[0] = probed->white_point[0];
-    merged->white_point[1] = probed->white_point[1];
-    merged->has_primaries = 1;
-  }
-  if (needLuminance)
-  {
-    merged->max_luminance = probed->max_luminance;
-    merged->min_luminance = probed->min_luminance;
-    merged->has_luminance = 1;
-  }
-  dst = std::move(merged);
-  return true;
-}
-
-bool MergeAvContentLightMetadata(std::shared_ptr<AVContentLightMetadata>& dst,
-                                 const ContentLightLevel& cll)
-{
-  if (cll.maxContentLightLevel == 0 && cll.maxFrameAverageLightLevel == 0)
-    return false;
-
-  if (!dst)
-  {
-    auto meta = std::make_shared<AVContentLightMetadata>();
-    meta->MaxCLL = cll.maxContentLightLevel;
-    meta->MaxFALL = cll.maxFrameAverageLightLevel;
-    dst = std::move(meta);
-    return true;
-  }
-
-  const bool needCll = (dst->MaxCLL == 0 && cll.maxContentLightLevel > 0);
-  const bool needFall = (dst->MaxFALL == 0 && cll.maxFrameAverageLightLevel > 0);
-  if (!needCll && !needFall)
-    return false;
-
-  auto merged = std::make_shared<AVContentLightMetadata>(*dst);
-  if (needCll)
-    merged->MaxCLL = cll.maxContentLightLevel;
-  if (needFall)
-    merged->MaxFALL = cll.maxFrameAverageLightLevel;
-  dst = std::move(merged);
-  return true;
 }
 
 using AvformatPeekBufferedPacketsFn = int (*)(const AVFormatContext*,
@@ -1592,7 +1730,33 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
             pPacket = CDVDDemuxUtils::AllocateDemuxPacket(m_pkt.pkt.size);
         }
         else
+        {
+          // TS readiness can discard separate untimestamped sequence extensions.
+          // Preserve them before the first picture reaches VideoPlayer.
+          if (stream->codecpar->codec_id == AV_CODEC_ID_AVS2 && m_pkt.pkt.dts == AV_NOPTS_VALUE &&
+              stream->codecpar->extradata && stream->codecpar->extradata_size > 0)
+          {
+            ExtractAvs2Sequence(*stream->codecpar, m_pkt.pkt);
+            const auto* current = GetStream(stream->index);
+            const size_t size = static_cast<size_t>(stream->codecpar->extradata_size);
+            if (current && (current->extraData.GetSize() != size ||
+                            std::memcmp(current->extraData.GetData(), stream->codecpar->extradata,
+                                        size) != 0) &&
+                AddStream(stream->index))
+            {
+              if (!keep)
+              {
+                m_pkt.result = -1;
+                av_packet_unref(&m_pkt.pkt);
+              }
+              pPacket = CDVDDemuxUtils::AllocateDemuxPacket(0);
+              pPacket->iStreamId = DMX_SPECIALID_STREAMCHANGE;
+              pPacket->demuxerId = m_demuxerId;
+              return pPacket;
+            }
+          }
           bReturnEmpty = true;
+        }
 
         if (pPacket)
         {
@@ -2286,6 +2450,13 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
           pStream->codecpar->codec_type = AVMEDIA_TYPE_DATA;
           break;
         }
+        InitialAvs2Probe avs2;
+        const auto& avs2Meta = avs2.meta;
+        if (pStream->codecpar->codec_id == AV_CODEC_ID_AVS2 && pStream->codecpar->extradata_size > 0)
+        {
+          avs2.Inspect(pStream->codecpar->extradata, pStream->codecpar->extradata_size);
+          CompleteAvs2Parameters(*pStream->codecpar, avs2Meta);
+        }
         auto st = new CDemuxStreamVideoFFmpeg(pStream);
         float fps = 0;
         stream = st;
@@ -2442,6 +2613,8 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
         st->fAspect = SelectAspect(pStream, st->bForcedAspect);
         if (pStream->codecpar->height)
           st->fAspect *= (double)pStream->codecpar->width / pStream->codecpar->height;
+        if (st->fAspect == 0.0 && avs2Meta.hasSeq)
+          st->fAspect = AVS2::DisplayAspect(avs2Meta, st->iWidth, st->iHeight);
         st->iOrientation = 0;
         st->iBitsPerPixel = pStream->codecpar->bits_per_coded_sample;
         st->iBitRate = static_cast<int>(pStream->codecpar->bit_rate);
@@ -2451,15 +2624,13 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
             av_pix_fmt_desc_get(static_cast<AVPixelFormat>(pStream->codecpar->format));
         if (desc != nullptr)
           st->bitDepth = desc->comp[0].depth;
+        else if (avs2Meta.bitDepth > 0)
+          st->bitDepth = avs2Meta.bitDepth;
 
         if (st->iBitRate == 0)
           if (auto tag = av_dict_get(pStream->metadata, "BPS", nullptr, 0))
             st->iBitRate = std::stoi(tag->value);
     
-        st->colorPrimaries = pStream->codecpar->color_primaries;
-        st->colorSpace = pStream->codecpar->color_space;
-        st->colorTransferCharacteristic = pStream->codecpar->color_trc;
-        st->colorRange = pStream->codecpar->color_range;
         st->hdr_type = DetermineHdrType(pStream);
         if (st->hdr_type == StreamHdrType::HDR_TYPE_DOLBYVISION)
           st->dynamicHdrFormats |= STREAM_DYN_HDR_DOVI;
@@ -2479,67 +2650,13 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
             st->dynamicHdrFormats |= STREAM_DYN_HDR_HDR10PLUS;
         }
 #endif
-        st->hdr_type = DynamicStreamHdrType(st->dynamicHdrFormats,
-                                            st->colorTransferCharacteristic, st->hdr_type);
-
-        if (st->hdr_type == StreamHdrType::HDR_TYPE_NONE)
-        {
-          const bool sdrHd =
-              (pStream->codecpar->width > 1024 || pStream->codecpar->height >= 600);
-          if (st->colorPrimaries == AVCOL_PRI_UNSPECIFIED)
-            st->colorPrimaries = sdrHd ? AVCOL_PRI_BT709 : AVCOL_PRI_SMPTE170M;
-          if (st->colorSpace == AVCOL_SPC_UNSPECIFIED)
-            st->colorSpace = sdrHd ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M;
-          if (st->colorTransferCharacteristic == AVCOL_TRC_UNSPECIFIED)
-            st->colorTransferCharacteristic = sdrHd ? AVCOL_TRC_BT709 : AVCOL_TRC_SMPTE170M;
-          if (st->colorRange == AVCOL_RANGE_UNSPECIFIED)
-            st->colorRange = AVCOL_RANGE_MPEG;
-        }
-        else if (st->hdr_type == StreamHdrType::HDR_TYPE_HDR10PLUS ||
-                 st->hdr_type == StreamHdrType::HDR_TYPE_HDR10 ||
-                 st->hdr_type == StreamHdrType::HDR_TYPE_HLG)
-        {
-          if (st->colorPrimaries == AVCOL_PRI_UNSPECIFIED)
-            st->colorPrimaries = AVCOL_PRI_BT2020;
-          if (st->colorSpace == AVCOL_SPC_UNSPECIFIED)
-            st->colorSpace = AVCOL_SPC_BT2020_NCL;
-          if (st->colorTransferCharacteristic == AVCOL_TRC_UNSPECIFIED ||
-              (st->hdr_type == StreamHdrType::HDR_TYPE_HLG &&
-               st->colorTransferCharacteristic == AVCOL_TRC_BT2020_10))
-          {
-            if (st->hdr_type == StreamHdrType::HDR_TYPE_HDR10 &&
-                st->colorTransferCharacteristic == AVCOL_TRC_UNSPECIFIED)
-            {
-              bool confirmedPq = false;
-              if (pStream->codecpar->codec_id == AV_CODEC_ID_HEVC &&
-                  pStream->codecpar->extradata && pStream->codecpar->extradata_size > 0)
-              {
-                const auto vui = CBitstreamConverter::hevc_extract_sps_vui_transfer(
-                    pStream->codecpar->extradata, pStream->codecpar->extradata_size);
-                confirmedPq = vui && *vui == AVCOL_TRC_SMPTE2084;
-              }
-              st->transferInferred = !confirmedPq;
-            }
-            st->colorTransferCharacteristic =
-                (st->hdr_type == StreamHdrType::HDR_TYPE_HLG) ? AVCOL_TRC_ARIB_STD_B67
-                                                             : AVCOL_TRC_SMPTE2084;
-          }
-          if (st->colorRange == AVCOL_RANGE_UNSPECIFIED)
-            st->colorRange = AVCOL_RANGE_MPEG;
-        }
+        SetVideoColors(*st, *pStream->codecpar, st->hdr_type);
 
         // https://github.com/FFmpeg/FFmpeg/blob/release/7.0/doc/APIchanges
         const AVPacketSideData* sideData = nullptr;
 
         if (st->hdr_type == StreamHdrType::HDR_TYPE_DOLBYVISION)
         {
-          if (st->colorPrimaries == AVCOL_PRI_UNSPECIFIED)
-            st->colorPrimaries = AVCOL_PRI_BT2020;
-          if (st->colorTransferCharacteristic == AVCOL_TRC_UNSPECIFIED)
-            st->colorTransferCharacteristic = AVCOL_TRC_SMPTE2084;
-          if (st->colorSpace == AVCOL_SPC_UNSPECIFIED)
-            st->colorSpace = AVCOL_SPC_BT2020_NCL;
-
           if (const auto* config = DolbyVisionConfiguration(*pStream))
             st->dovi = *config;
           const int enhancementStream = FindDolbyVisionEnhancementLayer(streamIdx);
@@ -2565,7 +2682,7 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
         sideData = av_packet_side_data_get(pStream->codecpar->coded_side_data,
                                            pStream->codecpar->nb_coded_side_data,
                                            AV_PKT_DATA_MASTERING_DISPLAY_METADATA);
-        if (sideData && sideData->size)
+        if (sideData && sideData->data && sideData->size >= sizeof(AVMasteringDisplayMetadata))
         {
           st->masteringMetaData = std::make_shared<AVMasteringDisplayMetadata>(
               *reinterpret_cast<const AVMasteringDisplayMetadata*>(sideData->data));
@@ -2574,10 +2691,38 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
         sideData = av_packet_side_data_get(pStream->codecpar->coded_side_data,
                                            pStream->codecpar->nb_coded_side_data,
                                            AV_PKT_DATA_CONTENT_LIGHT_LEVEL);
-        if (sideData && sideData->size)
+        if (sideData && sideData->data && sideData->size >= sizeof(AVContentLightMetadata))
         {
           st->contentLightMetaData = std::make_shared<AVContentLightMetadata>(
               *reinterpret_cast<const AVContentLightMetadata*>(sideData->data));
+        }
+
+        if (pStream->codecpar->codec_id == AV_CODEC_ID_AVS2)
+        {
+          if (auto& mastering = st->masteringMetaData)
+          {
+            mastering->has_primaries =
+                mastering->has_primaries && HDRMetadataUtils::ValidPrimaries(*mastering);
+            mastering->has_luminance =
+                mastering->has_luminance && HDRMetadataUtils::ValidLuminance(*mastering);
+            if (!mastering->has_primaries && !mastering->has_luminance)
+              mastering.reset();
+          }
+          // Save raw container color hints before SetVideoColors/sequence defaults.
+          const StreamHdrType containerHdr =
+              DynamicStreamHdrType(st->dynamicHdrFormats, pStream->codecpar->color_trc,
+                                   DetermineHdrType(pStream));
+          st->avs2ContainerMetadata = std::make_shared<Avs2ContainerMetadata>(Avs2ContainerMetadata{
+              pStream->codecpar->color_range, pStream->codecpar->color_space,
+              pStream->codecpar->color_primaries, pStream->codecpar->color_trc,
+              containerHdr, false, st->masteringMetaData, st->contentLightMetaData});
+          if (avs2Meta.hasSde)
+            SetVideoColors(*st, *pStream->codecpar, containerHdr, &avs2Meta);
+        }
+        if (avs2Meta.hasHdrStatic)
+        {
+          HDRMetadataUtils::MergeAvMasteringMetadata(st->masteringMetaData, avs2Meta.mdcv);
+          HDRMetadataUtils::MergeAvContentLightMetadata(st->contentLightMetaData, avs2Meta.cll);
         }
 
         sideData = av_packet_side_data_get(pStream->codecpar->coded_side_data,
@@ -3231,69 +3376,67 @@ std::string CDVDDemuxFFmpeg::ConvertCodecToInternalStereoMode(const std::string 
 void CDVDDemuxFFmpeg::ParsePacket(AVPacket* pkt)
 {
   AVStream* st = m_pFormatContext->streams[pkt->stream_index];
-
-  if (st && st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
+  if (!st || st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || st->codecpar->extradata)
+    return;
+  if (st->codecpar->codec_id == AV_CODEC_ID_AVS2)
   {
-    auto parser = m_parsers.find(st->index);
-    if (parser == m_parsers.end())
-    {
-      m_parsers.insert(std::make_pair(st->index, std::make_unique<CDemuxParserFFmpeg>()));
-      parser = m_parsers.find(st->index);
-
-      parser->second->m_parserCtx = av_parser_init(st->codecpar->codec_id);
-
-      const AVCodec* codec = avcodec_find_decoder(st->codecpar->codec_id);
-      if (codec == nullptr)
-      {
-        CLog::Log(LOGERROR, "{} - can't find decoder", __FUNCTION__);
-        m_parsers.erase(parser);
-        return;
-      }
-      parser->second->m_codecCtx = avcodec_alloc_context3(codec);
-    }
-
-    CDemuxStream* stream = GetStream(st->index);
-    if (!stream)
-      return;
-
-    if (parser->second->m_parserCtx && parser->second->m_parserCtx->parser &&
-        parser->second->m_codecCtx && !st->codecpar->extradata)
-    {
-      FFmpegExtraData retExtraData = GetPacketExtradata(pkt, st->codecpar);
-      if (retExtraData)
-      {
-        st->codecpar->extradata_size = retExtraData.GetSize();
-        st->codecpar->extradata = retExtraData.TakeData();
-
-        parser->second->m_codecCtx->extradata = st->codecpar->extradata;
-        parser->second->m_codecCtx->extradata_size = st->codecpar->extradata_size;
-        uint8_t* outbufptr;
-        int bufSize;
-        parser->second->m_parserCtx->flags |= PARSER_FLAG_COMPLETE_FRAMES;
-        int ret =
-            av_parser_parse2(parser->second->m_parserCtx, parser->second->m_codecCtx, &outbufptr,
-                             &bufSize, pkt->data, pkt->size, pkt->pts, pkt->dts, pkt->pos);
-        parser->second->m_codecCtx->extradata = nullptr;
-        parser->second->m_codecCtx->extradata_size = 0;
-
-        if (ret < 0)
-        {
-          CLog::LogF(LOGERROR, "error parsing packet: {}", ret);
-          return;
-        }
-
-        if (parser->second->m_parserCtx->width != 0)
-        {
-          st->codecpar->width = parser->second->m_parserCtx->width;
-          st->codecpar->height = parser->second->m_parserCtx->height;
-        }
-        else
-        {
-          CLog::Log(LOGERROR, "CDVDDemuxFFmpeg::ParsePacket() invalid width/height");
-        }
-      }
-    }
+    ExtractAvs2Sequence(*st->codecpar, *pkt);
+    return;
   }
+  if (!GetStream(st->index))
+    return;
+
+  auto& parser = m_parsers[st->index];
+  if (!parser || parser->m_codecId != st->codecpar->codec_id)
+  {
+    auto next = std::make_unique<CDemuxParserFFmpeg>();
+    next->m_codecId = st->codecpar->codec_id;
+    next->m_parserCtx = av_parser_init(next->m_codecId);
+    if (next->m_parserCtx)
+    {
+      const AVCodec* codec = avcodec_find_decoder(next->m_codecId);
+      next->m_codecCtx = avcodec_alloc_context3(codec);
+      if (!next->m_codecCtx)
+        return; // The temporary parser is released. Retry allocation on the next packet.
+      if (!codec)
+      {
+        next->m_codecCtx->codec_type = st->codecpar->codec_type;
+        next->m_codecCtx->codec_id = next->m_codecId;
+      }
+      next->m_parserCtx->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+    }
+    parser = std::move(next); // Remember unsupported codecs until the stream changes.
+  }
+  if (!parser->m_parserCtx)
+    return;
+
+  FFmpegExtraData extra = GetPacketExtradata(pkt, st->codecpar);
+  if (!extra)
+    return;
+  st->codecpar->extradata_size = static_cast<int>(extra.GetSize());
+  st->codecpar->extradata = extra.TakeData();
+
+  // The stream owns extradata. Borrow it only for the synchronous FFmpeg call.
+  parser->m_codecCtx->extradata = st->codecpar->extradata;
+  parser->m_codecCtx->extradata_size = st->codecpar->extradata_size;
+  uint8_t* outbuf;
+  int outSize;
+  const int ret = av_parser_parse2(parser->m_parserCtx, parser->m_codecCtx, &outbuf, &outSize,
+                                   pkt->data, pkt->size, pkt->pts, pkt->dts, pkt->pos);
+  parser->m_codecCtx->extradata = nullptr;
+  parser->m_codecCtx->extradata_size = 0;
+  if (ret < 0)
+  {
+    CLog::LogF(LOGERROR, "error parsing packet: {}", ret);
+    return;
+  }
+  if (parser->m_parserCtx->width > 0 && parser->m_parserCtx->height > 0)
+  {
+    st->codecpar->width = parser->m_parserCtx->width;
+    st->codecpar->height = parser->m_parserCtx->height;
+  }
+  else
+    CLog::Log(LOGERROR, "CDVDDemuxFFmpeg::ParsePacket() invalid width/height");
 }
 
 TRANSPORT_STREAM_STATE CDVDDemuxFFmpeg::TransportStreamAudioState()
@@ -3630,12 +3773,23 @@ StreamHdrType CDVDDemuxFFmpeg::DetermineHdrType(AVStream* pStream)
            CStreamDetails::HdrTypeToString(hdrType),
            static_cast<int>(pStream->codecpar->color_trc));
   }
-  // Mastering display metadata alone does not identify the transfer function.
-  if (hdrType == StreamHdrType::HDR_TYPE_NONE &&
-      av_packet_side_data_get(pStream->codecpar->coded_side_data,
-                              pStream->codecpar->nb_coded_side_data,
-                              AV_PKT_DATA_MASTERING_DISPLAY_METADATA))
-    hdrType = StreamHdrType::HDR_TYPE_HDR10;
+  if (hdrType == StreamHdrType::HDR_TYPE_NONE)
+  {
+    const auto* side = av_packet_side_data_get(pStream->codecpar->coded_side_data,
+                                               pStream->codecpar->nb_coded_side_data,
+                                               AV_PKT_DATA_MASTERING_DISPLAY_METADATA);
+    if (side && side->data && side->size >= sizeof(AVMasteringDisplayMetadata))
+    {
+      const auto& mastering = *reinterpret_cast<const AVMasteringDisplayMetadata*>(side->data);
+      // AVS2 may carry static mastering information with HLG or SDR.
+      if (pStream->codecpar->codec_id != AV_CODEC_ID_AVS2 ||
+          (pStream->codecpar->color_trc == AVCOL_TRC_UNSPECIFIED &&
+           mastering.has_primaries && mastering.has_luminance &&
+           HDRMetadataUtils::ValidPrimaries(mastering) &&
+           HDRMetadataUtils::ValidLuminance(mastering)))
+        hdrType = StreamHdrType::HDR_TYPE_HDR10;
+    }
+  }
 
   return hdrType;
 }
@@ -3652,6 +3806,7 @@ void CDVDDemuxFFmpeg::ProbeInitialHdrMetadata()
     CDemuxStreamVideo* stream;
     uint8_t nalLengthSize{0};
     bool hasHlgAtc{false};
+    InitialAvs2Probe avs2{};
     unsigned int videoPacketsSeen{0};
   };
 
@@ -3675,13 +3830,15 @@ void CDVDDemuxFFmpeg::ProbeInitialHdrMetadata()
 #endif
 
     if (stream->codec != AV_CODEC_ID_HEVC && stream->codec != AV_CODEC_ID_AV1 &&
-        stream->codec != AV_CODEC_ID_VP9)
+        stream->codec != AV_CODEC_ID_VP9 && stream->codec != AV_CODEC_ID_AVS2)
       continue;
 
     ProbeCandidate candidate{static_cast<CDemuxStreamVideo*>(stream)};
     if (stream->codec == AV_CODEC_ID_HEVC)
       IsHvccExtradata(stream->extraData.GetData(), stream->extraData.GetSize(),
                       candidate.nalLengthSize);
+    else if (stream->codec == AV_CODEC_ID_AVS2)
+      candidate.avs2.Inspect(stream->extraData.GetData(), stream->extraData.GetSize(), true);
     candidates.emplace(index, candidate);
   }
 
@@ -3732,6 +3889,10 @@ void CDVDDemuxFFmpeg::ProbeInitialHdrMetadata()
       {
         stream.dynamicHdrFormats |= InspectAv1PacketHdrFormats(packet->data, packet->size);
       }
+      else if (stream.codec == AV_CODEC_ID_AVS2)
+      {
+        candidate.avs2.Inspect(packet->data, static_cast<size_t>(packet->size));
+      }
       else if (stream.codec == AV_CODEC_ID_HEVC)
       {
         const auto probed =
@@ -3739,9 +3900,9 @@ void CDVDDemuxFFmpeg::ProbeInitialHdrMetadata()
         stream.dynamicHdrFormats |= probed.formats;
         candidate.hasHlgAtc |= probed.hasHlgAtc;
         if (probed.mdcv)
-          MergeAvMasteringMetadata(stream.masteringMetaData, *probed.mdcv);
+          HDRMetadataUtils::MergeAvMasteringMetadata(stream.masteringMetaData, *probed.mdcv);
         if (probed.cll)
-          MergeAvContentLightMetadata(stream.contentLightMetaData, *probed.cll);
+          HDRMetadataUtils::MergeAvContentLightMetadata(stream.contentLightMetaData, *probed.cll);
       }
     }
 
@@ -3757,6 +3918,43 @@ void CDVDDemuxFFmpeg::ProbeInitialHdrMetadata()
   for (const auto& [index, candidate] : candidates)
   {
     auto& stream = *candidate.stream;
+    if (stream.codec == AV_CODEC_ID_AVS2)
+    {
+      const auto& meta = candidate.avs2.meta;
+      AVStream* avStream = m_pFormatContext->streams[index];
+      AVCodecParameters& par = *avStream->codecpar;
+      CompleteAvs2Parameters(par, meta);
+      if (meta.hasSeq)
+      {
+        stream.iWidth = par.width;
+        stream.iHeight = par.height;
+        stream.profile = par.profile;
+        stream.level = par.level;
+        const double sar = SelectAspect(avStream, stream.bForcedAspect);
+        stream.fAspect = sar > 0.0 ? sar * par.width / par.height
+                                   : AVS2::DisplayAspect(meta, par.width, par.height);
+        if (meta.bitDepth > 0 && !av_pix_fmt_desc_get(static_cast<AVPixelFormat>(par.format)))
+          stream.bitDepth = meta.bitDepth;
+      }
+      if (meta.hasHdrStatic)
+      {
+        HDRMetadataUtils::MergeAvMasteringMetadata(stream.masteringMetaData, meta.mdcv);
+        HDRMetadataUtils::MergeAvContentLightMetadata(stream.contentLightMetaData, meta.cll);
+      }
+      if (meta.hasSeq || meta.hasSde)
+        SetVideoColors(stream, par, DetermineHdrType(avStream), &meta);
+      if (meta.hasSeq || meta.hasSde || meta.hasHdrStatic)
+        logM(LOGDEBUG,
+             "Initial AVS2 probe: stream {} hasSeq={} profile={} level={} width={} height={} "
+             "aspect={:.3f} bitDepth={} hdr={} cp={} trc={} spc={} range={} (videoPkts={})",
+             index, meta.hasSeq, stream.profile, stream.level, stream.iWidth, stream.iHeight,
+             stream.fAspect, stream.bitDepth,
+             CStreamDetails::HdrTypeToString(stream.hdr_type),
+             static_cast<int>(stream.colorPrimaries),
+             static_cast<int>(stream.colorTransferCharacteristic),
+             static_cast<int>(stream.colorSpace),
+             static_cast<int>(stream.colorRange), candidate.videoPacketsSeen);
+    }
     if (candidate.hasHlgAtc)
     {
       stream.colorTransferCharacteristic = AVCOL_TRC_ARIB_STD_B67;

@@ -13,6 +13,54 @@
 
 #include <cstring>
 
+namespace
+{
+bool EqualStaticMetadata(const std::shared_ptr<AVMasteringDisplayMetadata>& masteringMetadata,
+                         const std::shared_ptr<AVContentLightMetadata>& contentLightMetadata,
+                         const std::shared_ptr<AVMasteringDisplayMetadata>& otherMastering,
+                         const std::shared_ptr<AVContentLightMetadata>& otherLight)
+{
+  if (masteringMetadata && otherMastering)
+  {
+    if (masteringMetadata->has_luminance != otherMastering->has_luminance
+      || masteringMetadata->has_primaries != otherMastering->has_primaries)
+      return false;
+
+    if (masteringMetadata->has_primaries)
+    {
+      for (unsigned int i(0); i < 3; ++i)
+        for (unsigned int j(0); j < 2; ++j)
+          if (av_cmp_q(masteringMetadata->display_primaries[i][j],
+                       otherMastering->display_primaries[i][j]))
+            return false;
+      for (unsigned int i(0); i < 2; ++i)
+        if (av_cmp_q(masteringMetadata->white_point[i], otherMastering->white_point[i]))
+          return false;
+    }
+
+    if (masteringMetadata->has_luminance)
+    {
+      if (av_cmp_q(masteringMetadata->min_luminance, otherMastering->min_luminance)
+      || av_cmp_q(masteringMetadata->max_luminance, otherMastering->max_luminance))
+        return false;
+    }
+  }
+  else if (masteringMetadata || otherMastering)
+    return false;
+
+  if (contentLightMetadata && otherLight)
+  {
+    if (contentLightMetadata->MaxCLL != otherLight->MaxCLL
+    || contentLightMetadata->MaxFALL != otherLight->MaxFALL)
+      return false;
+  }
+  else if (contentLightMetadata || otherLight)
+    return false;
+
+  return true;
+}
+} // namespace
+
 CDVDStreamInfo::CDVDStreamInfo() : extradata{}
 {
   Clear();
@@ -71,6 +119,7 @@ void CDVDStreamInfo::Clear()
   transferInferred = false;
   masteringMetadata = nullptr;
   contentLightMetadata = nullptr;
+  avs2ContainerMetadata.reset();
   stereo_mode.clear();
   dovi = {};
   is_dual_track = false;
@@ -126,41 +175,24 @@ bool CDVDStreamInfo::Equal(const CDVDStreamInfo& right, int compare) const {
     return false;
   // clang-format on
 
-  if (masteringMetadata && right.masteringMetadata)
-  {
-    if (masteringMetadata->has_luminance != right.masteringMetadata->has_luminance
-      || masteringMetadata->has_primaries != right.masteringMetadata->has_primaries)
-      return false;
-
-    if (masteringMetadata->has_primaries)
-    {
-      for (unsigned int i(0); i < 3; ++i)
-        for (unsigned int j(0); j < 2; ++j)
-          if (av_cmp_q(masteringMetadata->display_primaries[i][j], right.masteringMetadata->display_primaries[i][j]))
-            return false;
-      for (unsigned int i(0); i < 2; ++i)
-        if (av_cmp_q(masteringMetadata->white_point[i], right.masteringMetadata->white_point[i]))
-          return false;
-    }
-
-    if (masteringMetadata->has_luminance)
-    {
-      if (av_cmp_q(masteringMetadata->min_luminance, right.masteringMetadata->min_luminance)
-      || av_cmp_q(masteringMetadata->max_luminance, right.masteringMetadata->max_luminance))
-        return false;
-    }
-  }
-  else if (masteringMetadata || right.masteringMetadata)
+  if (!EqualStaticMetadata(masteringMetadata, contentLightMetadata,
+                           right.masteringMetadata, right.contentLightMetadata))
     return false;
 
-  if (contentLightMetadata && right.contentLightMetadata)
+  if (avs2ContainerMetadata != right.avs2ContainerMetadata)
   {
-    if (contentLightMetadata->MaxCLL != right.contentLightMetadata->MaxCLL
-    || contentLightMetadata->MaxFALL != right.contentLightMetadata->MaxFALL)
+    if (!avs2ContainerMetadata || !right.avs2ContainerMetadata)
+      return false;
+    const auto& a = *avs2ContainerMetadata;
+    const auto& b = *right.avs2ContainerMetadata;
+    if (a.colorRange != b.colorRange || a.colorSpace != b.colorSpace ||
+        a.colorPrimaries != b.colorPrimaries ||
+        a.colorTransferCharacteristic != b.colorTransferCharacteristic || a.hdrType != b.hdrType ||
+        a.transferInferred != b.transferInferred ||
+        !EqualStaticMetadata(a.masteringMetadata, a.contentLightMetadata,
+                             b.masteringMetadata, b.contentLightMetadata))
       return false;
   }
-  else if (contentLightMetadata || right.contentLightMetadata)
-    return false;
 
   if (is_dual_track != right.is_dual_track ||
       0 != std::memcmp(&dovi, &right.dovi, sizeof(AVDOVIDecoderConfigurationRecord)))
@@ -251,6 +283,7 @@ void CDVDStreamInfo::Assign(const CDVDStreamInfo& right, bool withextradata)
   transferInferred = right.transferInferred;
   masteringMetadata = right.masteringMetadata;
   contentLightMetadata = right.contentLightMetadata;
+  avs2ContainerMetadata = right.avs2ContainerMetadata;
   stereo_mode = right.stereo_mode;
   dovi = right.dovi;
   dovi_el_type = right.dovi_el_type;
@@ -332,6 +365,7 @@ void CDVDStreamInfo::Assign(const CDemuxStream& right, bool withextradata)
     transferInferred = stream->transferInferred;
     masteringMetadata = stream->masteringMetaData;
     contentLightMetadata = stream->contentLightMetaData;
+    avs2ContainerMetadata = stream->avs2ContainerMetadata;
     stereo_mode = stream->stereo_mode;
     dovi = stream->dovi;
     is_dual_track = stream->is_dual_track;

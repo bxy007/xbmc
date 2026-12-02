@@ -76,6 +76,7 @@ class CDemuxParserFFmpeg
 {
 public:
   ~CDemuxParserFFmpeg();
+  AVCodecID m_codecId{AV_CODEC_ID_NONE};
   AVCodecParserContext* m_parserCtx = nullptr;
   AVCodecContext* m_codecCtx = nullptr;
 };

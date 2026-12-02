@@ -10,7 +10,8 @@
 
 extern "C"
 {
-#include <libavcodec/avcodec.h>
+#include <libavcodec/codec.h>
+#include <libavcodec/codec_desc.h>
 #include <libavcodec/defs.h>
 }
 
@@ -185,9 +186,11 @@ std::string StreamUtils::GetCodecName(int codecId, int profile)
   if (codecId == AV_CODEC_ID_TRUEHD && profile == AV_PROFILE_TRUEHD_ATMOS)
     return "truehd_atmos";
 
-  const AVCodec* codec = avcodec_find_decoder(static_cast<AVCodecID>(codecId));
-  if (codec)
-    codecName = avcodec_get_name(codec->id);
+  const auto id = static_cast<AVCodecID>(codecId);
+  if (const AVCodecDescriptor* desc = avcodec_descriptor_get(id))
+    return desc->name;
+  if (const AVCodec* codec = avcodec_find_decoder(id))
+    return codec->name;
 
-  return codecName;
+  return {};
 }

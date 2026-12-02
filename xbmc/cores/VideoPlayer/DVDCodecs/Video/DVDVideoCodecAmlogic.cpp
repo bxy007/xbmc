@@ -32,6 +32,7 @@ extern "C" {
 
 #include "platform/linux/SysfsPath.h"
 #include "utils/AMLUtils.h"
+#include "utils/HDRMetadataUtils.h"
 #include "utils/TimeUtils.h"
 #include "utils/log.h"
 #include "utils/LogThrottle.h"
@@ -63,7 +64,20 @@ bool IsNativeDualLayerMatch(const DLDemuxPacket& bl, const DLDemuxPacket& el, do
          (!IsValidTimestamp(bl.pts) || !IsValidTimestamp(el.pts) ||
           std::abs(bl.pts - el.pts) <= tolerance);
 }
+
+// vdec_input's 32 MiB frame-block budget includes 16 KiB extra padding and
+// up to 127 bytes of cache-line padding before block allocation.
+constexpr size_t MAX_AVS2_PACKET = 32 * 1024 * 1024 - 16 * 1024 - 128;
+constexpr int MAX_AVS2_LEADING_PICTURES = 32;
+
+double Avs2Timestamp(double timestamp)
+{
+  // vdec_set_pts64 multiplies the microsecond timestamp by 9 before dividing by 100.
+  return timestamp >= 0.0 && timestamp < static_cast<double>(std::numeric_limits<uint64_t>::max() / 9)
+             ? timestamp
+             : DVD_NOPTS_VALUE;
 }
+} // namespace
 
 CAMLVideoBufferPool::~CAMLVideoBufferPool()
 {
@@ -312,25 +326,35 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
   if (!isVc1 &&
       !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_VIDEOPLAYER_USEAMCODEC))
     return false;
-  if ((hints.stills && hints.fpsrate == 0) || hints.width == 0)
+  if ((hints.stills && hints.fpsrate == 0) || (hints.width == 0 && hints.codec != AV_CODEC_ID_AVS2))
     return false;
 
   // close open decoder if necessary
-  if (m_opened)
+  if (m_Codec)
     Close();
 
+  m_bitstream.reset();
+  m_bitparser.reset();
+  m_vc1Parser.reset();
+  m_mpeg2_sequence.reset();
+  m_h264_sequence.reset();
   m_hints = hints;
   m_hints.pClock = hints.pClock;
 
   const bool manageHdr = !m_hints.cryptoSession && !m_hints.interlaced &&
                          (m_hints.codec == AV_CODEC_ID_HEVC ||
-                          m_hints.codec == AV_CODEC_ID_AV1 || m_hints.codec == AV_CODEC_ID_VP9) &&
+                          m_hints.codec == AV_CODEC_ID_AV1 ||
+                          m_hints.codec == AV_CODEC_ID_VP9 ||
+                          m_hints.codec == AV_CODEC_ID_AVS2) &&
                          aml_dv_mode() != DV_MODE_OFF &&
                          CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
                              CSettings::SETTING_COREELEC_AMLOGIC_DV_VIDEO_PROCESSOR) == 0 &&
                          aml_dv_hdr_policy_supported();
   m_nalLengthSize = 0;
   m_stripHdr10Plus = false;
+  m_avs2Sequence.reset();
+  m_avs2ReplaySequence.reset();
+  ResetAvs2Access();
   m_hdr10PlusUpgraded = false;
   m_streamMeta = {};
   m_metadataSequencer.Reset();
@@ -515,6 +539,32 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
     case AV_CODEC_ID_AVS:
     case AV_CODEC_ID_CAVS:
       m_pFormatName = "am-avs";
+      break;
+    case AV_CODEC_ID_AVS2:
+      m_avs2Sequence = std::make_shared<Avs2Sequence>();
+      m_avs2Caps = aml_get_avs2_capabilities();
+      m_avs2ContainerAspect = hints.aspect;
+      if (!m_hints.avs2ContainerMetadata)
+      {
+        // Non-FFmpeg demuxers provide their container defaults directly in hints.
+        m_hints.avs2ContainerMetadata = std::make_shared<const Avs2ContainerMetadata>(
+            Avs2ContainerMetadata{hints.colorRange, hints.colorSpace, hints.colorPrimaries,
+                                 hints.colorTransferCharacteristic, hints.hdrType, hints.transferInferred,
+                                 hints.masteringMetadata, hints.contentLightMetadata});
+      }
+      AVS2::ForEachUnit(hints.extradata.GetData(), hints.extradata.GetSize(),
+                        [this](const AVS2::Unit& unit) { RememberAvs2Header(unit); });
+      if (m_avs2Sequence->meta.hasSeq || m_avs2Sequence->meta.hasSde || m_avs2Sequence->meta.hasHdrStatic)
+        ApplyAvs2Hints();
+      if (!SupportsAvs2Hints())
+      {
+        logM(LOGDEBUG, "AVS2 hardware does not support {}x{} profile {} at {} bits",
+             m_hints.width, m_hints.height, m_hints.profile, m_hints.bitdepth);
+        goto FAIL;
+      }
+      if (!m_avs2Sequence->headers.empty())
+        m_avs2ReplaySequence = m_avs2Sequence;
+      m_pFormatName = "am-avs2";
       break;
     case AV_CODEC_ID_VP9:
       if (!aml_support_vp9())
@@ -726,7 +776,9 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
 
   m_av1HintMdcv = m_streamMeta.hdrMdcv;
   m_av1HintCll = m_streamMeta.hdrCll;
-  m_av1HdrStaticMetadataInfo = {};
+  m_av1HdrStaticMetadataInfo = m_hints.codec == AV_CODEC_ID_AVS2
+                                   ? CServiceBroker::GetDataCacheCore().GetVideoHDRStaticMetadataInfo()
+                                   : HDRStaticMetadataInfo{};
   SyncStreamHdrStaticMetadata(true);
 
   m_pendingMeta = m_streamMeta;
@@ -772,6 +824,9 @@ void CDVDVideoCodecAmlogic::Close(void)
   m_last_iSize = 0;
   m_mpeg2_sequence_pts = 0;
   m_has_keyframe = false;
+  m_avs2Sequence.reset();
+  m_avs2ReplaySequence.reset();
+  ResetAvs2Access();
   ResetDualLayerState();
 
   if (m_bitstream && (m_hints.codec == AV_CODEC_ID_H264 || m_hints.codec == AV_CODEC_ID_HEVC))
@@ -1297,6 +1352,401 @@ bool Av1PacketHasHdr10PlusT35(const uint8_t* data, uint32_t size)
 }
 }
 
+void CDVDVideoCodecAmlogic::ResetAvs2Access()
+{
+  m_has_keyframe = false;
+  m_avs2KeyOrder.reset();
+  m_avs2KeyPts = DVD_NOPTS_VALUE;
+  m_avs2LeadGuardPictures = 0;
+  m_avs2PacketOffset = 0;
+  m_avs2SequencePrefix = false;
+  m_avs2DropSlices = false;
+  m_avs2PendingPrefix.clear();
+  m_avs2Combined.clear();
+  m_avs2HintsDirty = true;
+}
+
+void CDVDVideoCodecAmlogic::RestoreAvs2Sequence()
+{
+  if (m_avs2ReplaySequence != m_avs2Sequence)
+  {
+    if (m_avs2ReplaySequence)
+      m_avs2Sequence = m_avs2ReplaySequence;
+    else if (!m_avs2Sequence->headers.empty())
+      m_avs2ReplaySequence = m_avs2Sequence;
+    if (!m_avs2Sequence->headers.empty())
+      ApplyAvs2Hints();
+  }
+  ResetAvs2Access();
+}
+
+bool CDVDVideoCodecAmlogic::RememberAvs2Header(const AVS2::Unit& unit)
+{
+  if (unit.code == 0xb0)
+  {
+    // Before any frame is accepted, a complete in-band prefix can be the only
+    // available bootstrap for a stream without container extradata.
+    if (!m_avs2ReplaySequence && !m_avs2Sequence->headers.empty())
+      m_avs2ReplaySequence = m_avs2Sequence;
+    m_avs2Sequence = std::make_shared<Avs2Sequence>();
+    AVS2::StreamMeta seq{};
+    if (unit.size > AVS2::MAX_HEADER_BYTES || !AVS2::ParseUnit(unit, seq) ||
+        seq.chromaFormat != 1 || seq.width > m_avs2Caps.maxWidth ||
+        seq.height > m_avs2Caps.maxHeight || static_cast<int>(seq.bitDepth) > m_avs2Caps.maxBitDepth)
+    {
+      // A damaged or unsupported replacement sequence must not inherit an older B0.
+      m_avs2Sequence->meta = seq;
+      ResetAvs2Access();
+      return false;
+    }
+    m_avs2Sequence->headers.emplace_back(unit.data, unit.data + unit.size);
+    m_avs2Sequence->meta = seq;
+    m_avs2SequencePrefix = true;
+    m_avs2HintsDirty = true;
+    return true;
+  }
+
+  if (unit.code != 0xb5 || unit.size < 5 || unit.size > AVS2::MAX_HEADER_BYTES)
+  {
+    // User data may occur between a sequence header and its extensions.
+    if (unit.code != 0xb2 && unit.code != 0xb5)
+      m_avs2SequencePrefix = false;
+    return false;
+  }
+
+  const int id = unit.data[4] >> 4;
+  auto meta = m_avs2Sequence->meta;
+  if (id == 2 || id == 10)
+  {
+    if (!AVS2::ParseUnit(unit, meta))
+      return false;
+    m_avs2HintsDirty = true;
+  }
+  else if (!m_avs2SequencePrefix || id == 0)
+    return false;
+
+  // Never mutate the configuration used to recover after a rejected write.
+  // Most packets contain no headers. Extension updates copy a shared snapshot once.
+  if (m_avs2Sequence == m_avs2ReplaySequence)
+    m_avs2Sequence = std::make_shared<Avs2Sequence>(*m_avs2Sequence);
+  m_avs2Sequence->meta = meta;
+  if (!m_avs2Sequence->headers.empty())
+  {
+    const auto previous =
+        std::find_if(std::next(m_avs2Sequence->headers.begin()), m_avs2Sequence->headers.end(),
+                     [id](const auto& part)
+                     { return part.size() > 4 && part[3] == 0xb5 && (part[4] >> 4) == id; });
+    if (previous != m_avs2Sequence->headers.end())
+      m_avs2Sequence->headers.erase(previous);
+    m_avs2Sequence->headers.emplace_back(unit.data, unit.data + unit.size);
+  }
+  return true;
+}
+
+bool CDVDVideoCodecAmlogic::SupportsAvs2Hints() const
+{
+  const int depth = m_hints.bitdepth > 0 ? m_hints.bitdepth : (m_hints.profile == 0x22 ? 10 : 8);
+  return (!m_avs2Sequence->meta.hasSeq || m_avs2Sequence->meta.chromaFormat == 1) &&
+         m_avs2Caps.maxBitDepth >= depth && m_hints.width <= m_avs2Caps.maxWidth &&
+         m_hints.height <= m_avs2Caps.maxHeight;
+}
+
+void CDVDVideoCodecAmlogic::ApplyAvs2Hints()
+{
+  const auto& meta = m_avs2Sequence->meta;
+  const auto& container = *m_hints.avs2ContainerMetadata;
+  if (meta.hasSeq)
+  {
+    m_hints.width = meta.width;
+    m_hints.height = meta.height;
+    m_hints.profile = meta.profile;
+    m_hints.level = meta.level;
+    m_hints.bitdepth = meta.bitDepth;
+    const double dar = AVS2::DisplayAspect(meta, meta.width, meta.height);
+    m_hints.aspect = dar > 0.0 && !m_hints.forced_aspect ? dar : m_avs2ContainerAspect;
+  }
+
+  m_hints.colorRange = (meta.hasSde && meta.colorRange != AVCOL_RANGE_UNSPECIFIED)
+                           ? meta.colorRange
+                           : container.colorRange;
+  m_hints.colorPrimaries = meta.colorPrimaries != AVCOL_PRI_UNSPECIFIED
+                               ? meta.colorPrimaries
+                               : container.colorPrimaries;
+  m_hints.colorSpace =
+      meta.colorSpace != AVCOL_SPC_UNSPECIFIED ? meta.colorSpace : container.colorSpace;
+  m_hints.colorTransferCharacteristic = meta.colorTransfer != AVCOL_TRC_UNSPECIFIED
+                                            ? meta.colorTransfer
+                                            : container.colorTransferCharacteristic;
+  m_hints.hdrType = container.hdrType;
+  m_hints.transferInferred = container.transferInferred;
+  if (meta.colorTransfer != AVCOL_TRC_UNSPECIFIED)
+  {
+    m_hints.transferInferred = false;
+    if (meta.colorTransfer == AVCOL_TRC_ARIB_STD_B67)
+      m_hints.hdrType = StreamHdrType::HDR_TYPE_HLG;
+    else if (meta.colorTransfer == AVCOL_TRC_SMPTE2084)
+      m_hints.hdrType = StreamHdrType::HDR_TYPE_HDR10;
+    else
+      m_hints.hdrType = StreamHdrType::HDR_TYPE_NONE;
+
+    if (m_hints.hdrType != container.hdrType)
+    {
+      if (meta.colorPrimaries == AVCOL_PRI_UNSPECIFIED)
+        m_hints.colorPrimaries = AVCOL_PRI_UNSPECIFIED;
+      if (meta.colorSpace == AVCOL_SPC_UNSPECIFIED)
+        m_hints.colorSpace = AVCOL_SPC_UNSPECIFIED;
+    }
+  }
+
+  if (m_hints.hdrType == StreamHdrType::HDR_TYPE_NONE)
+  {
+    const bool sdrHd = m_hints.width > 1024 || m_hints.height >= 600;
+    if (m_hints.colorPrimaries == AVCOL_PRI_UNSPECIFIED)
+      m_hints.colorPrimaries = sdrHd ? AVCOL_PRI_BT709 : AVCOL_PRI_SMPTE170M;
+    if (m_hints.colorSpace == AVCOL_SPC_UNSPECIFIED)
+      m_hints.colorSpace = sdrHd ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M;
+    if (m_hints.colorTransferCharacteristic == AVCOL_TRC_UNSPECIFIED)
+      m_hints.colorTransferCharacteristic = sdrHd ? AVCOL_TRC_BT709 : AVCOL_TRC_SMPTE170M;
+    if (m_hints.colorRange == AVCOL_RANGE_UNSPECIFIED)
+      m_hints.colorRange = AVCOL_RANGE_MPEG;
+  }
+  else if (m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS ||
+           m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
+           m_hints.hdrType == StreamHdrType::HDR_TYPE_HLG)
+  {
+    if (m_hints.colorPrimaries == AVCOL_PRI_UNSPECIFIED)
+      m_hints.colorPrimaries = AVCOL_PRI_BT2020;
+    if (m_hints.colorSpace == AVCOL_SPC_UNSPECIFIED)
+      m_hints.colorSpace = AVCOL_SPC_BT2020_NCL;
+    if (m_hints.colorTransferCharacteristic == AVCOL_TRC_UNSPECIFIED ||
+        (m_hints.hdrType == StreamHdrType::HDR_TYPE_HLG &&
+         m_hints.colorTransferCharacteristic == AVCOL_TRC_BT2020_10))
+    {
+      if (m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10 &&
+          m_hints.colorTransferCharacteristic == AVCOL_TRC_UNSPECIFIED)
+        m_hints.transferInferred = true;
+      m_hints.colorTransferCharacteristic =
+          m_hints.hdrType == StreamHdrType::HDR_TYPE_HLG ? AVCOL_TRC_ARIB_STD_B67
+                                                         : AVCOL_TRC_SMPTE2084;
+    }
+    if (m_hints.colorRange == AVCOL_RANGE_UNSPECIFIED)
+      m_hints.colorRange = AVCOL_RANGE_MPEG;
+  }
+
+  m_hints.masteringMetadata = container.masteringMetadata;
+  m_hints.contentLightMetadata = container.contentLightMetadata;
+  if (meta.hasHdrStatic)
+  {
+    HDRMetadataUtils::MergeAvMasteringMetadata(m_hints.masteringMetadata, meta.mdcv, true);
+    HDRMetadataUtils::MergeAvContentLightMetadata(m_hints.contentLightMetadata, meta.cll, true);
+  }
+}
+
+void CDVDVideoCodecAmlogic::PublishAvs2Hints()
+{
+  auto& cache = CServiceBroker::GetDataCacheCore();
+  cache.SetVideoBitDepth(m_hints.bitdepth);
+  cache.SetVideoHdrType(m_hints.hdrType);
+  cache.SetVideoSourceHdrType(m_hints.hdrType);
+  cache.SetVideoColorPrimaries(m_hints.colorPrimaries);
+  cache.SetVideoColorSpace(m_hints.colorSpace);
+  cache.SetVideoColorRange(m_hints.colorRange);
+  cache.SetVideoColorTransferCharacteristic(m_hints.colorTransferCharacteristic);
+  m_aspect_ratio = static_cast<float>(m_hints.aspect);
+  m_processInfo.SetVideoDAR(m_aspect_ratio);
+  m_processInfo.SetVideoDimensions(m_hints.width, m_hints.height);
+  m_videobuffer.iWidth = m_hints.width;
+  m_videobuffer.iHeight = m_hints.height;
+  m_videobuffer.color_range = m_hints.colorRange == AVCOL_RANGE_JPEG;
+  m_videobuffer.colorBits = m_hints.bitdepth;
+  m_videobuffer.hdrType = m_hints.hdrType;
+  m_videobuffer.color_space = m_hints.colorSpace;
+  m_videobuffer.color_primaries = m_hints.colorPrimaries;
+  m_videobuffer.m_originalColorPrimaries = m_hints.colorPrimaries;
+  m_videobuffer.color_transfer = m_hints.colorTransferCharacteristic;
+  m_videobuffer.hasDisplayMetadata = static_cast<bool>(m_hints.masteringMetadata);
+  if (m_videobuffer.hasDisplayMetadata)
+    m_videobuffer.displayMetadata = *m_hints.masteringMetadata;
+  m_videobuffer.hasLightMetadata = static_cast<bool>(m_hints.contentLightMetadata);
+  if (m_videobuffer.hasLightMetadata)
+    m_videobuffer.lightMetadata = *m_hints.contentLightMetadata;
+}
+
+bool CDVDVideoCodecAmlogic::IsAvs2LeadingPicture(const AVS2::Unit& unit, double pts)
+{
+  if (unit.code == 0xb3)
+  {
+    // A non-output background I can supply references before the first visible I.
+    if (m_avs2KeyOrder && !m_avs2KeyOrder->output)
+    {
+      m_avs2KeyOrder = AVS2::PictureOrder(unit, m_avs2Sequence->meta);
+      m_avs2KeyPts = pts;
+      m_avs2LeadGuardPictures = m_avs2KeyOrder ? m_avs2KeyOrder->delay : 0;
+    }
+    else
+      m_avs2LeadGuardPictures = 0;
+    return false;
+  }
+
+  if (!m_avs2LeadGuardPictures)
+    return false;
+  --m_avs2LeadGuardPictures;
+  const auto order = AVS2::PictureOrder(unit, m_avs2Sequence->meta);
+  if (order && m_avs2KeyOrder)
+  {
+    const int distance = (order->doi - m_avs2KeyOrder->doi + 256) % 256;
+    if (distance >= m_avs2KeyOrder->delay)
+      m_avs2LeadGuardPictures = 0;
+    return distance + order->delay < m_avs2KeyOrder->delay;
+  }
+
+  // DTS is decode order. Without a comparable PTS, let the hardware decode.
+  if (pts == DVD_NOPTS_VALUE || m_avs2KeyPts == DVD_NOPTS_VALUE)
+    return false;
+  const double frameTime = m_hints.fpsrate > 0 && m_hints.fpsscale > 0
+                               ? DVD_SEC_TO_TIME(m_hints.fpsscale) / m_hints.fpsrate
+                               : DVD_TIME_BASE / 25.0;
+  const double delta = pts - m_avs2KeyPts;
+  if (std::abs(delta) > MAX_AVS2_LEADING_PICTURES * frameTime)
+  {
+    m_avs2LeadGuardPictures = 0;
+    return false;
+  }
+  return delta < 0.0;
+}
+
+bool CDVDVideoCodecAmlogic::PrepareAvs2Packet(const DemuxPacket& packet, double pts)
+{
+  m_avs2Combined.clear();
+  m_avs2PacketOffset = 0;
+  const uint8_t* seqInPacket = nullptr;
+  const uint8_t* copyFrom = packet.pData;
+  const uint8_t* end = packet.pData + packet.iSize;
+  bool dropContinuation = m_avs2DropSlices;
+  bool headersOnly = true;
+  bool hasHeader = false;
+  bool foundKey = false;
+  bool edited = false;
+  bool oversized = false;
+  AVS2::ForEachUnit(packet.pData, packet.iSize, [&](const AVS2::Unit& unit) {
+    if (oversized)
+      return;
+    if (dropContinuation)
+    {
+      // Bytes before the first start code still belong to the discarded picture.
+      copyFrom = unit.data;
+      m_avs2PacketOffset = static_cast<size_t>(copyFrom - packet.pData);
+      dropContinuation = false;
+    }
+    const bool header = RememberAvs2Header(unit);
+    hasHeader |= header;
+    headersOnly &= header || unit.code == 0xb2;
+    if (unit.code == 0xb0)
+    {
+      seqInPacket = header ? unit.data : nullptr;
+      m_avs2LeadGuardPictures = 0;
+      m_avs2DropSlices = false;
+      if (!header)
+      {
+        foundKey = false;
+        edited = false;
+      }
+      return;
+    }
+
+    if ((unit.code == 0xb3 || unit.code == 0xb6) && !AVS2::IsPicture(unit))
+      seqInPacket = nullptr;
+    if (AVS2::IsPicture(unit))
+    {
+      m_avs2DropSlices = false;
+      if (!m_has_keyframe && !foundKey)
+      {
+        if (unit.code == 0xb3 && !m_avs2Sequence->headers.empty())
+        {
+          const auto order = AVS2::PictureOrder(unit, m_avs2Sequence->meta);
+          if (order)
+          {
+            foundKey = true;
+            copyFrom = seqInPacket ? seqInPacket : unit.data;
+            m_avs2PacketOffset = static_cast<size_t>(copyFrom - packet.pData);
+            if (!seqInPacket)
+            {
+              // Snapshot this sequence before looking at any later unit in the packet.
+              for (const auto& part : m_avs2Sequence->headers)
+                m_avs2Combined.insert(m_avs2Combined.end(), part.begin(), part.end());
+              edited = true;
+            }
+            m_avs2KeyOrder = order;
+            m_avs2KeyPts = pts;
+            m_avs2LeadGuardPictures = order->output ? order->delay : 0;
+          }
+        }
+      }
+      else
+        m_avs2DropSlices = IsAvs2LeadingPicture(unit, pts);
+      seqInPacket = nullptr;
+    }
+
+    if (m_avs2DropSlices && !header)
+    {
+      // Exclude exactly this picture and its slices, even in a multi-picture packet.
+      if (static_cast<size_t>(unit.data - copyFrom) > MAX_AVS2_PACKET - m_avs2Combined.size())
+      {
+        oversized = true;
+        return;
+      }
+      m_avs2Combined.insert(m_avs2Combined.end(), copyFrom, unit.data);
+      copyFrom = unit.data + unit.size;
+      edited = true;
+    }
+  });
+
+  if (oversized)
+  {
+    ResetAvs2Access();
+    return false;
+  }
+  if (!m_has_keyframe && !foundKey)
+    return false;
+  // An access-unit continuation following a skipped PB picture may have no start code.
+  if (m_avs2DropSlices && !edited && !hasHeader)
+    return false;
+
+  if (m_has_keyframe && hasHeader && headersOnly)
+  {
+    if (seqInPacket)
+      m_avs2PendingPrefix.clear();
+    const uint8_t* begin = seqInPacket ? seqInPacket : packet.pData;
+    const size_t count = end - begin;
+    if (count <= 16 * AVS2::MAX_HEADER_BYTES - m_avs2PendingPrefix.size())
+      m_avs2PendingPrefix.insert(m_avs2PendingPrefix.end(), begin, end);
+    else
+    {
+      ResetAvs2Access();
+    }
+    return false;
+  }
+
+  if (edited || !m_avs2PendingPrefix.empty())
+  {
+    const size_t tail = end - copyFrom;
+    if (tail > MAX_AVS2_PACKET - m_avs2Combined.size() ||
+        tail + m_avs2Combined.size() > MAX_AVS2_PACKET - m_avs2PendingPrefix.size())
+    {
+      ResetAvs2Access();
+      return false;
+    }
+    m_avs2Combined.insert(m_avs2Combined.end(), copyFrom, end);
+    if (m_avs2Combined.empty())
+      return false;
+    m_avs2Combined.insert(m_avs2Combined.begin(), m_avs2PendingPrefix.begin(),
+                          m_avs2PendingPrefix.end());
+    m_avs2PendingPrefix.clear();
+  }
+
+  return true;
+}
+
 bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
 {
   uint8_t *pData(packet.pData);
@@ -1307,6 +1757,31 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
 
   double effectiveDts = packet.dts;
   double effectivePts = packet.pts;
+  const bool avs2 = m_hints.codec == AV_CODEC_ID_AVS2;
+  if (avs2)
+  {
+    if (!pData || packet.iSize <= 0)
+      return true;
+    if (iSize > MAX_AVS2_PACKET)
+    {
+      ResetAvs2Access();
+      return true;
+    }
+    effectivePts = Avs2Timestamp(effectivePts);
+    effectiveDts = Avs2Timestamp(effectiveDts);
+    if (m_last_added && !PrepareAvs2Packet(packet, effectivePts))
+      return true;
+    if (!m_avs2Combined.empty())
+    {
+      pData = m_avs2Combined.data();
+      iSize = static_cast<uint32_t>(m_avs2Combined.size());
+    }
+    else
+    {
+      pData += m_avs2PacketOffset;
+      iSize -= static_cast<uint32_t>(m_avs2PacketOffset);
+    }
+  }
 
   if (pData)
   {
@@ -1405,12 +1880,24 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
 
     if (!m_opened)
     {
-      if (effectivePts == DVD_NOPTS_VALUE)
+      // vavs2 consumes the static HDR configuration when the decoder is opened.
+      if (avs2 && m_avs2HintsDirty)
+        ApplyAvs2Hints();
+      if (!avs2 && effectivePts == DVD_NOPTS_VALUE)
         m_hints.ptsinvalid = true;
 
       logComponentM(LOGDEBUG, LOGVIDEO, "Open decoder: fps:{:d}/{:d}", m_hints.fpsrate, m_hints.fpsscale);
-      if (m_Codec && !m_Codec->OpenDecoder(false))
+      if (!m_Codec || !m_Codec->OpenDecoder(false))
+      {
         logM(LOGERROR, "Failed to open Amlogic Codec");
+        if (avs2)
+        {
+          // Consume this failed access unit and try again at the next I picture.
+          RestoreAvs2Sequence();
+          m_pendingMeta = m_streamMeta;
+          return true;
+        }
+      }
 
       m_videoBufferPool = std::make_shared<CAMLVideoBufferPool>();
 
@@ -1454,12 +1941,34 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
 
   if (hdr10plus)
     AMLLatchHdr10PlusT35(hdr10plus, hdr10plusSize, sideDataMeta);
+  bool needsReset = false;
   m_last_added = m_Codec->AddData(pData, iSize, effectiveDts,
                                 m_hints.ptsinvalid ? DVD_NOPTS_VALUE : effectivePts,
                                 m_stripHdr10Plus ? nullptr : hdr10plus,
-                                m_stripHdr10Plus ? 0 : hdr10plusSize);
+                                m_stripHdr10Plus ? 0 : hdr10plusSize, avs2 ? &needsReset : nullptr);
+  if (needsReset)
+  {
+    Reset();
+    return true;
+  }
+  if (avs2 && m_last_added)
+  {
+    m_avs2ReplaySequence = m_avs2Sequence;
+    m_has_keyframe = true;
+    if (m_avs2HintsDirty)
+    {
+      ApplyAvs2Hints();
+      PublishAvs2Hints();
+      m_pendingMeta.hdrMdcv = m_hints.masteringMetadata
+                                  ? AMLSerializeMastering(*m_hints.masteringMetadata) : std::string{};
+      m_pendingMeta.hdrCll = m_hints.contentLightMetadata
+                                 ? AMLSerializeContentLight(*m_hints.contentLightMetadata) : std::string{};
+    }
+    m_avs2HintsDirty = false;
+    m_avs2Combined.clear();
+  }
 
-  if (m_stripHdr10Plus &&
+  if (m_bitstream && m_stripHdr10Plus &&
       (!m_pendingMeta.hdr10pSei.empty() || !sideDataMeta.hdr10pSei.empty()) &&
       std::find(m_streamMeta.flags.begin(), m_streamMeta.flags.end(), "hdr10plus-removed") ==
           m_streamMeta.flags.end())
@@ -1472,14 +1981,15 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
 
   if (m_last_added && packet.pData)
   {
-    if (!m_pendingMeta.hdrMdcv.empty())
+    if (avs2 || !m_pendingMeta.hdrMdcv.empty())
       m_streamMeta.hdrMdcv = m_pendingMeta.hdrMdcv;
-    if (!m_pendingMeta.hdrCll.empty())
+    if (avs2 || !m_pendingMeta.hdrCll.empty())
       m_streamMeta.hdrCll = m_pendingMeta.hdrCll;
-    SyncStreamHdrStaticMetadata(false);
+    SyncStreamHdrStaticMetadata(avs2);
     if (!sideDataMeta.hdr10pSei.empty())
       m_pendingMeta.hdr10pSei = sideDataMeta.hdr10pSei;
-    m_pendingMeta.Inherit(m_lastMeta);
+    if (!avs2)
+      m_pendingMeta.Inherit(m_lastMeta);
     m_lastMeta = m_pendingMeta;
     if (m_hints.ptsinvalid || effectivePts == DVD_NOPTS_VALUE)
       CAMLFrameMetadataStore::GetInstance().Publish(m_metadataToken, m_pendingMeta);
@@ -1541,7 +2051,7 @@ void CDVDVideoCodecAmlogic::SyncStreamHdrStaticMetadata(bool sendToDvDriver)
   {
     m_av1HdrStaticMetadataInfo = info;
     CServiceBroker::GetDataCacheCore().SetVideoHDRStaticMetadataInfo(m_av1HdrStaticMetadataInfo);
-    if (sendToDvDriver && (info.has_mdcv_metadata || info.has_cll_metadata))
+    if (sendToDvDriver && (m_hints.codec == AV_CODEC_ID_AVS2 || info.has_mdcv_metadata || info.has_cll_metadata))
       aml_dv_send_hdr10_data();
   }
 }
@@ -1569,6 +2079,10 @@ void CDVDVideoCodecAmlogic::DrainMetadataToClock()
 
 void CDVDVideoCodecAmlogic::Reset(void)
 {
+  // codec_reset reopens vavs2 with the shared hints. Restore the same accepted
+  // configuration that will be replayed in front of the first post-seek I picture.
+  if (m_hints.codec == AV_CODEC_ID_AVS2)
+    RestoreAvs2Sequence();
   m_Codec->Reset();
 
   m_last_added = true;
@@ -1577,7 +2091,7 @@ void CDVDVideoCodecAmlogic::Reset(void)
 
   m_mpeg2_sequence_pts = 0;
   m_has_keyframe = false;
-  if (!m_bitstream)
+  if (!m_bitstream && m_hints.codec != AV_CODEC_ID_AVS2)
   {
     m_streamMeta.hdrMdcv = m_av1HintMdcv;
     m_streamMeta.hdrCll = m_av1HintCll;
@@ -1606,14 +2120,20 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
   if (!m_Codec)
     return VC_ERROR;
 
+  if (!m_opened)
+    return (m_codecControlFlags & DVD_CODEC_CTRL_DRAIN) ? VC_EOF : VC_BUFFER;
+
   VCReturn retVal = m_Codec->GetPicture(m_videobuffer);
 
   if (retVal == VC_PICTURE)
   {
-    m_videobuffer.hdrType = m_hints.hdrType;
-    m_videobuffer.color_space = m_hints.colorSpace;
-    m_videobuffer.color_primaries = m_hints.colorPrimaries;
-    m_videobuffer.color_transfer = m_hints.colorTransferCharacteristic;
+    if (m_hints.codec != AV_CODEC_ID_AVS2)
+    {
+      m_videobuffer.hdrType = m_hints.hdrType;
+      m_videobuffer.color_space = m_hints.colorSpace;
+      m_videobuffer.color_primaries = m_hints.colorPrimaries;
+      m_videobuffer.color_transfer = m_hints.colorTransferCharacteristic;
+    }
 
     pVideoPicture->SetParams(m_videobuffer);
 
@@ -1632,7 +2152,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
 
   pVideoPicture->iDisplayWidth  = pVideoPicture->iWidth;
   pVideoPicture->iDisplayHeight = pVideoPicture->iHeight;
-  if (m_aspect_ratio > 1.0f && !m_hints.forced_aspect)
+  if (m_aspect_ratio > (m_hints.codec == AV_CODEC_ID_AVS2 ? 0.0f : 1.0f) && !m_hints.forced_aspect)
   {
     pVideoPicture->iDisplayWidth  = ((int)lrint(pVideoPicture->iHeight * m_aspect_ratio)) & ~3;
     if (pVideoPicture->iDisplayWidth > pVideoPicture->iWidth)

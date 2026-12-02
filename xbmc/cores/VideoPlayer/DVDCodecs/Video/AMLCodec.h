@@ -275,7 +275,8 @@ public:
                         double dts,
                         double pts,
                         const uint8_t* hdr10plus = nullptr,
-                        size_t hdr10plusSize = 0);
+                        size_t hdr10plusSize = 0,
+                        bool* needsReset = nullptr);
   CDVDVideoCodec::VCReturn GetPicture(VideoPicture& videoPicture);
 
   void          SetSpeed(int speed, bool force = false);
@@ -311,6 +312,7 @@ private:
 
   unsigned int  GetDecoderVideoRate() const;
   std::string   GetHDRStaticMetadata() const;
+  void          SetDecoderConfig();
 
   std::string   IntToFourCCString(unsigned int value) const;
   std::string   GetDoViCodecFourCC(unsigned int codec_tag) const;
@@ -364,6 +366,7 @@ private:
   // Protected by m_ioControlMutex, like the capture queue itself.
   bool            m_releaseFrameIndexValid{false};
   uint32_t        m_lastReleasedFrameIndex{0};
+  std::string      m_decoderConfig;
   std::string      m_defaultVfmMap;
   std::string      m_dvblpathVfmMap;
   bool             m_vfmDefaultModified = false;

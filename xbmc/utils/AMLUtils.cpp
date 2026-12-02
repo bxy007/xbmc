@@ -2691,6 +2691,39 @@ bool aml_support_av1()
   return (has_av1 == 1);
 }
 
+AmlAvs2Capabilities aml_get_avs2_capabilities()
+{
+  // amstream_profile emits one "name:flag, flag;" record per line.
+  std::ifstream profiles("/sys/class/amstream/vcodec_profile");
+  std::string line;
+  while (std::getline(profiles, line))
+  {
+    const auto end = line.find(';');
+    if (!StringUtils::StartsWith(line, "avs2:") || end == std::string::npos)
+      continue;
+
+    AmlAvs2Capabilities caps{1920, 1088, 8};
+    for (auto flag : StringUtils::Split(line.substr(5, end - 5), ','))
+    {
+      StringUtils::Trim(flag);
+      if (flag == "8k")
+      {
+        caps.maxWidth = 8192;
+        caps.maxHeight = 4608;
+      }
+      else if (flag == "4k" && caps.maxWidth < 4096)
+      {
+        caps.maxWidth = 4096;
+        caps.maxHeight = 2304;
+      }
+      else if (flag == "10bit")
+        caps.maxBitDepth = 10;
+    }
+    return caps;
+  }
+  return {};
+}
+
 bool aml_support_dolby_vision()
 {
   static int support_dv = -1;

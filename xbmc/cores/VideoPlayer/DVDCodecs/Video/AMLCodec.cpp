@@ -34,6 +34,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <limits>
 #include <unistd.h>
 #include <queue>
@@ -328,6 +329,9 @@ static vformat_t codecid_to_vformat(enum AVCodecID id)
     case AV_CODEC_ID_CAVS:
       format = VFORMAT_AVS;
       break;
+    case AV_CODEC_ID_AVS2:
+      format = VFORMAT_AVS2;
+      break;
     case AV_CODEC_ID_HEVC:
       format = VFORMAT_HEVC;
       break;
@@ -439,6 +443,10 @@ static vdec_type_t codec_tag_to_vdec_type(unsigned int codec_tag)
     case AV_CODEC_ID_AVS:
       // avs
       dec_type = VIDEO_DEC_FORMAT_AVS;
+      break;
+    case AV_CODEC_ID_AVS2:
+      // avs2
+      dec_type = VIDEO_DEC_FORMAT_AVS2;
       break;
     case AV_CODEC_ID_HEVC:
       // h265
@@ -700,8 +708,8 @@ static int write_av_packet(am_private_t* para, am_packet_t& pkt, AmlFrameHdrData
 
     while (size > 0 && pkt.isvalid) {
         write_bytes = para->m_dll->codec_write(pkt.codec, buf, size);
-        if (write_bytes < 0 || write_bytes > size) {
-            if (-errno == AVERROR(EAGAIN)) {
+        if (write_bytes <= 0 || write_bytes > size) {
+            if (write_bytes < 0 && errno == EAGAIN) {
                 // adjust for any data we already wrote into codec.
                 // we sleep a bit then exit as we will get called again
                 // with the same pkt because pkt.isvalid has not been cleared.
@@ -1462,6 +1470,8 @@ static int mpeg_add_header(am_private_t *para, am_packet_t& pkt)
 int pre_header_feeding(am_private_t *para, am_packet_t& pkt)
 {
     int ret;
+    if (para->video_format == VFORMAT_AVS2)
+      return PLAYER_SUCCESS; // Sequence headers are submitted with the first picture.
     if (para->stream_type == AM_STREAM_ES) {
         if (para->video_format == VFORMAT_H264 ||
             para->video_format == VFORMAT_H264_4K2K ||
@@ -1691,7 +1701,7 @@ static inline int calc_chunk_size(int size)
 
   int need_padding_size = MIN_FRAME_PADDING_SIZE;
   if (size < PAGE_SIZE) {
-    need_padding_size += PAGE_SIZE - ((size + need_padding_size) & (PAGE_SIZE - 1));
+    need_padding_size += (-(size + need_padding_size)) & (PAGE_SIZE - 1);
   } else {
     /*to 64 bytes aligned;*/
     if (size & 0x3f)
@@ -1954,6 +1964,7 @@ bool CAMLCodec::OpenDecoder(bool restart)
       break;
     case VFORMAT_REAL:
     case VFORMAT_MPEG12:
+    case VFORMAT_AVS2: // The current sequence and its extensions travel with the access unit.
       break;
   }
 
@@ -2122,20 +2133,20 @@ bool CAMLCodec::OpenDecoder(bool restart)
       if (m_hints.ptsinvalid)
         am_private->gcodec.param = (void*)(EXTERNAL_PTS | SYNC_OUTSIDE);
       break;
+    case VFORMAT_AVS2:
+      am_private->gcodec.format = VIDEO_DEC_FORMAT_AVS2;
+      am_private->gcodec.ratio64 = 0;
+      am_private->gcodec.param  = (void*)EXTERNAL_PTS;
+      if (m_hints.ptsinvalid)
+        am_private->gcodec.param = (void*)(EXTERNAL_PTS | SYNC_OUTSIDE);
+      break;
   }
   am_private->gcodec.param = (void *)((std::uintptr_t)am_private->gcodec.param | (am_private->video_rotation_degree << 16));
 
   // translate from generic to firmware version dependent
   m_dll->codec_init_para(&am_private->gcodec, &am_private->vcodec);
 
-  std::string config_data = GetHDRStaticMetadata();
-  if (!config_data.empty())
-  {
-    am_private->vcodec.config_len = static_cast<int>(config_data.size());
-    am_private->vcodec.config = (char*)malloc(config_data.size() + 1);
-    config_data.copy(am_private->vcodec.config, config_data.size());
-    am_private->vcodec.config[am_private->vcodec.config_len] = '\0';
-  }
+  SetDecoderConfig();
 
   if (am_private->vcodec.dec_mode == STREAM_TYPE_SINGLE)
   {
@@ -2147,6 +2158,9 @@ bool CAMLCodec::OpenDecoder(bool restart)
   if (ret != CODEC_ERROR_NONE)
   {
     CLog::Log(LOGDEBUG, "CAMLCodec::OpenDecoder codec init failed, ret=0x{:x}", -ret);
+    CloseAmlVideo();
+    if (!restart && !m_manageHdr)
+      aml_dv_close();
     return false;
   }
 
@@ -2348,8 +2362,9 @@ void CAMLCodec::CloseDecoder(bool restart)
   am_private->hdr_buf.size = 0;
   am_private->hdr_buf.capacity = 0;
   am_private->extradata = {};
-  if (am_private->vcodec.config)
-    free(am_private->vcodec.config);
+  am_private->vcodec.config = nullptr;
+  am_private->vcodec.config_len = 0;
+  m_decoderConfig.clear();
 
   // return tsync to default so external apps work
   CSysfsPath("/sys/class/tsync/enable", 1);
@@ -2422,7 +2437,9 @@ void CAMLCodec::Reset()
   }
   m_dll->codec_pause(&am_private->vcodec);
 
-  // reset the decoder
+  // libamcodec closes and initializes the decoder again with this config.
+  if (am_private->video_format == VFORMAT_AVS2)
+    SetDecoderConfig();
   m_dll->codec_reset(&am_private->vcodec);
   RefreshHdrSession();
   m_dll->codec_set_video_delay_limited_ms(&am_private->vcodec, 1000);
@@ -2516,8 +2533,11 @@ bool CAMLCodec::AddData(uint8_t* pData,
                         double dts,
                         double pts,
                         const uint8_t* hdr10plus,
-                        size_t hdr10plusSize)
+                        size_t hdr10plusSize,
+                        bool* needsReset)
 {
+  if (needsReset)
+    *needsReset = false;
   int data_len, free_len;
   int chunk_size = calc_chunk_size(iSize);
   float new_buffer_level = GetBufferLevel(chunk_size, data_len, free_len);
@@ -2534,7 +2554,10 @@ bool CAMLCodec::AddData(uint8_t* pData,
                                : m_decoder_minimum_buffer;
   }
 
-  if (!m_opened || !pData || !iSize || free_len == 0 || new_buffer_level >= 100.0f)
+  // vdec_input reports three nominal blocks even when the frame queue is empty.
+  // The first large I picture must reach write() for the driver to grow its block.
+  const bool canGrow = am_private->video_format == VFORMAT_AVS2 && data_len == 0 && free_len > 0;
+  if (!m_opened || !pData || !iSize || free_len <= 0 || (!canGrow && new_buffer_level >= 100.0f))
   {
     LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGVIDEO, 1000,
       "skip add data dl:{:d} fl:{:d} sz:{:d}({:d}) lv:{:.1f}% dts:{:.3f} pts:{:.3f}",
@@ -2628,7 +2651,8 @@ bool CAMLCodec::AddData(uint8_t* pData,
     LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGVIDEO, 1000,
         "CAMLCodec: VP9 HDR10+ metadata has no unique visible frame in this packet");
   }
-  const bool legacyHdrData = !m_hdrSessionCookie && hdr10plus;
+  const bool legacyHdrData =
+      am_private->video_format != VFORMAT_AVS2 && !m_hdrSessionCookie && hdr10plus;
   AmlFrameHdrData* sideData = frameMode && (managedVp9 || legacyHdrData) ? &hdrData : nullptr;
 
   // loop until we write all into codec, am_pkt.isvalid
@@ -2640,6 +2664,7 @@ bool CAMLCodec::AddData(uint8_t* pData,
   {
     if (m_abort)
     {
+      am_private->am_pkt.data = nullptr;
       if (hdrData.armed)
         CancelDynamicHdrData(am_private->vcodec.handle, hdrData.epoch);
       logComponentM(LOGDEBUG, LOGVIDEO, "CAMLCodec::{}: write loop aborted by flush", __FUNCTION__);
@@ -2653,8 +2678,16 @@ bool CAMLCodec::AddData(uint8_t* pData,
       break;
     }
 
+    // Frame-mode amstream accepts the whole AVS2 access unit or returns EAGAIN.
+    // Give VideoPlayer a chance to dequeue a frame before retrying the packet.
+    if (am_private->video_format == VFORMAT_AVS2 && am_private->am_pkt.isvalid)
+    {
+      am_private->am_pkt.data = nullptr;
+      return false;
+    }
     loop++;
   }
+  am_private->am_pkt.data = nullptr;
   if (hdrData.armed)
     CancelDynamicHdrData(am_private->vcodec.handle, hdrData.epoch);
   if (loop > 1)
@@ -2668,6 +2701,11 @@ bool CAMLCodec::AddData(uint8_t* pData,
 
   if (write_failed)
   {
+    if (needsReset)
+    {
+      *needsReset = true;
+      return false;
+    }
     const auto now = std::chrono::steady_clock::now();
     if (!m_wrFailActive)
     {
@@ -2705,7 +2743,7 @@ bool CAMLCodec::AddData(uint8_t* pData,
   {
     LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGVIDEO, 1000,
       "dl:{:d} fl:{:d} sz:{:d}({:d}) lv:{:.1f}% dts:{:.3f} pts:{:.3f}",
-      data_len + chunk_size,
+      static_cast<int64_t>(data_len) + chunk_size,
       free_len - chunk_size,
       static_cast<unsigned int>(iSize),
       chunk_size,
@@ -2817,7 +2855,8 @@ float CAMLCodec::GetBufferLevel(int new_chunk, int &data_len, int &free_len) con
   if (bs.free_len > 0)
   {
     if (bs.size)
-      level = (float)(100.0f / (float)bs.size * (bs.data_len + new_chunk));
+      level = 100.0f * static_cast<float>(static_cast<int64_t>(bs.data_len) + new_chunk) /
+              static_cast<float>(bs.size);
   }
   else
     level = 100.0f;
@@ -3034,9 +3073,10 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
     videoPicture.dts = DVD_NOPTS_VALUE;
     videoPicture.pts = static_cast<double>(m_cur_pts);
 
-    if (am_private && am_private->vcodec.handle >= 0)
+    if (am_private && am_private->vcodec.handle >= 0 &&
+        am_private->video_format != VFORMAT_AVS2)
     {
-      struct vdec_info vi;
+      struct vdec_info vi{};
       if (m_dll->codec_get_vdec_info(&am_private->vcodec, &vi) == 0 && vi.ratio_control)
       {
         m_hints.aspect = 65536.0 / vi.ratio_control;
@@ -3535,35 +3575,44 @@ static void AppendHdrStaticMetadata(std::ostream& stream,
   int peak = 0;
   int minimum = 0;
   const auto& mastering = hints.masteringMetadata;
-  const bool hasMastering =
-      mastering && mastering->has_primaries && mastering->has_luminance &&
-      ScaleHdrChromaticity(mastering->display_primaries[0], primaries[0]) &&
-      ScaleHdrChromaticity(mastering->display_primaries[1], primaries[1]) &&
-      ScaleHdrChromaticity(mastering->display_primaries[2], primaries[2]) &&
-      ScaleHdrChromaticity(mastering->white_point, white) &&
+  const bool avs2 = hints.codec == AV_CODEC_ID_AVS2;
+  const bool pq = hints.colorTransferCharacteristic == AVCOL_TRC_SMPTE2084;
+  const bool hasLuminance =
+      mastering && mastering->has_luminance &&
       ScaleHdrRational(mastering->max_luminance, 10000, 100000000, peak) &&
       ScaleHdrRational(mastering->min_luminance, 10000, 65535, minimum) && peak > 0 &&
       static_cast<int64_t>(mastering->min_luminance.num) * mastering->max_luminance.den <=
           static_cast<int64_t>(mastering->max_luminance.num) * mastering->min_luminance.den;
+  const bool hasMastering =
+      hasLuminance && mastering->has_primaries &&
+      ScaleHdrChromaticity(mastering->display_primaries[0], primaries[0]) &&
+      ScaleHdrChromaticity(mastering->display_primaries[1], primaries[1]) &&
+      ScaleHdrChromaticity(mastering->display_primaries[2], primaries[2]) &&
+      ScaleHdrChromaticity(mastering->white_point, white);
   const auto& light = hints.contentLightMetadata;
   const unsigned int maxCll = light && light->MaxCLL <= 65535 ? light->MaxCLL : 0;
   const unsigned int maxFall = light && light->MaxFALL <= 65535 ? light->MaxFALL : 0;
 
-  const bool hasStaticHdr = hasMastering || maxCll || maxFall;
+  const bool sendLuminance = hasMastering || (avs2 && hasLuminance);
+  const bool hasStaticHdr = sendLuminance || maxCll || maxFall;
   if (hasStaticHdr)
-    stream << "HDRStaticInfo:1;";
+  {
+    // Older vavs2 drivers interpret HDRStaticInfo as complete PQ mastering metadata.
+    const bool legacy = !avs2 || (!hints.transferInferred && pq && hasMastering);
+    stream << (legacy ? "HDRStaticInfo:1;" : "avs2_static_metadata:1;");
+  }
   if (hasMastering)
   {
     static constexpr char names[] = "RGB";
     for (unsigned int i = 0; i < 3; ++i)
       stream << 'm' << names[i] << ".x:" << primaries[i][0] << ";m" << names[i]
              << ".y:" << primaries[i][1] << ';';
-    stream << "mW.x:" << white[0] << ";mW.y:" << white[1] << ";mMaxDL:" << peak
-           << ";mMinDL:" << minimum << ';';
+    stream << "mW.x:" << white[0] << ";mW.y:" << white[1] << ';';
   }
+  if (sendLuminance)
+    stream << "mMaxDL:" << peak << ";mMinDL:" << minimum << ';';
   if (maxCll || maxFall)
     stream << "mCLLPresent:1;mMaxCLL:" << maxCll << ";mMaxFALL:" << maxFall << ';';
-  const bool pq = hints.colorTransferCharacteristic == AVCOL_TRC_SMPTE2084;
   const bool hlg = hints.colorTransferCharacteristic == AVCOL_TRC_ARIB_STD_B67;
   if (!hints.transferInferred && (hasStaticHdr || sendBaseCicp) && (pq || (sendBaseCicp && hlg)) &&
       hints.colorPrimaries == AVCOL_PRI_BT2020 &&
@@ -3572,7 +3621,29 @@ static void AppendHdrStaticMetadata(std::ostream& stream,
   {
     stream << "mTransfer:" << static_cast<int>(hints.colorTransferCharacteristic)
            << ";mPrimaries:9;mMatrix:" << static_cast<int>(hints.colorSpace) << ';';
+    if (avs2 && (hints.colorRange == AVCOL_RANGE_MPEG || hints.colorRange == AVCOL_RANGE_JPEG))
+      stream << "mFullRange:" << (hints.colorRange == AVCOL_RANGE_JPEG ? 1 : 0) << ';';
   }
+}
+
+void CAMLCodec::SetDecoderConfig()
+{
+  if (am_private->video_format == VFORMAT_AVS2)
+  {
+    // vavs2 computes inverse DAR as height * ratio / width, in units of 1/256.
+    // Values 1..4 have legacy meanings. Use square samples for unknown geometry.
+    unsigned int ratio = 0x100;
+    if (m_hints.width > 0 && m_hints.height > 0 && m_hints.aspect > 0.0)
+    {
+      const double scale = std::round(256.0 * m_hints.width / m_hints.height / m_hints.aspect);
+      if (scale >= 5.0 && scale <= 65535.0)
+        ratio = static_cast<unsigned int>(scale);
+    }
+    am_private->vcodec.am_sysinfo.ratio = ratio;
+  }
+  m_decoderConfig = GetHDRStaticMetadata();
+  am_private->vcodec.config = m_decoderConfig.empty() ? nullptr : m_decoderConfig.data();
+  am_private->vcodec.config_len = static_cast<int>(m_decoderConfig.size());
 }
 
 std::string CAMLCodec::GetHDRStaticMetadata() const
@@ -3633,6 +3704,10 @@ std::string CAMLCodec::GetHDRStaticMetadata() const
       stream << "av1_max_pic_w:" << m_hints.width;
       stream << ";av1_max_pic_h:" << m_hints.height << ';';
       AppendHdrStaticMetadata(stream, m_hints, m_manageHdr);
+      config_data = stream.str();
+      break;
+    case VFORMAT_AVS2:
+      AppendHdrStaticMetadata(stream, m_hints, true);
       config_data = stream.str();
       break;
     case VFORMAT_H264:
