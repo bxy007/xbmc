@@ -1678,6 +1678,9 @@ void CFullscreenOverlayRenderThread::RunPendingFill(
     return;
 
   std::unique_lock<CCriticalSection> exclusion(m_manager.m_guiRenderExclusion);
+  if (signature.shaderEpoch != renderSystem->GetGuiShaderEpoch() ||
+      signature.colorEpoch != renderSystem->GetGuiColorEpoch())
+    return;
 
   if (!m_contextCreated)
   {
@@ -2108,6 +2111,9 @@ bool CGUIWindowManager::FillFullscreenOverlayTarget(FullscreenOverlayFillStats& 
         anyAnimating = true;
     }
   }
+
+  signature = signature * 31 + static_cast<size_t>(renderSystem->GetGuiShaderEpoch());
+  signature = signature * 31 + static_cast<size_t>(renderSystem->GetGuiColorEpoch());
 
   const unsigned int width = gfx.GetWidth();
   const unsigned int height = gfx.GetHeight();
@@ -2628,6 +2634,7 @@ CGUIWindowManager::AsyncFullscreenOverlaySignature CGUIWindowManager::
   signature.height = gfx.GetHeight();
   auto* renderSystem = CServiceBroker::GetRenderSystem();
   signature.shaderEpoch = renderSystem ? renderSystem->GetGuiShaderEpoch() : 0;
+  signature.colorEpoch = renderSystem ? renderSystem->GetGuiColorEpoch() : 0;
 
   auto renderList = m_activeDialogs;
   stable_sort(renderList.begin(), renderList.end(), RenderOrderSortFunction);
@@ -3244,9 +3251,15 @@ bool CGUIWindowManager::Render(bool forScreenshot)
       m_tracker.CleanMarkedRegions(10);
   }
 
-  CDirtyRegionList dirtyRegions = m_tracker.GetDirtyRegions();
+  const bool osdTraceArmed = m_osdTraceArmed.load(std::memory_order_relaxed);
+  const bool fullRedrawCertain =
+      !visualizeDirtyRegions && !osdTraceArmed &&
+      (bufferAge == 0 || guiAlgorithmDirtyRegions == DIRTYREGION_SOLVER_FILL_VIEWPORT_ALWAYS);
+
+  CDirtyRegionList dirtyRegions;
+  bool dirtyRegionsCapped = false;
   float frameSnapGrowth = 0.0f;
-  if (!dirtyRegions.empty())
+  if (!fullRedrawCertain)
   {
     const CRect viewWindow =
         bufferAgeLever >= 1
@@ -3255,28 +3268,42 @@ bool CGUIWindowManager::Render(bool forScreenshot)
             : CServiceBroker::GetWinSystem()->GetGfxContext().GetViewWindow();
     constexpr float dirtyRegionPadding = 1.0f;
 
-    for (auto& region : dirtyRegions)
+    if (maxDirtyRegions > 0 && !visualizeDirtyRegions && !osdTraceArmed &&
+        guiAlgorithmDirtyRegions != DIRTYREGION_SOLVER_FILL_VIEWPORT_ON_CHANGE)
     {
-      region.x1 -= dirtyRegionPadding;
-      region.y1 -= dirtyRegionPadding;
-      region.x2 += dirtyRegionPadding;
-      region.y2 += dirtyRegionPadding;
-      region.Intersect(viewWindow);
+      dirtyRegions = m_tracker.GetDirtyRegions(static_cast<size_t>(maxDirtyRegions), viewWindow,
+                                               dirtyRegionPadding, dirtyRegionsCapped);
+    }
+    else
+    {
+      dirtyRegions = m_tracker.GetDirtyRegions();
     }
 
-    if (bufferAgeLever >= 1)
+    if (!dirtyRegionsCapped && !dirtyRegions.empty())
     {
       for (auto& region : dirtyRegions)
       {
-        if (region.IsEmpty())
-          continue;
-        frameSnapGrowth -= region.Area();
-        region.x1 = std::floor(region.x1 / BUF_AGE_SNAP_GRID) * BUF_AGE_SNAP_GRID;
-        region.y1 = std::floor(region.y1 / BUF_AGE_SNAP_GRID) * BUF_AGE_SNAP_GRID;
-        region.x2 = std::ceil(region.x2 / BUF_AGE_SNAP_GRID) * BUF_AGE_SNAP_GRID;
-        region.y2 = std::ceil(region.y2 / BUF_AGE_SNAP_GRID) * BUF_AGE_SNAP_GRID;
+        region.x1 -= dirtyRegionPadding;
+        region.y1 -= dirtyRegionPadding;
+        region.x2 += dirtyRegionPadding;
+        region.y2 += dirtyRegionPadding;
         region.Intersect(viewWindow);
-        frameSnapGrowth += region.Area();
+      }
+
+      if (bufferAgeLever >= 1)
+      {
+        for (auto& region : dirtyRegions)
+        {
+          if (region.IsEmpty())
+            continue;
+          frameSnapGrowth -= region.Area();
+          region.x1 = std::floor(region.x1 / BUF_AGE_SNAP_GRID) * BUF_AGE_SNAP_GRID;
+          region.y1 = std::floor(region.y1 / BUF_AGE_SNAP_GRID) * BUF_AGE_SNAP_GRID;
+          region.x2 = std::ceil(region.x2 / BUF_AGE_SNAP_GRID) * BUF_AGE_SNAP_GRID;
+          region.y2 = std::ceil(region.y2 / BUF_AGE_SNAP_GRID) * BUF_AGE_SNAP_GRID;
+          region.Intersect(viewWindow);
+          frameSnapGrowth += region.Area();
+        }
       }
     }
   }
@@ -3320,6 +3347,14 @@ bool CGUIWindowManager::Render(bool forScreenshot)
   }
 
   const auto renderDirtyRegions = [&]() {
+    if (dirtyRegionsCapped)
+    {
+      RenderPass();
+      frameRects = static_cast<uint32_t>(maxDirtyRegions + 1);
+      frameCapped = true;
+      renderedViaRegions = false;
+      return true;
+    }
     bool rendered = false;
     CDirtyRegionList damageRegions;
     damageRegions.reserve(dirtyRegions.size());

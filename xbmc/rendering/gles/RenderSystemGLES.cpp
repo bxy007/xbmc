@@ -11,7 +11,9 @@
 #include "ServiceBroker.h"
 #include "URL.h"
 #include "guilib/DirtyRegion.h"
+#include "guilib/GUIComponent.h"
 #include "guilib/GUITextureGLES.h"
+#include "guilib/GUIWindowManager.h"
 #include "platform/MessagePrinter.h"
 #include "rendering/GLExtensions.h"
 #include "rendering/MatrixGL.h"
@@ -47,8 +49,11 @@ thread_local GLint tlsSavedGuiRenderTargetFramebuffer{0};
 thread_local bool tlsGuiRenderTargetActive{false};
 thread_local bool tlsGuiRenderTargetFillBypass{false};
 thread_local bool tlsWorkerShaderScope{false};
-thread_local unsigned int tlsWorkerShaderEpoch{0};
+thread_local uint64_t tlsWorkerShaderState{0};
 thread_local ShaderMethodGLES tlsMethod{ShaderMethodGLES::SM_DEFAULT};
+
+static_assert(static_cast<unsigned int>(GuiHdr::HDR_PQ) <= 0x3u,
+              "GuiHdr exceeds 2-bit packed shader state field");
 
 constexpr GLenum GUI_TIME_ELAPSED_EXT = 0x88BF;
 constexpr GLenum GUI_QUERY_RESULT_EXT = 0x8866;
@@ -237,8 +242,10 @@ void CRenderSystemGLES::SetThreadGuiShaderScope(bool worker)
 
 void CRenderSystemGLES::ReleaseThreadGuiShaders()
 {
-  ReleaseShaders();
-  tlsWorkerShaderEpoch = 0;
+  ReleaseShaders(activeShaderArray());
+  CGLESShader::ReleaseThreadGuiResources();
+  KODI::GLES::InvalidateCachedDitherState();
+  tlsWorkerShaderState = 0;
 
   auto& api = GetGuiRenderTimerApi();
   for (size_t i = 0; i < GUI_RENDER_TIMER_SLOTS; ++i)
@@ -255,7 +262,62 @@ void CRenderSystemGLES::ReleaseThreadGuiShaders()
 
 unsigned int CRenderSystemGLES::GetGuiShaderEpoch() const
 {
-  return m_guiShaderEpoch.load(std::memory_order_relaxed);
+  return UnpackGuiShaderEpoch(m_guiShaderState.load(std::memory_order_acquire));
+}
+
+unsigned int CRenderSystemGLES::GetGuiColorEpoch() const
+{
+  return m_guiColorEpoch.load(std::memory_order_acquire);
+}
+
+CRenderSystemGLES::GuiShaderConfig CRenderSystemGLES::BuildCurrentGuiShaderConfig(
+    const CGLESShader::FrameGuiValues& frameValues) const
+{
+  GuiShaderConfig config;
+  if (auto* winSystem = CServiceBroker::GetWinSystem())
+    config.limitedColorRange = winSystem->UseLimitedColor();
+  config.guiHdr = frameValues.guiHdr;
+#if defined(HAS_LIBAMCODEC)
+  config.guiSdrSaturationActive =
+      (config.guiHdr == GuiHdr::SDR) && (std::abs(frameValues.sdrSaturation - 1.0f) > 0.0001f);
+#else
+  config.guiSdrSaturationActive = false;
+#endif
+  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+  const auto advancedSettings =
+      settingsComponent ? settingsComponent->GetAdvancedSettings() : nullptr;
+  config.srgbCompositeEnabled = advancedSettings && advancedSettings->m_guiSrgbHdrComposite;
+  config.fboShadersEnabled =
+      advancedSettings &&
+      (advancedSettings->m_videoAsyncFullscreenOSD || advancedSettings->m_guiSkinHdrFbo);
+  return config;
+}
+
+void CRenderSystemGLES::SyncWorkerShaders()
+{
+  if (!tlsWorkerShaderScope)
+    return;
+
+  const uint64_t state = m_guiShaderState.load(std::memory_order_acquire);
+  if (tlsWorkerShaderState != state)
+  {
+    const GuiShaderConfig config = UnpackGuiShaderConfig(state);
+    ReleaseShaders(m_pShaderWorker);
+    InitialiseShaders(config, m_pShaderWorker);
+    tlsWorkerShaderState = state;
+  }
+}
+
+CRenderSystemGLES::GuiShaderConfig CRenderSystemGLES::ActiveGuiShaderConfig() const
+{
+  if (tlsWorkerShaderScope)
+  {
+    const uint64_t state =
+        tlsWorkerShaderState != 0 ? tlsWorkerShaderState
+                                  : m_guiShaderState.load(std::memory_order_acquire);
+    return UnpackGuiShaderConfig(state);
+  }
+  return m_guiShaderConfig;
 }
 
 bool CRenderSystemGLES::InitRenderSystem()
@@ -373,6 +435,9 @@ bool CRenderSystemGLES::ResetRenderSystem(int width, int height)
   glBlendFunc(GL_SRC_ALPHA, GL_ONE);
   glEnable(GL_BLEND); // Turn Blending On
 
+  CGLESShader::InvalidateThreadUniformBufferCache();
+  KODI::GLES::InvalidateCachedDitherState();
+
   return true;
 }
 
@@ -387,9 +452,12 @@ bool CRenderSystemGLES::DestroyRenderSystem()
   glFinish();
   PresentRenderImpl(true);
 
-  ReleaseShaders();
+  ReleaseShaders(m_pShader);
+  CGLESShader::ReleaseThreadGuiResources();
+  KODI::GLES::InvalidateCachedDitherState();
   for (auto& workerSlot : m_pShaderWorker)
     workerSlot.reset();
+  m_hasLastFrameGuiValues = false;
   m_bRenderCreated = false;
 
   return true;
@@ -400,21 +468,43 @@ bool CRenderSystemGLES::BeginRender()
   if (!m_bRenderCreated)
     return false;
 
-  const bool useLimited = CServiceBroker::GetWinSystem()->UseLimitedColor();
-  const GuiHdr useGuiHdr = CServiceBroker::GetWinSystem()->GetGfxContext().GetGuiHdr();
+  CGLESShader::InvalidateThreadUniformBufferCache();
+  KODI::GLES::InvalidateCachedDitherState();
 
-  if (m_limitedColorRange != useLimited || m_guiHdr != useGuiHdr)
+  const CGLESShader::FrameGuiValues frameValues = CGLESShader::RefreshFrameGuiValues();
+  const GuiShaderConfig config = BuildCurrentGuiShaderConfig(frameValues);
+  const bool shaderConfigChanged = (config != m_guiShaderConfig);
+
+  if (shaderConfigChanged)
   {
-    ReleaseShaders();
+    ReleaseShaders(m_pShader);
 
-    m_limitedColorRange = useLimited;
-    m_guiHdr = useGuiHdr;
+    m_guiShaderConfig = config;
+    m_limitedColorRange = config.limitedColorRange;
+    m_guiHdr = config.guiHdr;
+    m_srgbCompositeEnabled = config.srgbCompositeEnabled;
 
-    InitialiseShaders();
-    m_guiShaderEpoch.fetch_add(1, std::memory_order_relaxed);
+    InitialiseShaders(config, m_pShader);
+
+    unsigned int nextShaderEpoch = GetGuiShaderEpoch() + 1;
+    if (nextShaderEpoch == 0)
+      nextShaderEpoch = 1;
+    m_guiShaderState.store(PackGuiShaderState(nextShaderEpoch, config), std::memory_order_release);
   }
 
-  CGLESShader::RefreshFrameGuiValues();
+  const bool colorValuesChanged = !m_hasLastFrameGuiValues || (frameValues != m_lastFrameGuiValues);
+  if (shaderConfigChanged || colorValuesChanged)
+  {
+    const bool hadPrevious = m_hasLastFrameGuiValues;
+    m_lastFrameGuiValues = frameValues;
+    m_hasLastFrameGuiValues = true;
+    m_guiColorEpoch.fetch_add(1, std::memory_order_release);
+    if (hadPrevious)
+    {
+      if (auto* gui = CServiceBroker::GetGUI())
+        gui->GetWindowManager().MarkDirty();
+    }
+  }
 
   return true;
 }
@@ -528,7 +618,8 @@ bool CRenderSystemGLES::BeginGuiRenderTargetPersistent(CGUIRenderTargetFBO& targ
 
 bool CRenderSystemGLES::SupportsGuiRenderTargetConvert() const
 {
-  return m_srgbCompositeEnabled && m_guiHdr != GuiHdr::SDR &&
+  const GuiShaderConfig activeConfig = ActiveGuiShaderConfig();
+  return activeConfig.srgbCompositeEnabled && activeConfig.guiHdr != GuiHdr::SDR &&
          shader(ShaderMethodGLES::SM_TEXTURE_RAW_CONVERT) != nullptr;
 }
 
@@ -538,16 +629,9 @@ bool CRenderSystemGLES::BindGuiRenderTarget(CGUIRenderTargetFBO& target)
   if (!m_bRenderCreated || !glesTarget || tlsGuiRenderTargetActive)
     return false;
 
-  if (tlsWorkerShaderScope)
-  {
-    const unsigned int epoch = m_guiShaderEpoch.load(std::memory_order_relaxed);
-    if (tlsWorkerShaderEpoch != epoch)
-    {
-      ReleaseShaders();
-      InitialiseShaders();
-      tlsWorkerShaderEpoch = epoch;
-    }
-  }
+  CGLESShader::InvalidateThreadUniformBufferCache();
+  KODI::GLES::InvalidateCachedDitherState();
+  SyncWorkerShaders();
 
   glGetIntegerv(GL_FRAMEBUFFER_BINDING, &tlsSavedGuiRenderTargetFramebuffer);
   glGetIntegerv(GL_VIEWPORT, tlsSavedGuiRenderTargetViewport);
@@ -562,7 +646,9 @@ bool CRenderSystemGLES::BindGuiRenderTarget(CGUIRenderTargetFBO& target)
   m_viewPort[2] = glesTarget->GetWidth();
   m_viewPort[3] = glesTarget->GetHeight();
   tlsGuiRenderTargetActive = true;
-  tlsGuiRenderTargetFillBypass = m_srgbCompositeEnabled && m_guiHdr != GuiHdr::SDR &&
+  const GuiShaderConfig activeConfig = ActiveGuiShaderConfig();
+  tlsGuiRenderTargetFillBypass = activeConfig.srgbCompositeEnabled &&
+                                 activeConfig.guiHdr != GuiHdr::SDR &&
                                  shader(ShaderMethodGLES::SM_TEXTURE_RAW_CONVERT) != nullptr;
 
   return true;
@@ -625,7 +711,9 @@ bool CRenderSystemGLES::RenderGuiRenderTarget(const CGUIRenderTargetFBO& target,
   GLfloat ver[4][3] = {};
   GLfloat tex[4][2] = {};
 
-  const bool convertOnComposite = m_srgbCompositeEnabled && m_guiHdr != GuiHdr::SDR &&
+  const GuiShaderConfig activeConfig = ActiveGuiShaderConfig();
+  const bool convertOnComposite = activeConfig.srgbCompositeEnabled &&
+                                  activeConfig.guiHdr != GuiHdr::SDR &&
                                   shader(ShaderMethodGLES::SM_TEXTURE_RAW_CONVERT) != nullptr;
   const ShaderMethodGLES method = convertOnComposite ? ShaderMethodGLES::SM_TEXTURE_RAW_CONVERT
                                                      : ShaderMethodGLES::SM_TEXTURE_RAW;
@@ -812,6 +900,8 @@ void CRenderSystemGLES::EstablishGuiRenderBaseline(unsigned int width, unsigned 
   m_viewPort[1] = 0;
   m_viewPort[2] = width;
   m_viewPort[3] = height;
+  CGLESShader::InvalidateThreadUniformBufferCache();
+  KODI::GLES::InvalidateCachedDitherState();
 }
 
 void CRenderSystemGLES::InvalidateColorBuffer()
@@ -966,6 +1056,8 @@ void CRenderSystemGLES::ApplyStateBlock()
   glEnable(GL_BLEND);
   glEnable(GL_SCISSOR_TEST);
   glClear(GL_DEPTH_BUFFER_BIT);
+  CGLESShader::InvalidateThreadUniformBufferCache();
+  KODI::GLES::InvalidateCachedDitherState();
 }
 
 void CRenderSystemGLES::SetCameraPosition(const CPoint &camera, int screenWidth, int screenHeight, float stereoFactor)
@@ -1090,11 +1182,27 @@ void CRenderSystemGLES::SetDepthCulling(DEPTH_CULLING culling)
 
 void CRenderSystemGLES::InitialiseShaders()
 {
+  const CGLESShader::FrameGuiValues frameValues = CGLESShader::RefreshFrameGuiValues();
+  const GuiShaderConfig config = BuildCurrentGuiShaderConfig(frameValues);
+  m_guiShaderConfig = config;
+  m_limitedColorRange = config.limitedColorRange;
+  m_guiHdr = config.guiHdr;
+  m_srgbCompositeEnabled = config.srgbCompositeEnabled;
+  m_lastFrameGuiValues = frameValues;
+  m_hasLastFrameGuiValues = true;
+
+  InitialiseShaders(config, activeShaderArray());
+  m_guiShaderState.store(PackGuiShaderState(GetGuiShaderEpoch(), config),
+                         std::memory_order_release);
+}
+
+void CRenderSystemGLES::InitialiseShaders(const GuiShaderConfig& config,
+                                          ShaderSlotArray& targetSlots)
+{
   std::string defines;
   std::string definesHdrPgsPqOutput;
   std::string definesHdrPgsSdrOutput;
-  m_limitedColorRange = CServiceBroker::GetWinSystem()->UseLimitedColor();
-  if (m_limitedColorRange)
+  if (config.limitedColorRange)
   {
     defines += "#define KODI_LIMITED_RANGE 1\n";
     definesHdrPgsPqOutput += "#define KODI_LIMITED_RANGE 1\n";
@@ -1106,261 +1214,106 @@ void CRenderSystemGLES::InitialiseShaders()
   definesHdrPgsSdrOutput += "#define KODI_HDR_PGS_SDR_OUTPUT 1\n";
   definesHdrPgsSdrOutput += "#define KODI_PREMULTIPLIED_ALPHA 1\n";
 
-  m_guiHdr = CServiceBroker::GetWinSystem()->GetGfxContext().GetGuiHdr();
-  if (m_guiHdr == GuiHdr::HDR_PQ)
+  if (config.guiHdr == GuiHdr::HDR_PQ)
     defines += "#define KODI_TRANSFER_PQ 1\n";
-  else if (m_guiHdr == GuiHdr::HDR)
+  else if (config.guiHdr == GuiHdr::HDR)
     defines += "#define KODI_TRANSFER_HDR 1\n";
 #if defined(HAS_LIBAMCODEC)
-  else
+  else if (config.guiSdrSaturationActive)
     defines += "#define KODI_GUI_SDR_SATURATION 1\n";
 #endif
 
   std::string definesPma = defines + "#define KODI_PREMULTIPLIED_ALPHA 1\n";
   std::string definesSdrImageSubs = definesPma + "#define KODI_SDR_IMAGE_SUBS 1\n";
 
-  shaderSlot(ShaderMethodGLES::SM_DEFAULT) =
-      std::make_unique<CGLESShader>("gles_shader.vert", "gles_shader_default.frag", defines);
-  if (!shaderSlot(ShaderMethodGLES::SM_DEFAULT)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_DEFAULT)->Free();
-    shaderSlot(ShaderMethodGLES::SM_DEFAULT).reset();
-    CLog::Log(LOGERROR, "GUI Shader gles_shader_default.frag - compile and link failed");
-  }
+  auto compileSlot = [&](ShaderMethodGLES method, const char* vshader, const char* fshader,
+                         const std::string& prefix, const char* errorMsg) {
+    auto& slot = targetSlots[static_cast<size_t>(method)];
+    slot = vshader ? std::make_unique<CGLESShader>(vshader, fshader, prefix)
+                   : std::make_unique<CGLESShader>(fshader, prefix);
+    if (!slot->CompileAndLink())
+    {
+      slot->Free();
+      slot.reset();
+      CLog::Log(LOGERROR, "{}", errorMsg);
+    }
+  };
 
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE) =
-      std::make_unique<CGLESShader>("gles_shader_texture.frag", defines);
-  if (!shaderSlot(ShaderMethodGLES::SM_TEXTURE)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE)->Free();
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE).reset();
-    CLog::Log(LOGERROR, "GUI Shader gles_shader_texture.frag - compile and link failed");
-  }
-
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_111R) =
-      std::make_unique<CGLESShader>("gles_shader_texture_111r.frag", defines);
-  if (!shaderSlot(ShaderMethodGLES::SM_TEXTURE_111R)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_111R)->Free();
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_111R).reset();
-    CLog::Log(LOGERROR, "GUI Shader gles_shader_texture_111r.frag - compile and link failed");
-  }
-
-  shaderSlot(ShaderMethodGLES::SM_MULTI) =
-      std::make_unique<CGLESShader>("gles_shader_multi.frag", defines);
-  if (!shaderSlot(ShaderMethodGLES::SM_MULTI)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_MULTI)->Free();
-    shaderSlot(ShaderMethodGLES::SM_MULTI).reset();
-    CLog::Log(LOGERROR, "GUI Shader gles_shader_multi.frag - compile and link failed");
-  }
-
-  shaderSlot(ShaderMethodGLES::SM_MULTI_RGBA_111R) =
-      std::make_unique<CGLESShader>("gles_shader_multi_rgba_111r.frag", defines);
-  if (!shaderSlot(ShaderMethodGLES::SM_MULTI_RGBA_111R)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_MULTI_RGBA_111R)->Free();
-    shaderSlot(ShaderMethodGLES::SM_MULTI_RGBA_111R).reset();
-    CLog::Log(LOGERROR, "GUI Shader gles_shader_multi_rgba_111r.frag - compile and link failed");
-  }
-
-  shaderSlot(ShaderMethodGLES::SM_FONTS) =
-      std::make_unique<CGLESShader>("gles_shader_simple.vert", "gles_shader_fonts.frag", defines);
-  if (!shaderSlot(ShaderMethodGLES::SM_FONTS)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_FONTS)->Free();
-    shaderSlot(ShaderMethodGLES::SM_FONTS).reset();
-    CLog::Log(LOGERROR, "GUI Shader gles_shader_fonts.frag - compile and link failed");
-  }
-
-  shaderSlot(ShaderMethodGLES::SM_FONTS_SHADER_CLIP) =
-      std::make_unique<CGLESShader>("gles_shader_clip.vert", "gles_shader_fonts.frag", defines);
-  if (!shaderSlot(ShaderMethodGLES::SM_FONTS_SHADER_CLIP)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_FONTS_SHADER_CLIP)->Free();
-    shaderSlot(ShaderMethodGLES::SM_FONTS_SHADER_CLIP).reset();
-    CLog::Log(LOGERROR, "GUI Shader gles_shader_clip.vert + gles_shader_fonts.frag - compile "
-                        "and link failed");
-  }
-
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND) =
-      std::make_unique<CGLESShader>("gles_shader_texture_noblend.frag", defines);
-  if (!shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND)->Free();
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND).reset();
-    CLog::Log(LOGERROR, "GUI Shader gles_shader_texture_noblend.frag - compile and link failed");
-  }
-
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA) =
-      std::make_unique<CGLESShader>("gles_shader_texture_noblend.frag", definesPma);
-  if (!shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA)->Free();
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA).reset();
-    CLog::Log(LOGERROR,
+  compileSlot(ShaderMethodGLES::SM_DEFAULT, "gles_shader.vert", "gles_shader_default.frag",
+              defines, "GUI Shader gles_shader_default.frag - compile and link failed");
+  compileSlot(ShaderMethodGLES::SM_TEXTURE, nullptr, "gles_shader_texture.frag", defines,
+              "GUI Shader gles_shader_texture.frag - compile and link failed");
+  compileSlot(ShaderMethodGLES::SM_TEXTURE_111R, nullptr, "gles_shader_texture_111r.frag", defines,
+              "GUI Shader gles_shader_texture_111r.frag - compile and link failed");
+  compileSlot(ShaderMethodGLES::SM_MULTI, nullptr, "gles_shader_multi.frag", defines,
+              "GUI Shader gles_shader_multi.frag - compile and link failed");
+  compileSlot(ShaderMethodGLES::SM_MULTI_RGBA_111R, nullptr, "gles_shader_multi_rgba_111r.frag",
+              defines, "GUI Shader gles_shader_multi_rgba_111r.frag - compile and link failed");
+  compileSlot(ShaderMethodGLES::SM_FONTS, "gles_shader_simple.vert", "gles_shader_fonts.frag",
+              defines, "GUI Shader gles_shader_fonts.frag - compile and link failed");
+  compileSlot(ShaderMethodGLES::SM_FONTS_SHADER_CLIP, "gles_shader_clip.vert",
+              "gles_shader_fonts.frag", defines,
+              "GUI Shader gles_shader_clip.vert + gles_shader_fonts.frag - compile and link failed");
+  compileSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND, nullptr, "gles_shader_texture_noblend.frag",
+              defines, "GUI Shader gles_shader_texture_noblend.frag - compile and link failed");
+  compileSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA, nullptr, "gles_shader_texture_noblend.frag",
+              definesPma,
               "GUI Shader gles_shader_texture_noblend.frag (premultiplied alpha) - compile and link failed");
-  }
-
   // Same shader, but compiled for HDR-authored PQ overlays targeting PQ GUI output.
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_HDR_PGS_PQ_OUTPUT) =
-      std::make_unique<CGLESShader>("gles_shader_texture_noblend.frag", definesHdrPgsPqOutput);
-  if (!shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_HDR_PGS_PQ_OUTPUT)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_HDR_PGS_PQ_OUTPUT)->Free();
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_HDR_PGS_PQ_OUTPUT).reset();
-    CLog::Log(LOGERROR,
+  compileSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_HDR_PGS_PQ_OUTPUT, nullptr,
+              "gles_shader_texture_noblend.frag", definesHdrPgsPqOutput,
               "GUI Shader gles_shader_texture_noblend.frag (HDR PGS PQ output) - compile and link failed");
-  }
-
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_HDR_PGS_SDR_OUTPUT) =
-      std::make_unique<CGLESShader>("gles_shader_texture_noblend.frag", definesHdrPgsSdrOutput);
-  if (!shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_HDR_PGS_SDR_OUTPUT)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_HDR_PGS_SDR_OUTPUT)->Free();
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_HDR_PGS_SDR_OUTPUT).reset();
-    CLog::Log(LOGERROR,
+  compileSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_HDR_PGS_SDR_OUTPUT, nullptr,
+              "gles_shader_texture_noblend.frag", definesHdrPgsSdrOutput,
               "GUI Shader gles_shader_texture_noblend.frag (HDR PGS SDR output) - compile and link failed");
-  }
-
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA_SDR_IMAGE_SUBS) =
-      std::make_unique<CGLESShader>("gles_shader_texture_noblend.frag", definesSdrImageSubs);
-  if (!shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA_SDR_IMAGE_SUBS)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA_SDR_IMAGE_SUBS)->Free();
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA_SDR_IMAGE_SUBS).reset();
-    CLog::Log(LOGERROR,
+  compileSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA_SDR_IMAGE_SUBS, nullptr,
+              "gles_shader_texture_noblend.frag", definesSdrImageSubs,
               "GUI Shader gles_shader_texture_noblend.frag (SDR-authored image subs) - compile and link failed");
-  }
-
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_RAW) = std::make_unique<CGLESShader>(
-      "gles_shader_texture_noblend.frag", std::string("#define KODI_RAW_PASSTHROUGH 1\n"));
-  if (!shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_RAW)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_RAW)->Free();
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_RAW).reset();
-    CLog::Log(LOGERROR,
+  compileSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_RAW, nullptr, "gles_shader_texture_noblend.frag",
+              std::string("#define KODI_RAW_PASSTHROUGH 1\n"),
               "GUI Shader gles_shader_texture_noblend.frag (raw passthrough) - compile and link failed");
-  }
-
-  shaderSlot(ShaderMethodGLES::SM_MULTI_BLENDCOLOR) =
-      std::make_unique<CGLESShader>("gles_shader_multi_blendcolor.frag", defines);
-  if (!shaderSlot(ShaderMethodGLES::SM_MULTI_BLENDCOLOR)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_MULTI_BLENDCOLOR)->Free();
-    shaderSlot(ShaderMethodGLES::SM_MULTI_BLENDCOLOR).reset();
-    CLog::Log(LOGERROR, "GUI Shader gles_shader_multi_blendcolor.frag - compile and link failed");
-  }
-
-  shaderSlot(ShaderMethodGLES::SM_MULTI_RGBA_111R_BLENDCOLOR) =
-      std::make_unique<CGLESShader>("gles_shader_multi_rgba_111r_blendcolor.frag", defines);
-  if (!shaderSlot(ShaderMethodGLES::SM_MULTI_RGBA_111R_BLENDCOLOR)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_MULTI_RGBA_111R_BLENDCOLOR)->Free();
-    shaderSlot(ShaderMethodGLES::SM_MULTI_RGBA_111R_BLENDCOLOR).reset();
-    CLog::Log(LOGERROR,
+  compileSlot(ShaderMethodGLES::SM_MULTI_BLENDCOLOR, nullptr, "gles_shader_multi_blendcolor.frag",
+              defines, "GUI Shader gles_shader_multi_blendcolor.frag - compile and link failed");
+  compileSlot(ShaderMethodGLES::SM_MULTI_RGBA_111R_BLENDCOLOR, nullptr,
+              "gles_shader_multi_rgba_111r_blendcolor.frag", defines,
               "GUI Shader gles_shader_multi_rgba_111r_blendcolor.frag - compile and link failed");
-  }
-
-  shaderSlot(ShaderMethodGLES::SM_MULTI_111R_111R_BLENDCOLOR) =
-      std::make_unique<CGLESShader>("gles_shader_multi_111r_111r_blendcolor.frag", defines);
-  if (!shaderSlot(ShaderMethodGLES::SM_MULTI_111R_111R_BLENDCOLOR)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_MULTI_111R_111R_BLENDCOLOR)->Free();
-    shaderSlot(ShaderMethodGLES::SM_MULTI_111R_111R_BLENDCOLOR).reset();
-    CLog::Log(LOGERROR,
+  compileSlot(ShaderMethodGLES::SM_MULTI_111R_111R_BLENDCOLOR, nullptr,
+              "gles_shader_multi_111r_111r_blendcolor.frag", defines,
               "GUI Shader gles_shader_multi_111r_111r_blendcolor.frag - compile and link failed");
-  }
-
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA) =
-      std::make_unique<CGLESShader>("gles_shader_rgba.frag", defines);
-  if (!shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA)->Free();
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA).reset();
-    CLog::Log(LOGERROR, "GUI Shader gles_shader_rgba.frag - compile and link failed");
-  }
-
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BLENDCOLOR) =
-      std::make_unique<CGLESShader>("gles_shader_rgba_blendcolor.frag", defines);
-  if (!shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BLENDCOLOR)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BLENDCOLOR)->Free();
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BLENDCOLOR).reset();
-    CLog::Log(LOGERROR, "GUI Shader gles_shader_rgba_blendcolor.frag - compile and link failed");
-  }
-
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BOB) =
-      std::make_unique<CGLESShader>("gles_shader_rgba_bob.frag", defines);
-  if (!shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BOB)->CompileAndLink())
-  {
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BOB)->Free();
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BOB).reset();
-    CLog::Log(LOGERROR, "GUI Shader gles_shader_rgba_bob.frag - compile and link failed");
-  }
+  compileSlot(ShaderMethodGLES::SM_TEXTURE_RGBA, nullptr, "gles_shader_rgba.frag", defines,
+              "GUI Shader gles_shader_rgba.frag - compile and link failed");
+  compileSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BLENDCOLOR, nullptr,
+              "gles_shader_rgba_blendcolor.frag", defines,
+              "GUI Shader gles_shader_rgba_blendcolor.frag - compile and link failed");
+  compileSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BOB, nullptr, "gles_shader_rgba_bob.frag", defines,
+              "GUI Shader gles_shader_rgba_bob.frag - compile and link failed");
 
   if (IsExtSupported("GL_OES_EGL_image_external"))
   {
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_OES) =
-        std::make_unique<CGLESShader>("gles_shader_rgba_oes.frag", defines);
-    if (!shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_OES)->CompileAndLink())
-    {
-      shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_OES)->Free();
-      shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_OES).reset();
-      CLog::Log(LOGERROR, "GUI Shader gles_shader_rgba_oes.frag - compile and link failed");
-    }
-
-
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BOB_OES) =
-        std::make_unique<CGLESShader>("gles_shader_rgba_bob_oes.frag", defines);
-    if (!shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BOB_OES)->CompileAndLink())
-    {
-      shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BOB_OES)->Free();
-      shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BOB_OES).reset();
-      CLog::Log(LOGERROR, "GUI Shader gles_shader_rgba_bob_oes.frag - compile and link failed");
-    }
+    compileSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_OES, nullptr, "gles_shader_rgba_oes.frag",
+                defines, "GUI Shader gles_shader_rgba_oes.frag - compile and link failed");
+    compileSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BOB_OES, nullptr, "gles_shader_rgba_bob_oes.frag",
+                defines, "GUI Shader gles_shader_rgba_bob_oes.frag - compile and link failed");
   }
 
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOALPHA) =
-      std::make_unique<CGLESShader>("gles_shader_texture_noalpha.frag", defines);
-  if (!shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOALPHA)->CompileAndLink())
+  compileSlot(ShaderMethodGLES::SM_TEXTURE_NOALPHA, nullptr, "gles_shader_texture_noalpha.frag",
+              defines, "GUI Shader gles_shader_texture_noalpha.frag - compile and link failed");
+
+  if (config.fboShadersEnabled &&
+      !targetSlots[static_cast<size_t>(ShaderMethodGLES::SM_TEXTURE_RAW)])
   {
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOALPHA)->Free();
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOALPHA).reset();
-    CLog::Log(LOGERROR, "GUI Shader gles_shader_texture_noalpha.frag - compile and link failed");
+    compileSlot(ShaderMethodGLES::SM_TEXTURE_RAW, nullptr, "gles_shader_texture.frag",
+                std::string(),
+                "GUI Shader gles_shader_texture.frag (raw passthrough) - compile and link failed");
   }
 
-  const auto advancedSettings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
-  if (advancedSettings &&
-      (advancedSettings->m_videoAsyncFullscreenOSD || advancedSettings->m_guiSkinHdrFbo) &&
-      !shaderSlot(ShaderMethodGLES::SM_TEXTURE_RAW))
+  if (config.fboShadersEnabled && config.srgbCompositeEnabled && config.guiHdr != GuiHdr::SDR &&
+      !targetSlots[static_cast<size_t>(ShaderMethodGLES::SM_TEXTURE_RAW_CONVERT)])
   {
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_RAW) =
-        std::make_unique<CGLESShader>("gles_shader_texture.frag", std::string());
-    if (!shaderSlot(ShaderMethodGLES::SM_TEXTURE_RAW)->CompileAndLink())
-    {
-      shaderSlot(ShaderMethodGLES::SM_TEXTURE_RAW)->Free();
-      shaderSlot(ShaderMethodGLES::SM_TEXTURE_RAW).reset();
-      logM(LOGERROR, "GUI Shader gles_shader_texture.frag (raw passthrough) - compile and link failed");
-    }
-  }
-
-  m_srgbCompositeEnabled = advancedSettings && advancedSettings->m_guiSrgbHdrComposite;
-  if (advancedSettings &&
-      (advancedSettings->m_videoAsyncFullscreenOSD || advancedSettings->m_guiSkinHdrFbo) &&
-      m_srgbCompositeEnabled && m_guiHdr != GuiHdr::SDR &&
-      !shaderSlot(ShaderMethodGLES::SM_TEXTURE_RAW_CONVERT))
-  {
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_RAW_CONVERT) = std::make_unique<CGLESShader>(
-        "gles_shader_texture.frag", defines + "#define KODI_COMPOSITE_CONVERT 1\n");
-    if (!shaderSlot(ShaderMethodGLES::SM_TEXTURE_RAW_CONVERT)->CompileAndLink())
-    {
-      shaderSlot(ShaderMethodGLES::SM_TEXTURE_RAW_CONVERT)->Free();
-      shaderSlot(ShaderMethodGLES::SM_TEXTURE_RAW_CONVERT).reset();
-      logM(LOGERROR,
-           "GUI Shader gles_shader_texture.frag (composite convert) - compile and link failed, "
-           "falling back to per-primitive transfer");
-    }
+    compileSlot(ShaderMethodGLES::SM_TEXTURE_RAW_CONVERT, nullptr, "gles_shader_texture.frag",
+                defines + "#define KODI_COMPOSITE_CONVERT 1\n",
+                "GUI Shader gles_shader_texture.frag (composite convert) - compile and link failed, "
+                "falling back to per-primitive transfer");
   }
 }
 
@@ -1370,145 +1323,57 @@ void CRenderSystemGLES::WarmAllGuiHdrModeShaderCaches()
     return;
 
   const auto warmStart = std::chrono::steady_clock::now();
-  auto& gfxContext = CServiceBroker::GetWinSystem()->GetGfxContext();
-  const GuiHdr originalMode = m_guiHdr;
-  int warmedModes = 0;
+  const GuiShaderConfig base = m_guiShaderConfig;
+  const GuiShaderConfig candidates[] = {
+      {base.limitedColorRange, GuiHdr::SDR, false, base.srgbCompositeEnabled,
+       base.fboShadersEnabled},
+#if defined(HAS_LIBAMCODEC)
+      {base.limitedColorRange, GuiHdr::SDR, true, base.srgbCompositeEnabled,
+       base.fboShadersEnabled},
+#endif
+      {base.limitedColorRange, GuiHdr::HDR, false, base.srgbCompositeEnabled,
+       base.fboShadersEnabled},
+      {base.limitedColorRange, GuiHdr::HDR_PQ, false, base.srgbCompositeEnabled,
+       base.fboShadersEnabled},
+  };
 
-  for (GuiHdr mode : {GuiHdr::SDR, GuiHdr::HDR, GuiHdr::HDR_PQ})
+  int warmedModes = 0;
+  for (const GuiShaderConfig& candidate : candidates)
   {
-    if (mode == originalMode)
+    if (candidate == base)
       continue;
 
-    gfxContext.SetGuiHdr(mode);
-    ReleaseShaders();
-    m_guiHdr = mode;
-    InitialiseShaders();
+    ShaderSlotArray scratchSlots;
+    InitialiseShaders(candidate, scratchSlots);
+    ReleaseShaders(scratchSlots);
     ++warmedModes;
   }
-
-  gfxContext.SetGuiHdr(originalMode);
-  ReleaseShaders();
-  m_guiHdr = originalMode;
-  InitialiseShaders();
 
   const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now() - warmStart).count();
   logM(LOGINFO,
-       "Warmed shader binary cache for {} other GuiHdr mode(s) in {} ms (boot one-time cost; runtime mode-change now hits binary cache)",
+       "Warmed shader binary cache for {} other GuiHdr/saturation variant(s) in {} ms (boot one-time cost; runtime mode-change now hits binary cache)",
        warmedModes, elapsedMs);
 }
 
 void CRenderSystemGLES::ReleaseShaders()
 {
-  if (shaderSlot(ShaderMethodGLES::SM_DEFAULT))
-    shaderSlot(ShaderMethodGLES::SM_DEFAULT)->Free();
-  shaderSlot(ShaderMethodGLES::SM_DEFAULT).reset();
+  ReleaseShaders(activeShaderArray());
+}
 
-  if (shaderSlot(ShaderMethodGLES::SM_TEXTURE))
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE)->Free();
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_TEXTURE_111R))
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_111R)->Free();
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_111R).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_MULTI))
-    shaderSlot(ShaderMethodGLES::SM_MULTI)->Free();
-  shaderSlot(ShaderMethodGLES::SM_MULTI).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_MULTI_RGBA_111R))
-    shaderSlot(ShaderMethodGLES::SM_MULTI_RGBA_111R)->Free();
-  shaderSlot(ShaderMethodGLES::SM_MULTI_RGBA_111R).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_FONTS))
-    shaderSlot(ShaderMethodGLES::SM_FONTS)->Free();
-  shaderSlot(ShaderMethodGLES::SM_FONTS).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_FONTS_SHADER_CLIP))
-    shaderSlot(ShaderMethodGLES::SM_FONTS_SHADER_CLIP)->Free();
-  shaderSlot(ShaderMethodGLES::SM_FONTS_SHADER_CLIP).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND))
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND)->Free();
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA))
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA)->Free();
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_HDR_PGS_PQ_OUTPUT))
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_HDR_PGS_PQ_OUTPUT)->Free();
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_HDR_PGS_PQ_OUTPUT).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_HDR_PGS_SDR_OUTPUT))
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_HDR_PGS_SDR_OUTPUT)->Free();
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_HDR_PGS_SDR_OUTPUT).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA_SDR_IMAGE_SUBS))
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA_SDR_IMAGE_SUBS)->Free();
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA_SDR_IMAGE_SUBS).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_RAW))
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_RAW)->Free();
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOBLEND_RAW).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_MULTI_BLENDCOLOR))
-    shaderSlot(ShaderMethodGLES::SM_MULTI_BLENDCOLOR)->Free();
-  shaderSlot(ShaderMethodGLES::SM_MULTI_BLENDCOLOR).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_MULTI_RGBA_111R_BLENDCOLOR))
-    shaderSlot(ShaderMethodGLES::SM_MULTI_RGBA_111R_BLENDCOLOR)->Free();
-  shaderSlot(ShaderMethodGLES::SM_MULTI_RGBA_111R_BLENDCOLOR).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_MULTI_111R_111R_BLENDCOLOR))
-    shaderSlot(ShaderMethodGLES::SM_MULTI_111R_111R_BLENDCOLOR)->Free();
-  shaderSlot(ShaderMethodGLES::SM_MULTI_111R_111R_BLENDCOLOR).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA))
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA)->Free();
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BLENDCOLOR))
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BLENDCOLOR)->Free();
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BLENDCOLOR).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BOB))
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BOB)->Free();
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BOB).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_OES))
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_OES)->Free();
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_OES).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BOB_OES))
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BOB_OES)->Free();
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_RGBA_BOB_OES).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOALPHA))
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOALPHA)->Free();
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_NOALPHA).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_TEXTURE_RAW))
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_RAW)->Free();
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_RAW).reset();
-
-  if (shaderSlot(ShaderMethodGLES::SM_TEXTURE_RAW_CONVERT))
-    shaderSlot(ShaderMethodGLES::SM_TEXTURE_RAW_CONVERT)->Free();
-  shaderSlot(ShaderMethodGLES::SM_TEXTURE_RAW_CONVERT).reset();
+void CRenderSystemGLES::ReleaseShaders(ShaderSlotArray& targetSlots)
+{
+  for (auto& slot : targetSlots)
+  {
+    if (slot)
+      slot->Free();
+    slot.reset();
+  }
 }
 
 void CRenderSystemGLES::EnableGUIShader(ShaderMethodGLES method)
 {
-  if (tlsWorkerShaderScope)
-  {
-    const unsigned int epoch = m_guiShaderEpoch.load(std::memory_order_relaxed);
-    if (tlsWorkerShaderEpoch != epoch)
-    {
-      ReleaseShaders();
-      InitialiseShaders();
-      tlsWorkerShaderEpoch = epoch;
-    }
-  }
+  SyncWorkerShaders();
   tlsMethod = method;
   if (shader(tlsMethod))
   {
@@ -1534,7 +1399,7 @@ void CRenderSystemGLES::DisableGUIShader()
 
 bool CRenderSystemGLES::IsGuiPqOutputActive() const
 {
-  return m_guiHdr == GuiHdr::HDR_PQ && !tlsGuiRenderTargetFillBypass;
+  return ActiveGuiShaderConfig().guiHdr == GuiHdr::HDR_PQ && !tlsGuiRenderTargetFillBypass;
 }
 
 GLint CRenderSystemGLES::GUIShaderGetPos()
@@ -1687,6 +1552,43 @@ std::string CRenderSystemGLES::GetShaderPath(const std::string& filename)
 
 namespace KODI::GLES
 {
+namespace
+{
+// Per-GL-context (per-thread) lazy cache of GL_DITHER state:
+// -1 = unknown (query once on next CScopedDisableDither(true)), 0 = disabled, 1 = enabled.
+thread_local int tlsCachedDitherState{-1};
+} // namespace
+
+void InvalidateCachedDitherState()
+{
+  tlsCachedDitherState = -1;
+}
+
+CScopedDisableDither::CScopedDisableDither(bool disable)
+{
+  if (!disable)
+    return;
+
+  if (tlsCachedDitherState < 0)
+    tlsCachedDitherState = glIsEnabled(GL_DITHER) ? 1 : 0;
+
+  if (tlsCachedDitherState == 1)
+  {
+    glDisable(GL_DITHER);
+    tlsCachedDitherState = 0;
+    m_restore = true;
+  }
+}
+
+CScopedDisableDither::~CScopedDisableDither()
+{
+  if (m_restore)
+  {
+    glEnable(GL_DITHER);
+    tlsCachedDitherState = 1;
+  }
+}
+
 bool UsesFixedAttributeLocationsForShader(const std::string& vertexShaderName)
 {
   const auto renderSystem = dynamic_cast<CRenderSystemGLES*>(CServiceBroker::GetRenderSystem());

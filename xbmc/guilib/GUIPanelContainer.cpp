@@ -89,6 +89,8 @@ void CGUIPanelContainer::Process(unsigned int currentTime, CDirtyRegionList &dir
     FreeMemory(CorrectOffset(offset - cacheBefore, 0),
                std::max(CorrectOffset(offset + m_itemsPerPage + 1 + cacheAfter, 0),
                         current - 1));
+  else
+    InvalidateMemoryRanges();
 
   // when we are scrolling up, offset will become lower (integer division, see offset calc)
   // to have same behaviour when scrolling down, we need to set page control to offset+1
@@ -121,9 +123,35 @@ void CGUIPanelContainer::Render()
     float focusedPos = 0;
     int focusedCol = 0;
     std::shared_ptr<CGUIListItem> focusedItem;
+    constexpr size_t maxPooledRenderItems = 4096;
+    struct ScopedRenderItemsScratch
+    {
+      std::vector<RENDERITEM> items;
+
+      ScopedRenderItemsScratch()
+      {
+        items.swap(Pool());
+        items.clear();
+      }
+
+      ~ScopedRenderItemsScratch()
+      {
+        items.clear();
+        if (items.capacity() <= maxPooledRenderItems && items.capacity() > Pool().capacity())
+          Pool().swap(items);
+      }
+
+      static std::vector<RENDERITEM>& Pool()
+      {
+        static thread_local std::vector<RENDERITEM> s_pool;
+        return s_pool;
+      }
+    };
+
     int current = (offset - cacheBefore) * m_itemsPerRow;
     int col = 0;
-    std::vector<RENDERITEM> renderitems;
+    ScopedRenderItemsScratch renderScratch;
+    auto& renderitems = renderScratch.items;
     while (pos < end && m_items.size())
     {
       if (current >= (int)m_items.size())
@@ -484,6 +512,11 @@ float CGUIPanelContainer::AnalogScrollSpeed() const
 int CGUIPanelContainer::CorrectOffset(int offset, int cursor) const
 {
   return offset * m_itemsPerRow + cursor;
+}
+
+int CGUIPanelContainer::GetFocusedItemIndex() const
+{
+  return m_bHasFocus ? (GetOffset() * m_itemsPerRow + GetCursor()) : -1;
 }
 
 int CGUIPanelContainer::GetCursorFromPoint(const CPoint &point, CPoint *itemPoint) const

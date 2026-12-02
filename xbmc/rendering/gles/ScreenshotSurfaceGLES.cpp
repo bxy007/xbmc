@@ -8,6 +8,7 @@
 
 #include "ScreenshotSurfaceGLES.h"
 
+#include "GLESShader.h"
 #include "ServiceBroker.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
@@ -45,6 +46,8 @@ bool CScreenshotSurfaceGLES::Capture()
 
   std::lock_guard lock(winsystem->GetGfxContext());
 
+  CGLESShader::InvalidateThreadUniformBufferCache();
+  CGLESShader::RefreshFrameGuiValues();
   gui->GetWindowManager().Render(true);
 
   gui->GetWindowManager().EndRenderExclusion();

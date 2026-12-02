@@ -68,6 +68,20 @@ CDirtyRegionList CDirtyRegionTracker::GetDirtyRegions() {
   return output;
 }
 
+CDirtyRegionList CDirtyRegionTracker::GetDirtyRegions(size_t maxRegions,
+                                                      const CRect& viewWindow,
+                                                      float padding,
+                                                      bool& capped)
+{
+  CDirtyRegionList output;
+  capped = false;
+
+  if (m_solver)
+    capped = m_solver->SolveWithLimit(m_markedRegions, output, maxRegions, viewWindow, padding);
+
+  return output;
+}
+
 void CDirtyRegionTracker::CleanMarkedRegions(int bufferAge)
 {
   m_markedRegions.erase(std::remove_if(m_markedRegions.begin(), m_markedRegions.end(),

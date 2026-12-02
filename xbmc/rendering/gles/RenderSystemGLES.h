@@ -16,6 +16,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <string>
 
 #include <fmt/format.h>
@@ -130,6 +131,7 @@ public:
   void SetThreadGuiShaderScope(bool worker) override;
   void ReleaseThreadGuiShaders() override;
   unsigned int GetGuiShaderEpoch() const override;
+  unsigned int GetGuiColorEpoch() const override;
   void InvalidateColorBuffer() override;
   bool ClearBuffers(UTILS::COLOR::Color color) override;
   bool IsExtSupported(const char* extension) const override;
@@ -195,13 +197,71 @@ protected:
   std::string m_RenderExtensions;
 
   static constexpr size_t SM_COUNT = static_cast<size_t>(ShaderMethodGLES::SM_MAX);
-  std::array<std::unique_ptr<CGLESShader>, SM_COUNT> m_pShader;
-  std::array<std::unique_ptr<CGLESShader>, SM_COUNT> m_pShaderWorker;
-  std::atomic<unsigned int> m_guiShaderEpoch{1};
+  using ShaderSlotArray = std::array<std::unique_ptr<CGLESShader>, SM_COUNT>;
+
+  struct GuiShaderConfig
+  {
+    bool limitedColorRange{false};
+    GuiHdr guiHdr{GuiHdr::SDR};
+    bool guiSdrSaturationActive{false};
+    bool srgbCompositeEnabled{true};
+    bool fboShadersEnabled{false};
+
+    bool operator==(const GuiShaderConfig& other) const
+    {
+      return limitedColorRange == other.limitedColorRange && guiHdr == other.guiHdr &&
+             guiSdrSaturationActive == other.guiSdrSaturationActive &&
+             srgbCompositeEnabled == other.srgbCompositeEnabled &&
+             fboShadersEnabled == other.fboShadersEnabled;
+    }
+
+    bool operator!=(const GuiShaderConfig& other) const { return !(*this == other); }
+  };
+
+  static constexpr uint64_t PackGuiShaderState(unsigned int epoch, const GuiShaderConfig& cfg)
+  {
+    return (static_cast<uint64_t>(epoch) << 8) |
+           (cfg.limitedColorRange ? 1ULL : 0ULL) |
+           ((static_cast<uint64_t>(cfg.guiHdr) & 0x3ULL) << 1) |
+           (cfg.guiSdrSaturationActive ? (1ULL << 3) : 0ULL) |
+           (cfg.srgbCompositeEnabled ? (1ULL << 4) : 0ULL) |
+           (cfg.fboShadersEnabled ? (1ULL << 5) : 0ULL);
+  }
+
+  static constexpr unsigned int UnpackGuiShaderEpoch(uint64_t state)
+  {
+    return static_cast<unsigned int>(state >> 8);
+  }
+
+  static constexpr GuiShaderConfig UnpackGuiShaderConfig(uint64_t state)
+  {
+    GuiShaderConfig cfg;
+    cfg.limitedColorRange = (state & 1ULL) != 0;
+    cfg.guiHdr = static_cast<GuiHdr>((state >> 1) & 0x3ULL);
+    cfg.guiSdrSaturationActive = (state & (1ULL << 3)) != 0;
+    cfg.srgbCompositeEnabled = (state & (1ULL << 4)) != 0;
+    cfg.fboShadersEnabled = (state & (1ULL << 5)) != 0;
+    return cfg;
+  }
+
+  GuiShaderConfig BuildCurrentGuiShaderConfig(
+      const CGLESShader::FrameGuiValues& frameValues) const;
+  void InitialiseShaders(const GuiShaderConfig& config, ShaderSlotArray& targetSlots);
+  void ReleaseShaders(ShaderSlotArray& targetSlots);
+  void SyncWorkerShaders();
+  GuiShaderConfig ActiveGuiShaderConfig() const;
+
+  ShaderSlotArray m_pShader;
+  ShaderSlotArray m_pShaderWorker;
+  std::atomic<uint64_t> m_guiShaderState{PackGuiShaderState(1, GuiShaderConfig{})};
+  std::atomic<unsigned int> m_guiColorEpoch{1};
+  GuiShaderConfig m_guiShaderConfig;
+  CGLESShader::FrameGuiValues m_lastFrameGuiValues;
+  bool m_hasLastFrameGuiValues{false};
 
   // O(1) array accessor for the shader enum — replaces std::map tree lookups.
-  const std::array<std::unique_ptr<CGLESShader>, SM_COUNT>& activeShaderArray() const;
-  std::array<std::unique_ptr<CGLESShader>, SM_COUNT>& activeShaderArray();
+  const ShaderSlotArray& activeShaderArray() const;
+  ShaderSlotArray& activeShaderArray();
   CGLESShader* shader(ShaderMethodGLES m) const;
   std::unique_ptr<CGLESShader>& shaderSlot(ShaderMethodGLES m);
 
@@ -213,26 +273,19 @@ protected:
 
 namespace KODI::GLES
 {
+void InvalidateCachedDitherState();
+
 class CScopedDisableDither
 {
 public:
-  explicit CScopedDisableDither(bool disable) : m_restore(disable && glIsEnabled(GL_DITHER))
-  {
-    if (m_restore)
-      glDisable(GL_DITHER);
-  }
-
-  ~CScopedDisableDither()
-  {
-    if (m_restore)
-      glEnable(GL_DITHER);
-  }
+  explicit CScopedDisableDither(bool disable);
+  ~CScopedDisableDither();
 
   CScopedDisableDither(const CScopedDisableDither&) = delete;
   CScopedDisableDither& operator=(const CScopedDisableDither&) = delete;
 
 private:
-  const bool m_restore;
+  bool m_restore{false};
 };
 
 bool UsesFixedAttributeLocationsForShader(const std::string& vertexShaderName);

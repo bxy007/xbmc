@@ -157,6 +157,8 @@ void CGUIBaseContainer::Process(unsigned int currentTime, CDirtyRegionList &dirt
   // Free memory not used on screen
   if ((int)m_items.size() > m_itemsPerPage + cacheBefore + cacheAfter)
     FreeMemory(CorrectOffset(offset - cacheBefore, 0), CorrectOffset(offset + m_itemsPerPage + 1 + cacheAfter, 0));
+  else
+    InvalidateMemoryRanges();
 
   CPoint origin = CPoint(m_posX, m_posY) + m_renderOffset;
   float pos = (m_orientation == VERTICAL) ? origin.y : origin.x;
@@ -179,6 +181,9 @@ void CGUIBaseContainer::Process(unsigned int currentTime, CDirtyRegionList &dirt
     bool focused = (current == GetOffset() + GetCursor());
     if (itemNo >= 0)
     {
+      if (m_memoryRangesValid && !IsIndexInMemoryRanges(itemNo))
+        InvalidateMemoryRanges();
+
       std::shared_ptr<CGUIListItem> item = m_items[itemNo];
       item->SetCurrentItem(itemNo + 1);
 
@@ -338,6 +343,7 @@ void CGUIBaseContainer::Render()
         RenderItem(renderitem.posX, renderitem.posY, renderitem.item.get(), renderitem.focused);
       }
     }
+    m_renderItems.clear();
 
     CServiceBroker::GetWinSystem()->GetGfxContext().RestoreClipRegion();
   }
@@ -1071,27 +1077,56 @@ void CGUIBaseContainer::UpdateVisibility(const CGUIListItem *item)
   UpdateListProvider();
 }
 
+int CGUIBaseContainer::GetFocusedItemIndex() const
+{
+  return m_items.empty() ? -1 : CorrectOffset(GetOffset(), GetCursor());
+}
+
+bool CGUIBaseContainer::IsIndexInMemoryRanges(int index) const
+{
+  for (const auto& [begin, end] : m_memoryRanges)
+  {
+    if (index >= begin && index < end)
+      return true;
+  }
+  return false;
+}
+
 void CGUIBaseContainer::AssignDepth()
 {
-  std::shared_ptr<CGUIListItem> focusedItem = nullptr;
-  int32_t current = 0;
+  if (!IsVisible() || m_isCulled || m_items.empty())
+    return;
 
-  for (const auto& item : m_items)
+  const int count = static_cast<int>(m_items.size());
+  const int focusedIndex = GetFocusedItemIndex();
+  const auto ranges = (m_memoryRangesValid && m_memoryItemCount == m_items.size())
+                          ? m_memoryRanges
+                          : std::array<std::pair<int, int>, 2>{{{0, count}, {0, 0}}};
+
+  CGUIListItem* focusedItem = nullptr;
+  for (const auto& [begin, end] : ranges)
   {
-    bool focused = (current == GetOffset() + GetCursor());
-    if (focused)
+    const int clampedBegin = std::clamp(begin, 0, count);
+    const int clampedEnd = std::clamp(end, 0, count);
+    for (int i = clampedBegin; i < clampedEnd; ++i)
     {
-      focusedItem = item;
+      CGUIListItem* item = m_items[i].get();
+      if (i == focusedIndex)
+      {
+        focusedItem = item;
+      }
+      else
+      {
+        if (item->GetFocusedLayout())
+          item->GetFocusedLayout()->AssignDepth();
+        if (item->GetLayout())
+          item->GetLayout()->AssignDepth();
+      }
     }
-    else
-    {
-      if (item->GetFocusedLayout())
-        item->GetFocusedLayout()->AssignDepth();
-      if (item->GetLayout())
-        item->GetLayout()->AssignDepth();
-    }
-    current++;
   }
+
+  if (!focusedItem && focusedIndex >= 0 && focusedIndex < count)
+    focusedItem = m_items[focusedIndex].get();
 
   if (focusedItem)
   {

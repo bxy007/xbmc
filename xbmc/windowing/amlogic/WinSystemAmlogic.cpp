@@ -28,6 +28,7 @@
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "settings/lib/Setting.h"
+#include "settings/lib/SettingsManager.h"
 #include "guilib/DispResource.h"
 #include "utils/AMLUtils.h"
 #include "utils/log.h"
@@ -534,29 +535,163 @@ float CWinSystemAmlogic::GetDisplayLatency()
   return 0.0f;
 }
 
+CWinSystemAmlogic::GuiColorSettingsSnapshot CWinSystemAmlogic::ReadGuiColorSettingsSnapshot() const
+{
+  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+  const auto settings = settingsComponent ? settingsComponent->GetSettings() : nullptr;
+  if (!settings)
+    return {};
+
+  const auto settingsMgr = settings->GetSettingsManager();
+  if (settingsMgr)
+  {
+    const bool loaded = settingsMgr->IsLoaded();
+    const int txDepth = settingsMgr->GetTransactionDepth();
+    const uint64_t stateVersion = settingsMgr->GetStateVersion();
+    const uint64_t loadGeneration = settingsMgr->GetLoadGeneration();
+    if (loaded && txDepth == 0)
+    {
+      std::lock_guard<std::mutex> lock(m_guiColorSettingsMutex);
+      if (m_guiColorSettingsCache.valid &&
+          m_guiColorSettingsCache.stateVersion == stateVersion &&
+          m_guiColorSettingsCache.loadGeneration == loadGeneration)
+      {
+        return m_guiColorSettingsCache;
+      }
+    }
+
+    GuiColorSettingsSnapshot snap;
+    snap.peakHlg =
+        std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_HLG), 0, 100);
+    snap.peakDvNits = std::clamp(
+        settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_DOLBYVISION_NITS), 30,
+        1000);
+    snap.peakHdr10Nits = std::clamp(
+        settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_HDR10_NITS), 30, 1000);
+    snap.satDv = std::clamp(
+        settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUISATURATION_DOLBYVISION), 0, 100);
+    snap.satHlg =
+        std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUISATURATION_HLG), 0, 100);
+    snap.satHdr10 =
+        std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUISATURATION_HDR10), 0, 100);
+    snap.srgbDecode = settings->GetBool(CSettings::SETTING_VIDEOSCREEN_GUISRGBTRANSFER);
+    snap.dither8Bit = settings->GetBool(CSettings::SETTING_VIDEOSCREEN_GUIDITHER8BIT);
+
+    if (loaded && txDepth == 0 && settingsMgr->IsLoaded() &&
+        settingsMgr->GetTransactionDepth() == 0 &&
+        settingsMgr->GetStateVersion() == stateVersion &&
+        settingsMgr->GetLoadGeneration() == loadGeneration)
+    {
+      snap.valid = true;
+      snap.stateVersion = stateVersion;
+      snap.loadGeneration = loadGeneration;
+      std::lock_guard<std::mutex> lock(m_guiColorSettingsMutex);
+      m_guiColorSettingsCache = snap;
+    }
+    return snap;
+  }
+
+  GuiColorSettingsSnapshot snap;
+  snap.peakHlg =
+      std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_HLG), 0, 100);
+  snap.peakDvNits = std::clamp(
+      settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_DOLBYVISION_NITS), 30, 1000);
+  snap.peakHdr10Nits = std::clamp(
+      settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_HDR10_NITS), 30, 1000);
+  snap.satDv = std::clamp(
+      settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUISATURATION_DOLBYVISION), 0, 100);
+  snap.satHlg =
+      std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUISATURATION_HLG), 0, 100);
+  snap.satHdr10 =
+      std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUISATURATION_HDR10), 0, 100);
+  snap.srgbDecode = settings->GetBool(CSettings::SETTING_VIDEOSCREEN_GUISRGBTRANSFER);
+  snap.dither8Bit = settings->GetBool(CSettings::SETTING_VIDEOSCREEN_GUIDITHER8BIT);
+  return snap;
+}
+
+CWinSystemBase::GuiColorValues CWinSystemAmlogic::GetGuiColorValues() const
+{
+  const GuiColorSettingsSnapshot snap = ReadGuiColorSettingsSnapshot();
+  GuiColorValues values;
+  values.srgbDecode = snap.srgbDecode ? 1.0f : 0.0f;
+  values.dither8Bit = snap.dither8Bit ? 1.0f : 0.0f;
+  values.hdrPgsSdrGamma24 = aml_gui_uses_core2_sdr() && !snap.srgbDecode;
+
+  const auto& gfx = GetGfxContext();
+  const GuiHdr guiHdr = gfx.GetGuiHdr();
+  values.guiHdr = guiHdr;
+  const bool hardwareSdr = aml_gui_uses_hardware_sdr();
+
+  // SDR shaders never reference m_sdrPeak, and native SDR keeps neutral saturation.
+  if (guiHdr == GuiHdr::SDR && !hardwareSdr)
+  {
+    values.sdrPeak = 1.0f;
+    values.sdrSaturation = 1.0f;
+    return values;
+  }
+
+  const StreamHdrType hdrType = aml_get_output_hdr_type(gfx.GetHDRType());
+
+  if (guiHdr == GuiHdr::SDR)
+  {
+    values.sdrPeak = 1.0f;
+  }
+  else if (hdrType == StreamHdrType::HDR_TYPE_HLG)
+  {
+    const float t = static_cast<float>(snap.peakHlg) / 100.0f;
+    values.sdrPeak = std::clamp(0.02f + t * t * t * 1.18f, 0.02f, 1.20f);
+  }
+  else if (hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION && aml_dv_bdj_overlay_visible())
+  {
+    values.sdrPeak = 20.0f;
+  }
+  else
+  {
+    const float sdrWhiteNits = static_cast<float>(
+        (hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION) ? snap.peakDvNits : snap.peakHdr10Nits);
+    // Shader expects "nits / 100".
+    values.sdrPeak = sdrWhiteNits / 100.0f;
+  }
+
+  // On an idle HDR10 desktop, Core2 maps SDR BT.709 -> HDR10 BT.2020 in hardware;
+  // keep saturation neutral instead of inheriting the playback HDR10 boost.
+  if (hardwareSdr && !aml_dv_playback_active() &&
+      hdrType != StreamHdrType::HDR_TYPE_DOLBYVISION)
+  {
+    values.sdrSaturation = 1.0f;
+  }
+  else
+  {
+    int satClamped = snap.satHdr10;
+    if (hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
+      satClamped = snap.satDv;
+    else if (hdrType == StreamHdrType::HDR_TYPE_HLG)
+      satClamped = snap.satHlg;
+    // UI is 0..100, where 50 is neutral. Map to shader saturation factor 0..2.
+    values.sdrSaturation = std::clamp(static_cast<float>(satClamped) / 50.0f, 0.0f, 2.0f);
+  }
+
+  return values;
+}
+
 float CWinSystemAmlogic::GetGuiSdrPeakLuminance() const
 {
-  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  const GuiColorSettingsSnapshot snap = ReadGuiColorSettingsSnapshot();
 
   const StreamHdrType hdrType =
       aml_get_output_hdr_type(CServiceBroker::GetWinSystem()->GetGfxContext().GetHDRType());
 
   if (hdrType == StreamHdrType::HDR_TYPE_HLG)
   {
-    const int guiSdrPeak =
-        std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_HLG), 0, 100);
-    const float t = static_cast<float>(guiSdrPeak) / 100.0f;
+    const float t = static_cast<float>(snap.peakHlg) / 100.0f;
     return std::clamp(0.02f + t * t * t * 1.18f, 0.02f, 1.20f);
   }
 
   if (hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION && aml_dv_bdj_overlay_visible())
     return 20.0f;
 
-  const char* settingId =
-      (hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
-          ? CSettings::SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_DOLBYVISION_NITS
-          : CSettings::SETTING_VIDEOSCREEN_GUIPEAKLUMINANCE_HDR10_NITS;
-  const float sdrWhiteNits = static_cast<float>(std::clamp(settings->GetInt(settingId), 30, 1000));
+  const float sdrWhiteNits = static_cast<float>(
+      (hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION) ? snap.peakDvNits : snap.peakHdr10Nits);
 
   // Shader expects "nits / 100".
   return sdrWhiteNits / 100.0f;
@@ -564,33 +699,7 @@ float CWinSystemAmlogic::GetGuiSdrPeakLuminance() const
 
 float CWinSystemAmlogic::GetGuiSdrSaturation() const
 {
-  // Native SDR keeps its original appearance. On an idle HDR10 desktop,
-  // Core2 maps SDR BT.709 -> HDR10 BT.2020 in hardware; keep saturation neutral
-  // instead of inheriting the playback HDR10 boost (default 65% = 1.3x).
-  if (GetGfxContext().GetGuiHdr() == GuiHdr::SDR && !aml_gui_uses_hardware_sdr())
-    return 1.0f;
-
-  const StreamHdrType hdrType =
-      aml_get_output_hdr_type(CServiceBroker::GetWinSystem()->GetGfxContext().GetHDRType());
-  if (aml_gui_uses_hardware_sdr() && !aml_dv_playback_active() &&
-      hdrType != StreamHdrType::HDR_TYPE_DOLBYVISION)
-    return 1.0f;
-
-  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
-  std::string settingId;
-  if (hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
-    settingId = CSettings::SETTING_VIDEOSCREEN_GUISATURATION_DOLBYVISION;
-  else if (hdrType == StreamHdrType::HDR_TYPE_HLG)
-    settingId = CSettings::SETTING_VIDEOSCREEN_GUISATURATION_HLG;
-  else
-    settingId = CSettings::SETTING_VIDEOSCREEN_GUISATURATION_HDR10;
-
-  // UI is 0..100, where 50 is neutral. Map to shader saturation factor 0..2.
-  const int satClamped = std::clamp(settings->GetInt(settingId), 0, 100);
-
-  float saturation = static_cast<float>(satClamped) / 50.0f;
-
-  return std::clamp(saturation, 0.0f, 2.0f);
+  return GetGuiColorValues().sdrSaturation;
 }
 
 bool CWinSystemAmlogic::GuiPqIsFinalStage() const
@@ -600,21 +709,17 @@ bool CWinSystemAmlogic::GuiPqIsFinalStage() const
 
 float CWinSystemAmlogic::GetGuiSrgbDecode() const
 {
-  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
-
-  return settings->GetBool(CSettings::SETTING_VIDEOSCREEN_GUISRGBTRANSFER) ? 1.0f : 0.0f;
+  return ReadGuiColorSettingsSnapshot().srgbDecode ? 1.0f : 0.0f;
 }
 
 bool CWinSystemAmlogic::UseGamma24ForHdrPgsSdrOutput() const
 {
-  return aml_gui_uses_core2_sdr() && GetGuiSrgbDecode() < 0.5f;
+  return aml_gui_uses_core2_sdr() && !ReadGuiColorSettingsSnapshot().srgbDecode;
 }
 
 float CWinSystemAmlogic::GetGuiDither8Bit() const
 {
-  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
-
-  return settings->GetBool(CSettings::SETTING_VIDEOSCREEN_GUIDITHER8BIT) ? 1.0f : 0.0f;
+  return ReadGuiColorSettingsSnapshot().dither8Bit ? 1.0f : 0.0f;
 }
 
 bool CWinSystemAmlogic::Hide()

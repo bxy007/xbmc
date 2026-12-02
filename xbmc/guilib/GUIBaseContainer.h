@@ -119,6 +119,7 @@ protected:
   virtual bool GetOffsetRange(int &minOffset, int &maxOffset) const;
   virtual void ValidateOffset();
   virtual int  CorrectOffset(int offset, int cursor) const;
+  virtual int  GetFocusedItemIndex() const;
   virtual void UpdateLayout(bool refreshAllItems = false);
   virtual void SetPageControlRange();
   virtual void UpdatePageControl(int offset);
@@ -137,6 +138,8 @@ protected:
   int ScrollCorrectionRange() const;
   inline float Size() const;
   void FreeMemory(int keepStart, int keepEnd);
+  void InvalidateMemoryRanges() { m_memoryRangesValid = false; }
+  bool IsIndexInMemoryRanges(int index) const;
   void GetCurrentLayouts();
   CGUIListItemLayout *GetFocusedLayout() const;
 

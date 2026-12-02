@@ -33,7 +33,18 @@ class CGreedyDirtyRegionSolver : public IDirtyRegionSolver
 public:
   CGreedyDirtyRegionSolver();
   void Solve(const CDirtyRegionList &input, CDirtyRegionList &output) override;
+  bool SolveWithLimit(const CDirtyRegionList& input,
+                      CDirtyRegionList& output,
+                      size_t maxRegions,
+                      const CRect& viewWindow,
+                      float padding) override;
 private:
+  bool SolveImpl(const CDirtyRegionList& input,
+                 CDirtyRegionList& output,
+                 size_t maxRegions,
+                 const CRect& viewWindow,
+                 float padding,
+                 bool useLimit) const;
   float m_costNewRegion;
   float m_costPerArea;
 };

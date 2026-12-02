@@ -44,6 +44,7 @@ public:
   float GetGuiSrgbDecode() const override;
   bool UseGamma24ForHdrPgsSdrOutput() const override;
   float GetGuiDither8Bit() const override;
+  GuiColorValues GetGuiColorValues() const override;
   bool GuiPqIsFinalStage() const;
 
   bool Hide() override;
@@ -77,7 +78,25 @@ protected:
   bool m_force_mode_switch;
 
 private:
+  struct GuiColorSettingsSnapshot
+  {
+    bool valid{false};
+    uint64_t stateVersion{0};
+    uint64_t loadGeneration{0};
+    int peakHlg{50};
+    int peakDvNits{100};
+    int peakHdr10Nits{100};
+    int satDv{50};
+    int satHlg{50};
+    int satHdr10{50};
+    bool srgbDecode{false};
+    bool dither8Bit{false};
+  };
+  GuiColorSettingsSnapshot ReadGuiColorSettingsSnapshot() const;
+
   void EndModeSwitchLocked();
+  mutable std::mutex m_guiColorSettingsMutex;
+  mutable GuiColorSettingsSnapshot m_guiColorSettingsCache;
   std::mutex m_videoModeSwitchMutex;
   bool m_modeSwitchInProgress{false};
   bool m_videoModeSwitchPrepared{false};

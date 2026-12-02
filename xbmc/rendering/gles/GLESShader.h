@@ -9,14 +9,42 @@
 #pragma once
 
 #include "guilib/Shader.h"
-#include "settings/lib/ISettingCallback.h"
 
 #include <array>
 #include <string>
 
-class CGLESShader : public Shaders::CGLSLShaderProgram, public ISettingCallback
+enum class GuiHdr : int;
+
+class CGLESShader : public Shaders::CGLSLShaderProgram
 {
 public:
+  struct FrameGuiValues
+  {
+    GuiHdr guiHdr{static_cast<GuiHdr>(0)};
+    float sdrPeak{1.0f};
+    float sdrSaturation{1.0f};
+    float srgbDecode{0.0f};
+    float dither8Bit{0.0f};
+    float compositeDither{1.0f};
+    bool hdrPgsSdrGamma24{false};
+    float hdrPgsPeak{1.0f};
+    float hdrPgsSaturation{1.0f};
+    float sdrPgsPeak{1.0f};
+    float sdrPgsSaturation{1.0f};
+
+    bool operator==(const FrameGuiValues& other) const
+    {
+      return guiHdr == other.guiHdr && sdrPeak == other.sdrPeak &&
+             sdrSaturation == other.sdrSaturation && srgbDecode == other.srgbDecode &&
+             dither8Bit == other.dither8Bit && compositeDither == other.compositeDither &&
+             hdrPgsSdrGamma24 == other.hdrPgsSdrGamma24 && hdrPgsPeak == other.hdrPgsPeak &&
+             hdrPgsSaturation == other.hdrPgsSaturation && sdrPgsPeak == other.sdrPgsPeak &&
+             sdrPgsSaturation == other.sdrPgsSaturation;
+    }
+
+    bool operator!=(const FrameGuiValues& other) const { return !(*this == other); }
+  };
+
   CGLESShader(const char* shader, const std::string& prefix);
   CGLESShader(const char* vshader, const char* fshader, const std::string& prefix);
   ~CGLESShader() override;
@@ -25,7 +53,9 @@ public:
   bool OnEnabled() override;
   void Free();
 
-  static void RefreshFrameGuiValues();
+  static FrameGuiValues RefreshFrameGuiValues();
+  static void InvalidateThreadUniformBufferCache();
+  static void ReleaseThreadGuiResources();
 
   GLint GetPosLoc()   { return m_hPos;   }
   GLint GetColLoc()   { return m_hCol;   }
@@ -49,8 +79,6 @@ public:
   GLfloat GetClipYOffset() { return m_clipYOffset; }
   GLint GetGuiTransferBypassLoc() { return m_guiTransferBypass; }
 
-  void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
-
 protected:
   GLint m_hTex0 = 0;
   GLint m_hTex1 = 0;
@@ -73,7 +101,6 @@ protected:
   GLint m_hVertexBlock = -1;
   GLint m_hFragmentBlock = -1;
   GLuint m_vertexUBO = 0;
-  GLuint m_fragmentUBO = 0;
 
   const GLfloat *m_proj;
   const GLfloat *m_model;
@@ -96,15 +123,7 @@ protected:
   GLint m_guiTransferBypass{-1};
   GLint m_guiCompositeDither{-1};
 
-  float m_cachedHdrPgsPeak = 1.0f;
-  float m_cachedHdrPgsSaturation = 1.0f;
-  float m_cachedSdrPgsPeak = 1.0f;
-  float m_cachedSdrPgsSaturation = 1.0f;
-
   bool m_vertexBlockValid = false;
-  bool m_fragmentBlockValid = false;
   std::array<GLfloat, 16> m_lastProj{};
   std::array<GLfloat, 16> m_lastModel{};
-  std::array<GLfloat, 4> m_lastGuiParams0{};
-  std::array<GLfloat, 4> m_lastGuiParams1{};
 };

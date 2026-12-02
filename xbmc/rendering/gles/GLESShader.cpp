@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 
 #include "ServiceBroker.h"
 #include "rendering/gles/RenderSystemGLES.h"
@@ -18,11 +19,10 @@
 #include "settings/Settings.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
+#include "settings/lib/SettingsManager.h"
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
-#include "settings/lib/Setting.h"
-#include "settings/lib/SettingType.h"
 
 using namespace Shaders;
 
@@ -41,7 +41,127 @@ struct GuiFragmentBlockData
 {
   std::array<GLfloat, 4> guiParams0{};
   std::array<GLfloat, 4> guiParams1{};
+
+  bool operator==(const GuiFragmentBlockData& other) const
+  {
+    return guiParams0 == other.guiParams0 && guiParams1 == other.guiParams1;
+  }
+  bool operator!=(const GuiFragmentBlockData& other) const { return !(*this == other); }
 };
+
+struct PgsSettingsSnapshot
+{
+  bool valid{false};
+  uint64_t stateVersion{0};
+  uint64_t loadGeneration{0};
+  float hdrPgsPeak{1.0f};
+  float hdrPgsSaturation{1.0f};
+  float sdrPgsPeak{1.0f};
+  float sdrPgsSaturation{1.0f};
+};
+
+std::mutex g_pgsSettingsMutex;
+PgsSettingsSnapshot g_pgsSettingsCache;
+
+std::atomic<float> g_frameGuiSdrPeak{1.0f};
+std::atomic<float> g_frameGuiSdrSaturation{1.0f};
+std::atomic<float> g_frameGuiSrgbDecode{0.0f};
+std::atomic<bool> g_frameHdrPgsSdrGamma24{false};
+std::atomic<float> g_frameGuiDither8{0.0f};
+std::atomic<float> g_frameGuiCompositeDither{1.0f};
+std::atomic<float> g_frameHdrPgsPeak{1.0f};
+std::atomic<float> g_frameHdrPgsSaturation{1.0f};
+std::atomic<float> g_frameSdrPgsPeak{1.0f};
+std::atomic<float> g_frameSdrPgsSaturation{1.0f};
+
+thread_local GLuint tlsBoundVertexUBO{0};
+thread_local GLuint tlsSharedFragmentUBO{0};
+thread_local bool tlsSharedFragmentUBOValid{false};
+thread_local bool tlsSharedFragmentUBOBound{false};
+thread_local GuiFragmentBlockData tlsLastFragmentBlock{};
+
+PgsSettingsSnapshot RefreshPgsSettingsSnapshot()
+{
+  PgsSettingsSnapshot snap;
+  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+  const auto settings = settingsComponent ? settingsComponent->GetSettings() : nullptr;
+  if (!settings)
+    return snap;
+
+  const auto settingsMgr = settings->GetSettingsManager();
+  if (settingsMgr)
+  {
+    const bool loaded = settingsMgr->IsLoaded();
+    const int txDepth = settingsMgr->GetTransactionDepth();
+    const uint64_t stateVersion = settingsMgr->GetStateVersion();
+    const uint64_t loadGeneration = settingsMgr->GetLoadGeneration();
+    if (loaded && txDepth == 0)
+    {
+      std::lock_guard<std::mutex> lock(g_pgsSettingsMutex);
+      if (g_pgsSettingsCache.valid && g_pgsSettingsCache.stateVersion == stateVersion &&
+          g_pgsSettingsCache.loadGeneration == loadGeneration)
+        return g_pgsSettingsCache;
+    }
+
+    snap.hdrPgsPeak =
+        static_cast<float>(
+            std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HDRPGSPEAKLUMINANCE), 0, 100)) /
+        50.0f;
+    snap.hdrPgsSaturation =
+        static_cast<float>(
+            std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HDRPGSSATURATION), 0, 100)) /
+        50.0f;
+    snap.sdrPgsPeak =
+        static_cast<float>(
+            std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_SDRPGSPEAKLUMINANCE), 0, 100)) /
+        50.0f;
+    snap.sdrPgsSaturation =
+        static_cast<float>(
+            std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_SDRPGSSATURATION), 0, 100)) /
+        50.0f;
+
+    g_frameHdrPgsPeak.store(snap.hdrPgsPeak, std::memory_order_relaxed);
+    g_frameHdrPgsSaturation.store(snap.hdrPgsSaturation, std::memory_order_relaxed);
+    g_frameSdrPgsPeak.store(snap.sdrPgsPeak, std::memory_order_relaxed);
+    g_frameSdrPgsSaturation.store(snap.sdrPgsSaturation, std::memory_order_relaxed);
+
+    if (loaded && txDepth == 0 && settingsMgr->IsLoaded() &&
+        settingsMgr->GetTransactionDepth() == 0 &&
+        settingsMgr->GetStateVersion() == stateVersion &&
+        settingsMgr->GetLoadGeneration() == loadGeneration)
+    {
+      snap.valid = true;
+      snap.stateVersion = stateVersion;
+      snap.loadGeneration = loadGeneration;
+      std::lock_guard<std::mutex> lock(g_pgsSettingsMutex);
+      g_pgsSettingsCache = snap;
+    }
+    return snap;
+  }
+
+  snap.hdrPgsPeak =
+      static_cast<float>(
+          std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HDRPGSPEAKLUMINANCE), 0, 100)) /
+      50.0f;
+  snap.hdrPgsSaturation =
+      static_cast<float>(
+          std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HDRPGSSATURATION), 0, 100)) /
+      50.0f;
+  snap.sdrPgsPeak =
+      static_cast<float>(
+          std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_SDRPGSPEAKLUMINANCE), 0, 100)) /
+      50.0f;
+  snap.sdrPgsSaturation =
+      static_cast<float>(
+          std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_SDRPGSSATURATION), 0, 100)) /
+      50.0f;
+
+  g_frameHdrPgsPeak.store(snap.hdrPgsPeak, std::memory_order_relaxed);
+  g_frameHdrPgsSaturation.store(snap.hdrPgsSaturation, std::memory_order_relaxed);
+  g_frameSdrPgsPeak.store(snap.sdrPgsPeak, std::memory_order_relaxed);
+  g_frameSdrPgsSaturation.store(snap.sdrPgsSaturation, std::memory_order_relaxed);
+  return snap;
+}
 
 void EnsureGuiUniformBuffer(GLuint& buffer, GLsizeiptr size)
 {
@@ -160,87 +280,62 @@ void CGLESShader::OnCompiledAndLinked()
   glUniformMatrix4fv(m_hCoord0Matrix,  1, GL_FALSE, identity);
 
   glUseProgram( 0 );
-
-  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
-  if (settings)
-  {
-    settings->RegisterCallback(this, {
-      CSettings::SETTING_VIDEOSCREEN_HDRPGSPEAKLUMINANCE,
-      CSettings::SETTING_VIDEOSCREEN_HDRPGSSATURATION,
-      CSettings::SETTING_VIDEOSCREEN_SDRPGSPEAKLUMINANCE,
-      CSettings::SETTING_VIDEOSCREEN_SDRPGSSATURATION
-    });
-    m_cachedHdrPgsPeak = static_cast<float>(std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HDRPGSPEAKLUMINANCE), 0, 100)) / 50.0f;
-    m_cachedHdrPgsSaturation = static_cast<float>(std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HDRPGSSATURATION), 0, 100)) / 50.0f;
-    m_cachedSdrPgsPeak = static_cast<float>(std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_SDRPGSPEAKLUMINANCE), 0, 100)) / 50.0f;
-    m_cachedSdrPgsSaturation = static_cast<float>(std::clamp(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_SDRPGSSATURATION), 0, 100)) / 50.0f;
-  }
 }
 
 CGLESShader::~CGLESShader()
 {
-  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
-  if (settingsComponent)
-  {
-    const auto settings = settingsComponent->GetSettings();
-    if (settings) settings->UnregisterCallback(this);
-  }
-
   Free();
 }
 
-void CGLESShader::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
+CGLESShader::FrameGuiValues CGLESShader::RefreshFrameGuiValues()
 {
-  if (setting == nullptr) return;
-
-  const std::string& settingId = setting->GetId();
-
-  if (settingId == CSettings::SETTING_VIDEOSCREEN_HDRPGSPEAKLUMINANCE)
-  {
-    const int hdrPgsPeakSetting = std::clamp(std::static_pointer_cast<const CSettingInt>(setting)->GetValue(), 0, 100);
-    m_cachedHdrPgsPeak = static_cast<float>(hdrPgsPeakSetting) / 50.0f;
-  }
-  else if (settingId == CSettings::SETTING_VIDEOSCREEN_HDRPGSSATURATION)
-  {
-    const int hdrPgsSaturationSetting = std::clamp(std::static_pointer_cast<const CSettingInt>(setting)->GetValue(), 0, 100);
-    m_cachedHdrPgsSaturation = static_cast<float>(hdrPgsSaturationSetting) / 50.0f;
-  }
-  else if (settingId == CSettings::SETTING_VIDEOSCREEN_SDRPGSPEAKLUMINANCE)
-  {
-    const int sdrPgsPeakSetting = std::clamp(std::static_pointer_cast<const CSettingInt>(setting)->GetValue(), 0, 100);
-    m_cachedSdrPgsPeak = static_cast<float>(sdrPgsPeakSetting) / 50.0f;
-  }
-  else if (settingId == CSettings::SETTING_VIDEOSCREEN_SDRPGSSATURATION)
-  {
-    const int sdrPgsSaturationSetting = std::clamp(std::static_pointer_cast<const CSettingInt>(setting)->GetValue(), 0, 100);
-    m_cachedSdrPgsSaturation = static_cast<float>(sdrPgsSaturationSetting) / 50.0f;
-  }
-}
-
-namespace
-{
-std::atomic<float> g_frameGuiSdrPeak{1.0f};
-std::atomic<float> g_frameGuiSdrSaturation{1.0f};
-std::atomic<float> g_frameGuiSrgbDecode{0.0f};
-std::atomic<bool> g_frameHdrPgsSdrGamma24{false};
-std::atomic<float> g_frameGuiDither8{0.0f};
-std::atomic<float> g_frameGuiCompositeDither{1.0f};
-}
-
-void CGLESShader::RefreshFrameGuiValues()
-{
+  FrameGuiValues values;
   const auto winSystem = CServiceBroker::GetWinSystem();
-  if (!winSystem)
-    return;
-  g_frameGuiSdrPeak.store(winSystem->GetGuiSdrPeakLuminance(), std::memory_order_relaxed);
-  g_frameGuiSdrSaturation.store(winSystem->GetGuiSdrSaturation(), std::memory_order_relaxed);
-  g_frameGuiSrgbDecode.store(winSystem->GetGuiSrgbDecode(), std::memory_order_relaxed);
-  g_frameHdrPgsSdrGamma24.store(winSystem->UseGamma24ForHdrPgsSdrOutput(), std::memory_order_relaxed);
-  g_frameGuiDither8.store(winSystem->GetGuiDither8Bit(), std::memory_order_relaxed);
+  if (winSystem)
+  {
+    const auto color = winSystem->GetGuiColorValues();
+    values.guiHdr = color.guiHdr;
+    values.sdrPeak = color.sdrPeak;
+    values.sdrSaturation = color.sdrSaturation;
+    values.srgbDecode = color.srgbDecode;
+    values.dither8Bit = color.dither8Bit;
+    values.hdrPgsSdrGamma24 = color.hdrPgsSdrGamma24;
+  }
   const auto settingsComponent = CServiceBroker::GetSettingsComponent();
   const auto advSettings = settingsComponent ? settingsComponent->GetAdvancedSettings() : nullptr;
-  g_frameGuiCompositeDither.store((advSettings && advSettings->m_guiCompositeDither) ? 1.0f : 0.0f,
-                                 std::memory_order_relaxed);
+  values.compositeDither = (advSettings && advSettings->m_guiCompositeDither) ? 1.0f : 0.0f;
+
+  g_frameGuiSdrPeak.store(values.sdrPeak, std::memory_order_relaxed);
+  g_frameGuiSdrSaturation.store(values.sdrSaturation, std::memory_order_relaxed);
+  g_frameGuiSrgbDecode.store(values.srgbDecode, std::memory_order_relaxed);
+  g_frameHdrPgsSdrGamma24.store(values.hdrPgsSdrGamma24, std::memory_order_relaxed);
+  g_frameGuiDither8.store(values.dither8Bit, std::memory_order_relaxed);
+  g_frameGuiCompositeDither.store(values.compositeDither, std::memory_order_relaxed);
+
+  const PgsSettingsSnapshot pgs = RefreshPgsSettingsSnapshot();
+  values.hdrPgsPeak = pgs.hdrPgsPeak;
+  values.hdrPgsSaturation = pgs.hdrPgsSaturation;
+  values.sdrPgsPeak = pgs.sdrPgsPeak;
+  values.sdrPgsSaturation = pgs.sdrPgsSaturation;
+  return values;
+}
+
+void CGLESShader::InvalidateThreadUniformBufferCache()
+{
+  tlsBoundVertexUBO = 0;
+  tlsSharedFragmentUBOBound = false;
+}
+
+void CGLESShader::ReleaseThreadGuiResources()
+{
+  if (tlsSharedFragmentUBO != 0)
+  {
+    glDeleteBuffers(1, &tlsSharedFragmentUBO);
+    tlsSharedFragmentUBO = 0;
+  }
+  tlsSharedFragmentUBOValid = false;
+  tlsSharedFragmentUBOBound = false;
+  tlsBoundVertexUBO = 0;
 }
 
 bool CGLESShader::OnEnabled()
@@ -264,13 +359,19 @@ bool CGLESShader::OnEnabled()
       vertexBlock.model = modelSnapshot;
       EnsureGuiUniformBuffer(m_vertexUBO, sizeof(GuiVertexBlockData));
       glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(GuiVertexBlockData), &vertexBlock);
+      glBindBufferBase(GL_UNIFORM_BUFFER, GUI_VERTEX_BINDING_POINT, m_vertexUBO);
       glBindBuffer(GL_UNIFORM_BUFFER, 0);
       m_lastProj = projSnapshot;
       m_lastModel = modelSnapshot;
       m_vertexBlockValid = true;
+      tlsBoundVertexUBO = m_vertexUBO;
     }
-    glBindBufferBase(GL_UNIFORM_BUFFER, GUI_VERTEX_BINDING_POINT, m_vertexUBO);
-    glBindBuffer(GL_UNIFORM_BUFFER, 0);
+    else if (tlsBoundVertexUBO != m_vertexUBO)
+    {
+      glBindBufferBase(GL_UNIFORM_BUFFER, GUI_VERTEX_BINDING_POINT, m_vertexUBO);
+      glBindBuffer(GL_UNIFORM_BUFFER, 0);
+      tlsBoundVertexUBO = m_vertexUBO;
+    }
   }
   else
   {
@@ -361,25 +462,35 @@ bool CGLESShader::OnEnabled()
   const float currentSrgbDecode = g_frameGuiSrgbDecode.load(std::memory_order_relaxed);
   const float currentDither8 = g_frameGuiDither8.load(std::memory_order_relaxed);
   const float currentCompositeDither = g_frameGuiCompositeDither.load(std::memory_order_relaxed);
+  const float currentHdrPgsPeak = g_frameHdrPgsPeak.load(std::memory_order_relaxed);
+  const float currentHdrPgsSaturation = g_frameHdrPgsSaturation.load(std::memory_order_relaxed);
+  const float currentSdrPgsPeak = g_frameSdrPgsPeak.load(std::memory_order_relaxed);
+  const float currentSdrPgsSaturation = g_frameSdrPgsSaturation.load(std::memory_order_relaxed);
 
   if (m_hFragmentBlock >= 0)
   {
     GuiFragmentBlockData fragmentBlock;
     fragmentBlock.guiParams0 = {0.0f, 1.0f, currentSdrPeak, currentSdrSaturation};
-    fragmentBlock.guiParams1 = {m_cachedHdrPgsPeak, m_cachedHdrPgsSaturation, m_cachedSdrPgsPeak, m_cachedSdrPgsSaturation};
-    if (!m_fragmentBlockValid || m_fragmentUBO == 0 ||
-        fragmentBlock.guiParams0 != m_lastGuiParams0 ||
-        fragmentBlock.guiParams1 != m_lastGuiParams1)
+    fragmentBlock.guiParams1 = {currentHdrPgsPeak, currentHdrPgsSaturation, currentSdrPgsPeak,
+                                currentSdrPgsSaturation};
+    const bool changed = !tlsSharedFragmentUBOValid || tlsSharedFragmentUBO == 0 ||
+                         fragmentBlock != tlsLastFragmentBlock;
+    if (changed)
     {
-      EnsureGuiUniformBuffer(m_fragmentUBO, sizeof(GuiFragmentBlockData));
+      EnsureGuiUniformBuffer(tlsSharedFragmentUBO, sizeof(GuiFragmentBlockData));
       glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(GuiFragmentBlockData), &fragmentBlock);
+      glBindBufferBase(GL_UNIFORM_BUFFER, GUI_FRAGMENT_BINDING_POINT, tlsSharedFragmentUBO);
       glBindBuffer(GL_UNIFORM_BUFFER, 0);
-      m_lastGuiParams0 = fragmentBlock.guiParams0;
-      m_lastGuiParams1 = fragmentBlock.guiParams1;
-      m_fragmentBlockValid = true;
+      tlsLastFragmentBlock = fragmentBlock;
+      tlsSharedFragmentUBOValid = true;
+      tlsSharedFragmentUBOBound = true;
     }
-    glBindBufferBase(GL_UNIFORM_BUFFER, GUI_FRAGMENT_BINDING_POINT, m_fragmentUBO);
-    glBindBuffer(GL_UNIFORM_BUFFER, 0);
+    else if (!tlsSharedFragmentUBOBound)
+    {
+      glBindBufferBase(GL_UNIFORM_BUFFER, GUI_FRAGMENT_BINDING_POINT, tlsSharedFragmentUBO);
+      glBindBuffer(GL_UNIFORM_BUFFER, 0);
+      tlsSharedFragmentUBOBound = true;
+    }
   }
   else
   {
@@ -388,10 +499,10 @@ bool CGLESShader::OnEnabled()
 
     if (m_sdrPeak >= 0) glUniform1f(m_sdrPeak, currentSdrPeak);
     if (m_sdrSaturation >= 0) glUniform1f(m_sdrSaturation, currentSdrSaturation);
-    if (m_hdrPgsPeak >= 0) glUniform1f(m_hdrPgsPeak, m_cachedHdrPgsPeak);
-    if (m_hdrPgsSaturation >= 0) glUniform1f(m_hdrPgsSaturation, m_cachedHdrPgsSaturation);
-    if (m_sdrPgsPeak >= 0) glUniform1f(m_sdrPgsPeak, m_cachedSdrPgsPeak);
-    if (m_sdrPgsSaturation >= 0) glUniform1f(m_sdrPgsSaturation, m_cachedSdrPgsSaturation);
+    if (m_hdrPgsPeak >= 0) glUniform1f(m_hdrPgsPeak, currentHdrPgsPeak);
+    if (m_hdrPgsSaturation >= 0) glUniform1f(m_hdrPgsSaturation, currentHdrPgsSaturation);
+    if (m_sdrPgsPeak >= 0) glUniform1f(m_sdrPgsPeak, currentSdrPgsPeak);
+    if (m_sdrPgsSaturation >= 0) glUniform1f(m_sdrPgsSaturation, currentSdrPgsSaturation);
   }
 
   if (m_guiSrgbDecode >= 0)
@@ -404,18 +515,18 @@ bool CGLESShader::OnEnabled()
   if (m_guiCompositeDither >= 0)
     glUniform1f(m_guiCompositeDither, currentCompositeDither);
 
-  static float s_lastSdrPgsPeak = -1.0f;
-  static float s_lastSdrPgsSaturation = -1.0f;
-  if (m_cachedSdrPgsPeak != s_lastSdrPgsPeak ||
-      m_cachedSdrPgsSaturation != s_lastSdrPgsSaturation)
+  static std::atomic<float> s_lastSdrPgsPeak{-1.0f};
+  static std::atomic<float> s_lastSdrPgsSaturation{-1.0f};
+  if (currentSdrPgsPeak != s_lastSdrPgsPeak.load(std::memory_order_relaxed) ||
+      currentSdrPgsSaturation != s_lastSdrPgsSaturation.load(std::memory_order_relaxed))
   {
     logComponentM(LOGDEBUG, LOGVIDEO,
                   "uniforms updated: sdrPgsPeak={} sdrPgsSat={} hdrPgsPeak={} hdrPgsSat={} guiSdrPeak={} guiSdrSat={} hasFragmentBlock={} sdrPgsPeakLoc={} sdrPgsSatLoc={}",
-                  m_cachedSdrPgsPeak, m_cachedSdrPgsSaturation, m_cachedHdrPgsPeak, m_cachedHdrPgsSaturation,
-                  currentSdrPeak, currentSdrSaturation, m_hFragmentBlock >= 0, m_sdrPgsPeak,
-                  m_sdrPgsSaturation);
-    s_lastSdrPgsPeak = m_cachedSdrPgsPeak;
-    s_lastSdrPgsSaturation = m_cachedSdrPgsSaturation;
+                  currentSdrPgsPeak, currentSdrPgsSaturation, currentHdrPgsPeak,
+                  currentHdrPgsSaturation, currentSdrPeak, currentSdrSaturation,
+                  m_hFragmentBlock >= 0, m_sdrPgsPeak, m_sdrPgsSaturation);
+    s_lastSdrPgsPeak.store(currentSdrPgsPeak, std::memory_order_relaxed);
+    s_lastSdrPgsSaturation.store(currentSdrPgsSaturation, std::memory_order_relaxed);
   }
 
   return true;
@@ -425,20 +536,15 @@ void CGLESShader::Free()
 {
   if (m_vertexUBO != 0)
   {
+    if (tlsBoundVertexUBO == m_vertexUBO)
+      tlsBoundVertexUBO = 0;
     glDeleteBuffers(1, &m_vertexUBO);
     m_vertexUBO = 0;
-  }
-
-  if (m_fragmentUBO != 0)
-  {
-    glDeleteBuffers(1, &m_fragmentUBO);
-    m_fragmentUBO = 0;
   }
 
   m_hVertexBlock = -1;
   m_hFragmentBlock = -1;
   m_vertexBlockValid = false;
-  m_fragmentBlockValid = false;
 
   CGLSLShaderProgram::Free();
 }

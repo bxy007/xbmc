@@ -43,6 +43,7 @@ class CDPMSSupport;
 class CGraphicContext;
 class CRenderSystemBase;
 class IRenderLoop;
+enum class GuiHdr : int;
 class CVideoReferenceClock;
 
 struct VideoPicture;
@@ -218,11 +219,22 @@ public:
   virtual HDR_STATUS GetOSHDRStatus() { return HDR_STATUS::HDR_UNSUPPORTED; }
   virtual CHDRCapabilities GetDisplayHDRCapabilities() const { return {}; }
   static const char* SETTING_WINSYSTEM_IS_HDR_DISPLAY;
+  struct GuiColorValues
+  {
+    GuiHdr guiHdr{static_cast<GuiHdr>(0)};
+    float sdrPeak{1.0f};
+    float sdrSaturation{1.0f};
+    float srgbDecode{0.0f};
+    float dither8Bit{0.0f};
+    bool hdrPgsSdrGamma24{false};
+  };
+
   virtual float GetGuiSdrPeakLuminance() const { return .0f; }
   virtual float GetGuiSdrSaturation() const { return .0f; }
   virtual float GetGuiSrgbDecode() const { return .0f; }
   virtual bool UseGamma24ForHdrPgsSdrOutput() const { return false; }
   virtual float GetGuiDither8Bit() const { return .0f; }
+  virtual GuiColorValues GetGuiColorValues() const;
   virtual bool HasSystemSdrPeakLuminance() { return false; }
 
   /*!

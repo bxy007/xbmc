@@ -30,6 +30,18 @@ CWinSystemBase::CWinSystemBase() : m_gfxContext(std::make_unique<CGraphicContext
 {
 }
 
+CWinSystemBase::GuiColorValues CWinSystemBase::GetGuiColorValues() const
+{
+  GuiColorValues values;
+  values.guiHdr = GetGfxContext().GetGuiHdr();
+  values.sdrPeak = GetGuiSdrPeakLuminance();
+  values.sdrSaturation = GetGuiSdrSaturation();
+  values.srgbDecode = GetGuiSrgbDecode();
+  values.dither8Bit = GetGuiDither8Bit();
+  values.hdrPgsSdrGamma24 = UseGamma24ForHdrPgsSdrOutput();
+  return values;
+}
+
 CWinSystemBase::~CWinSystemBase() = default;
 
 bool CWinSystemBase::InitWindowSystem()

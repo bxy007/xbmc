@@ -333,6 +333,7 @@ private:
     unsigned int width{0};
     unsigned int height{0};
     unsigned int shaderEpoch{0};
+    unsigned int colorEpoch{0};
     std::vector<int> dialogIds;
     std::vector<int> focusIds;
 
@@ -340,7 +341,8 @@ private:
     {
       return activeWindowID == other.activeWindowID && width == other.width &&
              height == other.height && shaderEpoch == other.shaderEpoch &&
-             dialogIds == other.dialogIds && focusIds == other.focusIds;
+             colorEpoch == other.colorEpoch && dialogIds == other.dialogIds &&
+             focusIds == other.focusIds;
     }
   };
 

@@ -22,6 +22,10 @@ public:
 
   const CDirtyRegionList &GetMarkedRegions() const;
   CDirtyRegionList GetDirtyRegions();
+  CDirtyRegionList GetDirtyRegions(size_t maxRegions,
+                                   const CRect& viewWindow,
+                                   float padding,
+                                   bool& capped);
   void CleanMarkedRegions(int bufferAge);
 
 private:

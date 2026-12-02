@@ -82,6 +82,7 @@ public:
   virtual void SetThreadGuiShaderScope(bool worker) {}
   virtual void ReleaseThreadGuiShaders() {}
   virtual unsigned int GetGuiShaderEpoch() const { return 0; }
+  virtual unsigned int GetGuiColorEpoch() const { return 0; }
   virtual void InvalidateColorBuffer() {}
   virtual bool ClearBuffers(UTILS::COLOR::Color color) = 0;
   virtual bool IsExtSupported(const char* extension) const = 0;
