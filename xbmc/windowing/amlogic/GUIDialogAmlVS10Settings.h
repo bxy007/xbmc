@@ -25,6 +25,7 @@ protected:
 
   // specializations of CGUIDialogSettingsBase
   bool AllowResettingSettings() const override { return true; }
+  void OnClick(const BaseSettingControlPtr& control) override;
   bool Save() override;
   void OnResetSettings() override;
   void SetupView() override;

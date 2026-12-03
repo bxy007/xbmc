@@ -5,6 +5,7 @@
 
 #include "GUIDialogAmlVS10Settings.h"
 
+#include "AmlVS10Options.h"
 #include "ServiceBroker.h"
 #include "addons/Skin.h"
 #include "filesystem/File.h"
@@ -27,9 +28,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string_view>
-#include <utility>
-#include <vector>
 
 namespace
 {
@@ -54,97 +54,58 @@ constexpr const char* ID_VS10_DV = "aml.vs10.dv";
 constexpr const char* ID_VS10_SDR_BOOST = "aml.vs10.sdr.boost";
 constexpr const char* ID_VS10_SDR_MAX = "aml.vs10.sdr.max";
 
-int MenuTarget(int target)
+std::optional<AMLVS10::Source> OutputSource(std::string_view id)
 {
-  switch (target)
-  {
-    case DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL:
-      return DOLBY_VISION_OUTPUT_MODE_IPT;
-    case DOLBY_VISION_OUTPUT_MODE_SDR8:
-      return DOLBY_VISION_OUTPUT_MODE_SDR10;
-    default:
-      return target;
-  }
-}
-
-bool IsDvOriginalTarget(int target)
-{
-  return target == DOLBY_VISION_OUTPUT_MODE_BYPASS ||
-         MenuTarget(target) == DOLBY_VISION_OUTPUT_MODE_IPT;
-}
-
-bool SupportsDynamicOriginal(const std::string& id)
-{
+  using AMLVS10::Source;
+  if (id == ID_VS10_SDR8)
+    return Source::SDR8;
+  if (id == ID_VS10_SDR10)
+    return Source::SDR10;
+  if (id == ID_VS10_HDR10)
+    return Source::HDR10;
+  if (id == ID_VS10_HDRHLG)
+    return Source::HLG;
+  if (id == ID_VS10_DV)
+    return Source::DV;
   if (id == ID_VS10_HDR10PLUS)
-    return aml_display_support_hdr10plus() && aml_display_support_hdr_pq();
-  return aml_display_support_hdrvivid() &&
-         (id == ID_VIVID_HLG ? aml_display_support_hdr_hlg() : aml_display_support_hdr_pq());
+    return Source::HDR10Plus;
+  if (id == ID_VIVID_PQ)
+    return Source::VividPQ;
+  if (id == ID_VIVID_HLG)
+    return Source::VividHLG;
+  return std::nullopt;
 }
 
-int MetadataDiscardLabel(const std::string& id)
+template<bool Managed>
+void FillOutputTargets(const SettingConstPtr& setting,
+                       IntegerSettingOptions& options,
+                       int& current,
+                       void*)
 {
-  return id == ID_VIVID_HLG ? 69547 : 69546;
-}
+  const auto source = OutputSource(setting->GetId());
+  if (!source)
+    return;
 
-void FillManagedTargets(const SettingConstPtr& setting,
-                        IntegerSettingOptions& options,
-                        int& current,
-                        void*)
-{
-  const auto& id = setting->GetId();
-  const bool dvSource = id == ID_VS10_DV;
-  const bool dynamicMetadata =
-      id == ID_VIVID_PQ || id == ID_VIVID_HLG || id == ID_VS10_HDR10PLUS;
-  const bool originalAvailable = dvSource
-                                     ? aml_display_support_dv_std() || aml_display_support_dv_ll()
-                                     : !dynamicMetadata || SupportsDynamicOriginal(id);
-
-  if (originalAvailable)
-  {
-    int original = DOLBY_VISION_OUTPUT_MODE_BYPASS;
-    if (dvSource)
-      original = IsDvOriginalTarget(current) ? current : DOLBY_VISION_OUTPUT_MODE_IPT;
-    options.emplace_back(g_localizeStrings.Get(69542), original);
-  }
-  if (dynamicMetadata && aml_dv_hdr_discard_metadata_supported())
-    options.emplace_back(g_localizeStrings.Get(MetadataDiscardLabel(id)),
-                         AML_DYN_HDR_DISCARD_METADATA);
-
-  const std::pair<int, int> mappings[] = {{DOLBY_VISION_OUTPUT_MODE_SDR10, 69543},
-                                        {DOLBY_VISION_OUTPUT_MODE_HDR10, 69544},
-                                        {DOLBY_VISION_OUTPUT_MODE_IPT, 69545}};
-  for (const auto& [target, label] : mappings)
-  {
-    if (!dvSource || target != DOLBY_VISION_OUTPUT_MODE_IPT)
-      options.emplace_back(g_localizeStrings.Get(label),
-                           MenuTarget(current) == target ? current : target);
-  }
+  const bool canDiscard =
+      Managed && AMLVS10::HasDynamicMetadata(*source) && aml_dv_hdr_discard_metadata_supported();
+  const auto caps = AMLVS10::ReadSinkCapabilities();
+  for (const int target : AMLVS10::OutputTargets(*source, current, caps, canDiscard))
+    options.emplace_back(g_localizeStrings.Get(AMLVS10::OutputTargetLabel(*source, target, true)),
+                         target);
 }
 
 std::string OutputTargetLabel(const SettingConstPtr& setting)
 {
-  const auto target = std::static_pointer_cast<const CSettingInt>(setting);
-  const auto value = target->GetValue();
-  const auto& id = setting->GetId();
-  const bool original = value == DOLBY_VISION_OUTPUT_MODE_BYPASS ||
-                        (id == ID_VS10_DV && IsDvOriginalTarget(value));
-  if (original || value == AML_DYN_HDR_DISCARD_METADATA)
-  {
-    const auto options = target->GetDynamicOptions();
-    if (std::none_of(options.begin(), options.end(),
-                     [value](const auto& option) { return option.value == value; }))
-    {
-      if (original)
-        return g_localizeStrings.Get(69533);
-      return g_localizeStrings.Get(MetadataDiscardLabel(id));
-    }
-  }
-  return {};
-}
+  const auto source = OutputSource(setting->GetId());
+  if (!source)
+    return g_localizeStrings.Get(69533);
 
-bool UsesHdr10PlusPeakSource(int target)
-{
-  return target != DOLBY_VISION_OUTPUT_MODE_BYPASS && target != AML_DYN_HDR_DISCARD_METADATA;
+  const auto target = std::static_pointer_cast<const CSettingInt>(setting);
+  const int value = target->GetValue();
+  const auto options = target->GetDynamicOptions();
+  const bool available = std::any_of(options.begin(), options.end(),
+                                    [value](const auto& option) { return option.value == value; });
+  return g_localizeStrings.Get(AMLVS10::OutputTargetLabel(*source, value, available));
 }
 } // namespace
 
@@ -352,64 +313,27 @@ void CGUIDialogAmlVS10Settings::InitializeSettings()
       !m_managedHdr && s && s->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_HDR10PLUS_CONVERT) &&
       s->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_DUAL_PRIORITY) == 0;
 
-  const auto addOutput = [&](const char* id, int label, int help, const char* key,
-                             int& value, bool enabled = true)
+  const auto fillTargets = m_managedHdr ? FillOutputTargets<true> : FillOutputTargets<false>;
+  const auto addOutput = [&](const char* id, int label, int help, int value, bool enabled = true)
   {
-    if (m_managedHdr)
+    if (auto setting =
+            AddList(groupMap, id, label, SettingLevel::Basic, value, fillTargets, label, true, help))
     {
-      if (auto setting = AddList(groupMap, id, label, SettingLevel::Basic, value,
-                                 FillManagedTargets, label, true, help))
-      {
-        setting->SetControl(GetListControl("integer", false, label, false, OutputTargetLabel));
-      }
-      return;
-    }
-
-    std::vector<std::pair<std::string, int>> supported;
-    aml_dv_fill_vs10_options(key, supported, value);
-    IntegerSettingOptions options;
-    const bool dvSource = id == std::string_view{ID_VS10_DV};
-    bool addedDvOriginal = false;
-    for (const auto& option : supported)
-    {
-      int target = option.second;
-      int targetLabel = 69542;
-      if (dvSource && IsDvOriginalTarget(target))
-      {
-        if (addedDvOriginal)
-          continue;
-        addedDvOriginal = true;
-        if (IsDvOriginalTarget(value))
-          target = value;
-      }
-      else if (target == DOLBY_VISION_OUTPUT_MODE_SDR10)
-        targetLabel = 69543;
-      else if (target == DOLBY_VISION_OUTPUT_MODE_HDR10)
-        targetLabel = 69544;
-      else if (target == DOLBY_VISION_OUTPUT_MODE_IPT)
-        targetLabel = 69545;
-      options.emplace_back(g_localizeStrings.Get(targetLabel), target);
-    }
-    if (options.empty())
-      options.emplace_back(g_localizeStrings.Get(69542), DOLBY_VISION_OUTPUT_MODE_BYPASS);
-    if (auto setting = AddList(groupMap, id, label, SettingLevel::Basic, value, options,
-                               label, true, help))
+      setting->SetControl(GetListControl("integer", false, label, false, OutputTargetLabel));
       setting->SetEnabled(enabled);
+    }
   };
 
-  addOutput(ID_VS10_SDR8, 69534, 60052, CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR8, m_sdr8);
-  addOutput(ID_VS10_SDR10, 69535, 60054, CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR10, m_sdr10);
-  addOutput(ID_VS10_HDR10, 69536, 60056, CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10, m_hdr10);
-  addOutput(ID_VS10_HDRHLG, 69537, 60060, CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRHLG, m_hdrhlg);
-  addOutput(ID_VS10_DV, 69538, 60062, CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_DV, m_dv);
-  addOutput(ID_VS10_HDR10PLUS, 69539, m_managedHdr ? 69549 : 60058,
-             CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10PLUS, m_hdr10plus, !hdr10PlusLocked);
+  addOutput(ID_VS10_SDR8, 69534, 60052, m_sdr8);
+  addOutput(ID_VS10_SDR10, 69535, 60054, m_sdr10);
+  addOutput(ID_VS10_HDR10, 69536, 60056, m_hdr10);
+  addOutput(ID_VS10_HDRHLG, 69537, 60060, m_hdrhlg);
+  addOutput(ID_VS10_DV, 69538, 60062, m_dv);
+  addOutput(ID_VS10_HDR10PLUS, 69539, m_managedHdr ? 69549 : 60058, m_hdr10plus, !hdr10PlusLocked);
   if (m_managedHdr)
   {
-    addOutput(ID_VIVID_PQ, 69540, 69549, CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRVIVID_PQ,
-              m_vividPq);
-    addOutput(ID_VIVID_HLG, 69541, 69549, CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRVIVID_HLG,
-              m_vividHlg);
+    addOutput(ID_VIVID_PQ, 69540, 69549, m_vividPq);
+    addOutput(ID_VIVID_HLG, 69541, 69549, m_vividHlg);
   }
 
   if (auto l1Toggle = AddToggle(groupMap, ID_VS10_HDR10_DYNAMIC_L1, 69548,
@@ -423,7 +347,8 @@ void CGUIDialogAmlVS10Settings::InitializeSettings()
     const TranslatableIntegerSettingOptions peakOptions{
         {60105, 0}, {60106, 1}, {60107, 2}, {60108, 3}, {60109, 4}};
     AddList(groupMap, ID_HDR10PLUS_PEAK, 60103, SettingLevel::Basic, m_hdr10PlusPeak,
-            peakOptions, 60103, UsesHdr10PlusPeakSource(m_hdr10plus), 69528);
+            peakOptions, 60103,
+            AMLVS10::UsesHdr10PlusPeakSource(m_hdr10plus, AMLVS10::ReadSinkCapabilities()), 69528);
   }
 
   const auto groupBoost = AddGroup(category, 69456);
@@ -451,6 +376,16 @@ void CGUIDialogAmlVS10Settings::InitializeSettings()
   }
 }
 
+void CGUIDialogAmlVS10Settings::OnClick(const BaseSettingControlPtr& control)
+{
+  const auto setting = control ? control->GetSetting() : nullptr;
+  // The list control opens its cached options. Refresh this row after a possible HDMI change.
+  if (setting && OutputSource(setting->GetId()))
+    control->UpdateFromSetting();
+
+  CGUIDialogSettingsManualBase::OnClick(control);
+}
+
 void CGUIDialogAmlVS10Settings::SyncControlsFromState()
 {
   m_syncingControls = true;
@@ -467,7 +402,7 @@ void CGUIDialogAmlVS10Settings::SyncControlsFromState()
   if (auto peak = std::dynamic_pointer_cast<CSettingInt>(GetSetting(ID_HDR10PLUS_PEAK)))
   {
     peak->SetValue(m_hdr10PlusPeak);
-    peak->SetVisible(UsesHdr10PlusPeakSource(m_hdr10plus));
+    peak->SetVisible(AMLVS10::UsesHdr10PlusPeakSource(m_hdr10plus, AMLVS10::ReadSinkCapabilities()));
   }
   setInt(ID_VIVID_PQ, m_vividPq);
   setInt(ID_VIVID_HLG, m_vividHlg);
@@ -533,20 +468,18 @@ void CGUIDialogAmlVS10Settings::OnSettingChanged(const std::shared_ptr<const CSe
 
 void CGUIDialogAmlVS10Settings::OnResetSettings()
 {
-  const bool dvCap = aml_display_support_dv_std() || aml_display_support_dv_ll();
-  const bool hdrPq = aml_display_support_hdr_pq();
-  const bool hlg = aml_display_support_hdr_hlg();
-  m_sdr8 = DOLBY_VISION_OUTPUT_MODE_BYPASS;
-  m_sdr10 = DOLBY_VISION_OUTPUT_MODE_BYPASS;
-  m_hdr10 = hdrPq ? DOLBY_VISION_OUTPUT_MODE_BYPASS : DOLBY_VISION_OUTPUT_MODE_SDR10;
+  using AMLVS10::Source;
+  const auto caps = AMLVS10::ReadSinkCapabilities();
+  m_sdr8 = AMLVS10::ResetTarget(Source::SDR8, caps);
+  m_sdr10 = AMLVS10::ResetTarget(Source::SDR10, caps);
+  m_hdr10 = AMLVS10::ResetTarget(Source::HDR10, caps);
   m_hdr10DynamicL1 = false;
-  m_hdr10plus = hdrPq ? DOLBY_VISION_OUTPUT_MODE_BYPASS : DOLBY_VISION_OUTPUT_MODE_SDR10;
+  m_hdr10plus = AMLVS10::ResetTarget(Source::HDR10Plus, caps);
   m_hdr10PlusPeak = 4;
-  m_vividPq = DOLBY_VISION_OUTPUT_MODE_BYPASS;
-  m_vividHlg = DOLBY_VISION_OUTPUT_MODE_BYPASS;
-  m_hdrhlg = aml_vs10_hlg_default(aml_dv_type(), hdrPq, hlg);
-  m_dv = dvCap ? DOLBY_VISION_OUTPUT_MODE_IPT
-               : (hdrPq ? DOLBY_VISION_OUTPUT_MODE_HDR10 : DOLBY_VISION_OUTPUT_MODE_SDR10);
+  m_vividPq = AMLVS10::ResetTarget(Source::VividPQ, caps);
+  m_vividHlg = AMLVS10::ResetTarget(Source::VividHLG, caps);
+  m_hdrhlg = AMLVS10::ResetTarget(Source::HLG, caps);
+  m_dv = AMLVS10::ResetTarget(Source::DV, caps);
   m_sdrBoost = 0;
   m_sdrSrcMaxNits = 1000;
   m_wasReset = true;

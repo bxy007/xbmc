@@ -7,6 +7,7 @@
  */
 
 #include "DolbyVisionAML.h"
+#include "AmlVS10Options.h"
 #include "GUIDialogAmlDisplayDeviceSettings.h"
 #include "GUIDialogAmlVS10Settings.h"
 
@@ -1320,6 +1321,7 @@ struct SuppressDesktopConfirmScope
 
 static void sync_legacy_dv_mode(const std::shared_ptr<CSettings>& s);
 static bool dv_display_capabilities_ready();
+static int vs10_hlg_default();
 static bool repair_vs10_bypass_settings(int hlgMode, const std::shared_ptr<CSettings>& s);
 
 static std::string CurrentDisplayModeName()
@@ -1644,11 +1646,7 @@ static void RunInteractiveDesktopMutation(const InteractiveDesktopMutation& req,
       const DesktopOutputSnapshot committed =
           CommitDesktopPreviewDeltaToSettings(s, prev, candidate);
       if (dv_display_capabilities_ready())
-      {
-        const int hlgMode = aml_vs10_hlg_default(
-            committed.type, aml_display_support_hdr_pq(), aml_display_support_hdr_hlg());
-        repair_vs10_bypass_settings(hlgMode, s);
-      }
+        repair_vs10_bypass_settings(vs10_hlg_default(), s);
       s_revertingDesktopMode.store(false, std::memory_order_release);
       s_confirmedDesktopSnapshot = committed;
       directCommitVer = s_desktopConfigVersion.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -1760,11 +1758,7 @@ static void RunInteractiveDesktopMutation(const InteractiveDesktopMutation& req,
       const DesktopOutputSnapshot committed =
           CommitDesktopPreviewDeltaToSettings(s, prev, candidate);
       if (dv_display_capabilities_ready())
-      {
-        const int hlgMode = aml_vs10_hlg_default(
-            committed.type, aml_display_support_hdr_pq(), aml_display_support_hdr_hlg());
-        repair_vs10_bypass_settings(hlgMode, s);
-      }
+        repair_vs10_bypass_settings(vs10_hlg_default(), s);
       s_revertingDesktopMode.store(false, std::memory_order_release);
       s_confirmedDesktopSnapshot = committed;
       commitVer = s_desktopConfigVersion.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -2150,6 +2144,15 @@ static bool dv_display_capabilities_ready()
                  .Get<std::string>().value_or("") == "ok";
 }
 
+AMLVS10::SinkCapabilities AMLVS10::ReadSinkCapabilities()
+{
+  if (!dv_display_capabilities_ready())
+    return {};
+
+  return {aml_display_support_dv_std(), aml_display_support_dv_ll(), aml_display_support_hdr_pq(),
+          aml_display_support_hdr_hlg(), aml_display_support_hdr10plus(), aml_display_support_hdrvivid()};
+}
+
 static int dv_supported_gui_mode(int current)
 {
   const bool dvCap = display_supports_native_dv();
@@ -2255,150 +2258,23 @@ void dv_processor_filler(const SettingConstPtr& setting, std::vector<IntegerSett
 // 4 DV as LLDV 444 12 Bit
 // 5 DV as LLDV RGB Full 12 Bit
 
-void add_vs10_bypass(std::vector<IntegerSettingOption>& list) {list.emplace_back(g_localizeStrings.Get(60063), DOLBY_VISION_OUTPUT_MODE_BYPASS);}
-void add_vs10_dv_bypass(std::vector<IntegerSettingOption>& list) {list.emplace_back(g_localizeStrings.Get(60063), DOLBY_VISION_OUTPUT_MODE_IPT);}
-void add_vs10_sdr(std::vector<IntegerSettingOption>& list) {list.emplace_back(g_localizeStrings.Get(60064), DOLBY_VISION_OUTPUT_MODE_SDR10);}
-void add_vs10_hdr10(std::vector<IntegerSettingOption>& list) {list.emplace_back(g_localizeStrings.Get(60065), DOLBY_VISION_OUTPUT_MODE_HDR10);}
-void add_vs10_dv(std::vector<IntegerSettingOption>& list) {list.emplace_back(g_localizeStrings.Get(60066), DOLBY_VISION_OUTPUT_MODE_IPT);}
-
-int aml_vs10_hlg_default(int /*type*/, bool hdrPq, bool hlg)
+static int vs10_hlg_default()
 {
-  if (hlg)
-    return DOLBY_VISION_OUTPUT_MODE_BYPASS;
-  if (hdrPq)
-    return DOLBY_VISION_OUTPUT_MODE_HDR10;
-  if (display_supports_native_dv())
-    return DOLBY_VISION_OUTPUT_MODE_IPT;
-  return DOLBY_VISION_OUTPUT_MODE_SDR10;
+  return AMLVS10::ResetTarget(AMLVS10::Source::HLG,
+                            {aml_display_support_dv_std(), aml_display_support_dv_ll(),
+                             aml_display_support_hdr_pq(), aml_display_support_hdr_hlg()});
 }
 
-void vs10_sdr_filler(const SettingConstPtr& setting, std::vector<IntegerSettingOption>& list, int& current, void* data)
+template<AMLVS10::Source Source>
+static void vs10_filler(const SettingConstPtr&, IntegerSettingOptions& list, int& current, void*)
 {
   list.clear();
-  add_vs10_bypass(list);
-  add_vs10_sdr(list);
-  const bool hdrPq = aml_display_support_hdr_pq();
-  const bool dvCap = display_supports_native_dv();
-  if (hdrPq) add_vs10_hdr10(list);
-  if (dvCap) add_vs10_dv(list);
-
-  // Preserve saved user preference across temporary receiver swaps;
-  // playback falls back safely in aml_vs10_by_setting().
-  const bool hasCurrent = std::any_of(
-      list.begin(), list.end(), [current](const auto& option) { return option.value == current; });
-  if (!hasCurrent)
-  {
-    const bool capsReady = dv_display_capabilities_ready();
-    if (current == DOLBY_VISION_OUTPUT_MODE_HDR10)
-    {
-      if (capsReady && !hdrPq)
-        list.emplace(list.begin(),
-                     g_localizeStrings.Get(60063) + " (" + g_localizeStrings.Get(60065) + ")",
-                     current);
-      else
-        add_vs10_hdr10(list);
-    }
-    else if (current == DOLBY_VISION_OUTPUT_MODE_IPT)
-    {
-      if (capsReady && !dvCap)
-        list.emplace(list.begin(),
-                     g_localizeStrings.Get(60063) + " (" + g_localizeStrings.Get(60066) + ")",
-                     current);
-      else
-        add_vs10_dv(list);
-    }
-  }
-}
-
-void vs10_hdr10_filler(const SettingConstPtr& setting, std::vector<IntegerSettingOption>& list, int& current, void* data)
-{
-  list.clear();
-  const bool hdrPq = aml_display_support_hdr_pq();
-  const bool dvCap = display_supports_native_dv();
-  if (hdrPq) add_vs10_bypass(list);
-  add_vs10_sdr(list);
-  if (hdrPq) add_vs10_hdr10(list);
-  if (dvCap) add_vs10_dv(list);
-  if (std::none_of(list.begin(), list.end(),
-                   [current](const auto& option) { return option.value == current; }))
-  {
-    if (current == DOLBY_VISION_OUTPUT_MODE_BYPASS)
-      add_vs10_bypass(list);
-    else if (current == DOLBY_VISION_OUTPUT_MODE_HDR10)
-      add_vs10_hdr10(list);
-    else if (current == DOLBY_VISION_OUTPUT_MODE_IPT)
-      add_vs10_dv(list);
-  }
-}
-
-void vs10_hdr_hlg_filler(const SettingConstPtr& setting, std::vector<IntegerSettingOption>& list, int& current, void* data)
-{
-  list.clear();
-  const bool hlg = aml_display_support_hdr_hlg();
-  const bool hdrPq = aml_display_support_hdr_pq();
-  const bool dvCap = display_supports_native_dv();
-  if (hlg) add_vs10_bypass(list);
-  add_vs10_sdr(list);
-  if (hdrPq) add_vs10_hdr10(list);
-  if (dvCap) add_vs10_dv(list);
-  if (std::none_of(list.begin(), list.end(),
-                   [current](const auto& option) { return option.value == current; }))
-  {
-    if (current == DOLBY_VISION_OUTPUT_MODE_BYPASS)
-      add_vs10_bypass(list);
-    else if (current == DOLBY_VISION_OUTPUT_MODE_HDR10)
-      add_vs10_hdr10(list);
-    else if (current == DOLBY_VISION_OUTPUT_MODE_IPT)
-      add_vs10_dv(list);
-  }
-}
-
-void vs10_dv_filler(const SettingConstPtr& setting, std::vector<IntegerSettingOption>& list, int& current, void* data)
-{
-  list.clear();
-  const bool supportsDv = display_supports_native_dv();
-  const bool hdrPq = aml_display_support_hdr_pq();
-  if (supportsDv)
-  {
-    if (current == DOLBY_VISION_OUTPUT_MODE_BYPASS && dv_display_capabilities_ready())
-      current = DOLBY_VISION_OUTPUT_MODE_IPT;
-    add_vs10_dv_bypass(list);
-    if (hdrPq)
-      add_vs10_hdr10(list);
-    add_vs10_sdr(list);
-    if (current == DOLBY_VISION_OUTPUT_MODE_BYPASS)
-      add_vs10_bypass(list);
-    return;
-  }
-
-  add_vs10_bypass(list);
-  if (hdrPq)
-    add_vs10_hdr10(list);
-  add_vs10_sdr(list);
-  if (current == DOLBY_VISION_OUTPUT_MODE_IPT)
-    add_vs10_dv_bypass(list);
-}
-
-void aml_dv_fill_vs10_options(const std::string& settingId,
-                              std::vector<std::pair<std::string, int>>& outOptions,
-                              int& current)
-{
-  std::vector<IntegerSettingOption> list;
-  if (settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR8 ||
-      settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_SDR10)
-    vs10_sdr_filler(nullptr, list, current, nullptr);
-  else if (settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10 ||
-           settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10PLUS)
-    vs10_hdr10_filler(nullptr, list, current, nullptr);
-  else if (settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRHLG)
-    vs10_hdr_hlg_filler(nullptr, list, current, nullptr);
-  else if (settingId == CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_DV)
-    vs10_dv_filler(nullptr, list, current, nullptr);
-
-  outOptions.clear();
-  outOptions.reserve(list.size());
-  for (const auto& opt : list)
-    outOptions.emplace_back(opt.label, opt.value);
+  const bool canDiscard = Source == AMLVS10::Source::HDR10Plus && aml_dv_hdr_policy_supported() &&
+                          aml_dv_hdr_discard_metadata_supported();
+  const auto caps = AMLVS10::ReadSinkCapabilities();
+  for (const int target : AMLVS10::OutputTargets(Source, current, caps, canDiscard))
+    list.emplace_back(g_localizeStrings.Get(AMLVS10::OutputTargetLabel(Source, target, true)),
+                      target);
 }
 
 static thread_local bool s_syncingLegacyDvMode = false;
@@ -2797,8 +2673,9 @@ void CDolbyVisionAML::ValidateOutputSettings()
   const int guiMode = (processor != 0) ? DV_GUI_SDR : dv_supported_gui_mode(previousGui);
   const bool hdrPq = aml_display_support_hdr_pq();
   const bool hlg = aml_display_support_hdr_hlg();
-  const bool dvCap = display_supports_native_dv();
-  const int hlgMode = aml_vs10_hlg_default(type, hdrPq, hlg);
+  const AMLVS10::SinkCapabilities caps{aml_display_support_dv_std(), aml_display_support_dv_ll(),
+                                       hdrPq, hlg};
+  const int hlgMode = AMLVS10::ResetTarget(AMLVS10::Source::HLG, caps);
 
   aml_dv_refresh_edid_generation();
   const unsigned int curEdidGen = aml_dv_edid_generation();
@@ -2851,14 +2728,13 @@ void CDolbyVisionAML::ValidateOutputSettings()
   s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE, type);
   s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_GUI_MODE, guiMode);
   s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10,
-            hdrPq ? DOLBY_VISION_OUTPUT_MODE_BYPASS : DOLBY_VISION_OUTPUT_MODE_SDR10);
+            AMLVS10::ResetTarget(AMLVS10::Source::HDR10, caps));
   if (!s->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_UNIFIED_MIGRATED))
     s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDR10PLUS,
-              hdrPq ? DOLBY_VISION_OUTPUT_MODE_BYPASS : DOLBY_VISION_OUTPUT_MODE_SDR10);
+              AMLVS10::ResetTarget(AMLVS10::Source::HDR10Plus, caps));
   s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_HDRHLG, hlgMode);
   s->SetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_VS10_DV,
-            dvCap ? DOLBY_VISION_OUTPUT_MODE_IPT
-                  : (hdrPq ? DOLBY_VISION_OUTPUT_MODE_HDR10 : DOLBY_VISION_OUTPUT_MODE_SDR10));
+            AMLVS10::ResetTarget(AMLVS10::Source::DV, caps));
   s->SetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE_ASSIGNED, true);
   sync_legacy_dv_mode(s);
   s->Save();
@@ -3122,12 +2998,14 @@ bool CDolbyVisionAML::Setup()
   settingsManager->RegisterSettingOptionsFiller("DolbyVisionProcessor", dv_processor_filler);
 // settingsManager->RegisterSettingOptionsFiller("DolbyVisionVSVDBMinLum", vsvdb_min_filler);
 // settingsManager->RegisterSettingOptionsFiller("DolbyVisionVSVDBMaxLum", vsvdb_max_filler);
-  settingsManager->RegisterSettingOptionsFiller("DolbyVisionVS10SDR8", vs10_sdr_filler);
-  settingsManager->RegisterSettingOptionsFiller("DolbyVisionVS10SDR10", vs10_sdr_filler);
-  settingsManager->RegisterSettingOptionsFiller("DolbyVisionVS10HDR10", vs10_hdr10_filler);
-  settingsManager->RegisterSettingOptionsFiller("DolbyVisionVS10HDR10Plus", vs10_hdr10_filler);
-  settingsManager->RegisterSettingOptionsFiller("DolbyVisionVS10HDRHLG", vs10_hdr_hlg_filler);
-  settingsManager->RegisterSettingOptionsFiller("DolbyVisionVS10DV", vs10_dv_filler);
+  using AMLVS10::Source;
+  settingsManager->RegisterSettingOptionsFiller("DolbyVisionVS10SDR8", vs10_filler<Source::SDR8>);
+  settingsManager->RegisterSettingOptionsFiller("DolbyVisionVS10SDR10", vs10_filler<Source::SDR10>);
+  settingsManager->RegisterSettingOptionsFiller("DolbyVisionVS10HDR10", vs10_filler<Source::HDR10>);
+  settingsManager->RegisterSettingOptionsFiller("DolbyVisionVS10HDR10Plus",
+                                                vs10_filler<Source::HDR10Plus>);
+  settingsManager->RegisterSettingOptionsFiller("DolbyVisionVS10HDRHLG", vs10_filler<Source::HLG>);
+  settingsManager->RegisterSettingOptionsFiller("DolbyVisionVS10DV", vs10_filler<Source::DV>);
 
   migrate_gui_luminance_nits();
   if (!aml_dv_hdr_policy_supported())
@@ -3458,9 +3336,6 @@ void ProcessPendingSettingEvents(void*)
     if (ev.isRevert)
       continue;
 
-    const int dv_type = (id == CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE && ev.hasIntVal)
-                            ? ev.intVal
-                            : s->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_TYPE);
     const int dv_gui_mode = (id == CSettings::SETTING_COREELEC_AMLOGIC_DV_GUI_MODE && ev.hasIntVal)
                                 ? ev.intVal
                                 : s->GetInt(CSettings::SETTING_COREELEC_AMLOGIC_DV_GUI_MODE);
@@ -3531,9 +3406,7 @@ void ProcessPendingSettingEvents(void*)
     {
       if (dv_display_capabilities_ready())
       {
-        const int hlgMode =
-            aml_vs10_hlg_default(dv_type, aml_display_support_hdr_pq(), aml_display_support_hdr_hlg());
-        if (repair_vs10_bypass_settings(hlgMode, s))
+        if (repair_vs10_bypass_settings(vs10_hlg_default(), s))
           s->Save();
       }
       needSyncVsvdb = true;

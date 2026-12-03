@@ -2418,35 +2418,20 @@ bool aml_display_support_4k()
 
 bool aml_display_support_hdr_pq()
 {
-  bool support = false;
   CSysfsPath hdr_cap{"/sys/class/amhdmitx/amhdmitx0/hdr_cap"};
-  if (hdr_cap.Exists())
-  {
-    std::string valstr = hdr_cap.Get<std::string>().value();
-    support = (valstr.find("SMPTE ST 2084: 1") != std::string::npos);
-  }
-  return support;
+  return hdr_cap.GetOrDefault<std::string>().find("SMPTE ST 2084: 1") != std::string::npos;
 }
 
 bool aml_display_support_hdr_hlg()
 {
-  bool support = false;
   CSysfsPath hdr_cap{"/sys/class/amhdmitx/amhdmitx0/hdr_cap"};
-  if (hdr_cap.Exists())
-  {
-    std::string valstr = hdr_cap.Get<std::string>().value();
-    support = (valstr.find("Hybrid Log-Gamma: 1") != std::string::npos);
-  }
-  return support;
+  return hdr_cap.GetOrDefault<std::string>().find("Hybrid Log-Gamma: 1") != std::string::npos;
 }
 
 bool aml_display_support_hdr10plus()
 {
-  bool support = false;
   CSysfsPath hdr_cap{"/sys/class/amhdmitx/amhdmitx0/hdr_cap"};
-  if (hdr_cap.Exists())
-    support = (hdr_cap.Get<std::string>().value().find("HDR10Plus Supported: 1") != std::string::npos);
-  return support;
+  return hdr_cap.GetOrDefault<std::string>().find("HDR10Plus Supported: 1") != std::string::npos;
 }
 
 AMLHdmiAudioCaps aml_get_hdmi_audio_caps()
@@ -2502,18 +2487,8 @@ AMLHdmiAudioCaps aml_get_hdmi_audio_caps()
 
 bool aml_display_support_dv_ll()
 {
-  int support_ll = 0;
-  CRegExp regexp;
-  regexp.RegComp("LL_YCbCr_422_12BIT");
-  std::string valstr;
   CSysfsPath dv_cap{"/sys/devices/virtual/amhdmitx/amhdmitx0/dv_cap"};
-  if (dv_cap.Exists())
-  {
-    valstr = dv_cap.Get<std::string>().value();
-    support_ll = (regexp.RegFind(valstr) >= 0) ? 1 : 0;
-  }
-
-  return support_ll;
+  return dv_cap.GetOrDefault<std::string>().find("LL_YCbCr_422_12BIT") != std::string::npos;
 }
 
 int aml_display_dv_ll_rgb_max_bits()
@@ -2536,17 +2511,8 @@ bool aml_display_support_dv_ll_rgb444()
 
 bool aml_display_support_dv_std()
 {
-  int support_std = 0;
-  CRegExp regexp;
-  regexp.RegComp("DV_RGB_444_8BIT");
-  std::string valstr;
   CSysfsPath dv_cap{"/sys/devices/virtual/amhdmitx/amhdmitx0/dv_cap"};
-  if (dv_cap.Exists())
-  {
-    valstr = dv_cap.Get<std::string>().value();
-    support_std = (regexp.RegFind(valstr) >= 0) ? 1 : 0;
-  }
-  return support_std;
+  return dv_cap.GetOrDefault<std::string>().find("DV_RGB_444_8BIT") != std::string::npos;
 }
 
 bool aml_display_support_dv()
@@ -4623,7 +4589,8 @@ static AmlVs10Actions aml_dv_get_vs10_actions(StreamHdrType hdrType, unsigned in
     const auto caps = CServiceBroker::GetWinSystem()->GetDisplayHDRCapabilities();
     inputs.hdrPq = aml_display_support_hdr_pq();
     inputs.hlg = caps.SupportsHLG();
-    inputs.vivid = caps.SupportsHDRVivid();
+    inputs.vivid = caps.SupportsHDRVivid() &&
+                   (aml_hdrvivid_is_pq(hdrType) ? inputs.hdrPq : inputs.hlg);
     inputs.dvStd = aml_display_support_dv_std();
     inputs.dvLl = aml_display_support_dv_ll();
   }

@@ -8,6 +8,7 @@ set(SOURCES WinSystemAmlogic.cpp
 set(HEADERS WinSystemAmlogic.h
             VideoSyncAML.h
             DolbyVisionAML.h
+            AmlVS10Options.h
             GUIDialogAmlDisplayDeviceSettings.h
             GUIDialogAmlVS10Settings.h
             GUIDialogAmlProjectorCalc.h)

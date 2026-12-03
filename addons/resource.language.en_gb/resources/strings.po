@@ -27630,3 +27630,15 @@ msgstr ""
 msgctxt "#69557"
 msgid "Core 3 Mode 3 uses a hardware-fixed 0.005–100 nit BT.1886 OETF (20,000:1). The displayed floor is the decoded VSVDB peak divided by 20,000. VSVDB quantisation limits how closely the encoded minimum can match this floor."
 msgstr ""
+
+msgctxt "#69558"
+msgid "Map to HDR10 (unavailable)"
+msgstr ""
+
+msgctxt "#69559"
+msgid "Map to Dolby Vision (unavailable)"
+msgstr ""
+
+msgctxt "#69560"
+msgid "Discard metadata (unavailable)"
+msgstr ""

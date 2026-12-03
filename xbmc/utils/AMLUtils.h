@@ -694,11 +694,6 @@ bool aml_is_display_profile_setting(const std::string& settingId);
 bool aml_rpc_apply_display_profile_setting(const std::string& settingId,
                                            const CVariant* newValue);
 
-int aml_vs10_hlg_default(int type, bool hdrPq, bool hlg);
-void aml_dv_fill_vs10_options(const std::string& settingId,
-                              std::vector<std::pair<std::string, int>>& outOptions,
-                              int& current);
-
 enum AmlDvOutMetaState : uint8_t
 {
   AML_DV_OUT_META_INACTIVE = 0,
