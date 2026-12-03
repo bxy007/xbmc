@@ -2724,6 +2724,40 @@ AmlAvs2Capabilities aml_get_avs2_capabilities()
   return {};
 }
 
+AmlAvsCapabilities aml_get_avs_capabilities()
+{
+  AmlAvsCapabilities caps{};
+  std::ifstream profiles("/sys/class/amstream/vcodec_profile");
+  std::string line;
+  while (std::getline(profiles, line))
+  {
+    const auto end = line.find(';');
+    if (end == std::string::npos)
+      continue;
+    if (StringUtils::StartsWith(line, "avs:"))
+    {
+      caps.single = true;
+      for (auto flag : StringUtils::Split(line.substr(4, end - 4), ','))
+      {
+        StringUtils::Trim(flag);
+        if (flag == "avs+")
+          caps.singlePlus = true;
+      }
+    }
+    else if (StringUtils::StartsWith(line, "mavs:"))
+    {
+      caps.multi = true;
+      for (auto flag : StringUtils::Split(line.substr(5, end - 5), ','))
+      {
+        StringUtils::Trim(flag);
+        if (flag == "mavs+" || flag == "avs+")
+          caps.multiPlus = true;
+      }
+    }
+  }
+  return caps;
+}
+
 bool aml_support_dolby_vision()
 {
   static int support_dv = -1;

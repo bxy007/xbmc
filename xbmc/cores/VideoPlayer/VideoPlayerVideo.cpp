@@ -16,6 +16,7 @@
 #include "ServiceBroker.h"
 #include "cores/DataCacheCore.h"
 #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayLibass.h"
+#include "cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.h"
 #include "cores/VideoPlayer/Interface/DemuxPacket.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "settings/AdvancedSettings.h"
@@ -239,7 +240,8 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
     }
     else
       m_processInfo.SetVideoInterlaced(((hint.codecOptions & CODEC_INTERLACED) == CODEC_INTERLACED) &&
-                                       !(hint.width > 1920 || hint.height > 1080));
+                                       hint.width <= 1920 &&
+                                       hint.height <= (hint.codec == AV_CODEC_ID_CAVS ? 1088 : 1080));
 
     if (isVC1)
       logComponentM(LOGDEBUG, LOGVIDEO,
@@ -303,6 +305,12 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
     }
   }
 
+  if (codec && hint.codec == AV_CODEC_ID_CAVS && hint.fpsrate_doubled &&
+      !m_processInfo.IsVideoHwDecoder())
+  {
+    m_fFrameRate /= 2.0;
+    m_processInfo.SetVideoFps(static_cast<float>(m_fFrameRate));
+  }
   m_pVideoCodec = std::move(codec);
   m_hints = hint;
   m_telecineProbe = 0;
@@ -683,7 +691,7 @@ void CVideoPlayerVideo::Process()
       while (!m_bStop && m_pVideoCodec)
       {
         m_pVideoCodec->SetCodecControl(DVD_CODEC_CTRL_DRAIN);
-        bool cont = ProcessDecoderOutput(frametime, pts);
+        bool cont = ProcessDecoderOutput(frametime, pts, false);
 
         if (!cont)
           break;
@@ -705,6 +713,7 @@ void CVideoPlayerVideo::Process()
         ResolveTelecineProbe(frametime, true);
       if (pMsg->IsType(CDVDMsg::VIDEO_DRAIN_FINAL) && m_pVideoCodec)
         m_pVideoCodec->SetEof();
+      const auto* drainCodec = m_pVideoCodec.get();
       while (!m_bStop && m_pVideoCodec)
       {
         // A very short remainder can reach EOF before initial A/V resync.
@@ -719,7 +728,13 @@ void CVideoPlayerVideo::Process()
         }
         m_pVideoCodec->SetCodecControl(DVD_CODEC_CTRL_DRAIN);
         if (!ProcessDecoderOutput(frametime, pts))
+        {
+          // Software fallback replaced the codec and re-queued packets (and EOF if needed).
+          // Do not mark EOS before those replayed packets are decoded.
+          if (m_pVideoCodec.get() != drainCodec)
+            drainYielded = true;
           break;
+        }
 
         // a picture dropped in the drain is never rendered, and a decoder that drains until its
         // frames come back needs its buffer now, not at the next picture
@@ -894,7 +909,9 @@ void CVideoPlayerVideo::UpdatePlayerInfo()
   m_dataCacheCore.SetVideoQueueDataLevel(std::min(99, dataLevel));
 }
 
-bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
+bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime,
+                                             double& pts,
+                                             bool allowSoftwareFallback)
 {
   if (m_telecineProbe > 0)
   {
@@ -945,6 +962,59 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
     m_pVideoCodec->Reopen();
     m_packets.clear();
     m_renderManager.DiscardBuffer();
+    return false;
+  }
+
+  if (decoderState == CDVDVideoCodec::VC_SOFTWARE_FALLBACK)
+  {
+    if (!allowSoftwareFallback)
+      return false;
+
+    CDVDStreamInfo hints = m_hints;
+    auto fallback = m_pVideoCodec->TakeSoftwareFallback(hints);
+    hints.codecOptions |= CODEC_FORCE_SOFTWARE;
+
+    m_renderManager.PauseAsyncVideoLayerPoll();
+    m_renderManager.DiscardBuffer();
+    m_renderManager.SetDeinterlaceDelay(0);
+    m_picture.Reset();
+    m_pVideoCodec.reset();
+    m_processInfo.GetVideoBufferManager().ReleasePools();
+    m_pVideoCodec = CDVDFactoryCodec::CreateVideoCodec(hints, m_processInfo);
+    if (!m_pVideoCodec)
+    {
+      CLog::Log(LOGERROR, "CVideoPlayerVideo: could not open software fallback");
+      m_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_ABORT));
+      StopThread();
+      return false;
+    }
+
+    m_hints = std::move(hints);
+    if (m_hints.fpsrate > 0 && m_hints.fpsscale > 0)
+    {
+      const double scale = m_hints.fpsscale * (m_hints.fpsrate_doubled ? 2.0 : 1.0);
+      frametime = CDVDCodecUtils::NormalizeFrameduration(DVD_TIME_BASE * scale / m_hints.fpsrate);
+      m_fFrameRate = DVD_TIME_BASE / frametime;
+      m_processInfo.SetVideoFps(static_cast<float>(m_fFrameRate));
+    }
+    m_pVideoCodec->SetSpeed(m_speed);
+    m_ptsTracker.ResetVFRDetection();
+    ResetFrameRateCalc();
+    m_packets.clear();
+    m_isEOS = false;
+    for (const auto& saved : fallback.packets)
+    {
+      auto* packet = CDVDDemuxUtils::AllocateDemuxPacket(static_cast<int>(saved.data.size()));
+      if (!packet)
+        break;
+      std::memcpy(packet->pData, saved.data.data(), saved.data.size());
+      packet->pts = saved.pts;
+      packet->dts = saved.dts;
+      packet->m_keyFrame = saved.keyFrame;
+      SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(packet, saved.drop), 10);
+    }
+    if (fallback.eof)
+      SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::VIDEO_DRAIN_FINAL), 0);
     return false;
   }
 

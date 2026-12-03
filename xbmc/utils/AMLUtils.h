@@ -160,6 +160,37 @@ struct AmlAvs2Capabilities
   int maxBitDepth{};
 };
 AmlAvs2Capabilities aml_get_avs2_capabilities();
+struct AmlAvsCapabilities
+{
+  bool single{false};
+  bool singlePlus{false};
+  bool multi{false};
+  bool multiPlus{false};
+
+  bool SupportsSingle(int profile) const
+  {
+    if (profile == 0x48)
+      return singlePlus;
+    if (profile == 0x20 || profile == -99)
+      return single;
+    return false;
+  }
+
+  bool SupportsMulti(int profile) const
+  {
+    if (profile == 0x48)
+      return multiPlus;
+    if (profile == 0x20 || profile == -99)
+      return multi;
+    return false;
+  }
+
+  bool SupportsAny(int profile) const
+  {
+    return SupportsSingle(profile) || SupportsMulti(profile);
+  }
+};
+AmlAvsCapabilities aml_get_avs_capabilities();
 bool aml_support_dolby_vision();
 bool aml_dolby_vision_enabled();
 bool aml_dv_enabled();

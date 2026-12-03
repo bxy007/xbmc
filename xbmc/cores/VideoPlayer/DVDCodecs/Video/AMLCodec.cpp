@@ -325,7 +325,6 @@ static vformat_t codecid_to_vformat(enum AVCodecID id)
     case AV_CODEC_ID_AV1:
       format = VFORMAT_AV1;
       break;
-    case AV_CODEC_ID_AVS:
     case AV_CODEC_ID_CAVS:
       format = VFORMAT_AVS;
       break;
@@ -440,7 +439,6 @@ static vdec_type_t codec_tag_to_vdec_type(unsigned int codec_tag)
       dec_type = VIDEO_DEC_FORMAT_VP9;
       break;
     case AV_CODEC_ID_CAVS:
-    case AV_CODEC_ID_AVS:
       // avs
       dec_type = VIDEO_DEC_FORMAT_AVS;
       break;
@@ -1470,7 +1468,7 @@ static int mpeg_add_header(am_private_t *para, am_packet_t& pkt)
 int pre_header_feeding(am_private_t *para, am_packet_t& pkt)
 {
     int ret;
-    if (para->video_format == VFORMAT_AVS2)
+    if (para->video_format == VFORMAT_AVS2 || para->video_format == VFORMAT_AVS)
       return PLAYER_SUCCESS; // Sequence headers are submitted with the first picture.
     if (para->stream_type == AM_STREAM_ES) {
         if (para->video_format == VFORMAT_H264 ||
@@ -1839,7 +1837,7 @@ void CAMLCodec::SetProcessInfoVideoDetails()
   }
 }
 
-bool CAMLCodec::OpenDecoder(bool restart)
+bool CAMLCodec::OpenDecoder(bool restart, bool cavsFrameMode)
 {
   aml_set_perf_governors_for_playback();
   g_writeHeaderFailRun.store(0, std::memory_order_relaxed);
@@ -1875,6 +1873,9 @@ bool CAMLCodec::OpenDecoder(bool restart)
   m_buffer_level_ready = false;
   m_starve_bypass = false;
   m_no_data_since_reset = true;
+  m_cavsStreamWritten = 0;
+  m_cavsStreamPtsChecked = false;
+  m_cavsEndOfInput = false;
 
   if (!OpenAmlVideo())
   {
@@ -1964,6 +1965,7 @@ bool CAMLCodec::OpenDecoder(bool restart)
       break;
     case VFORMAT_REAL:
     case VFORMAT_MPEG12:
+    case VFORMAT_AVS:  // The current sequence and its extensions travel with the access unit.
     case VFORMAT_AVS2: // The current sequence and its extensions travel with the access unit.
       break;
   }
@@ -2132,6 +2134,15 @@ bool CAMLCodec::OpenDecoder(bool restart)
       am_private->gcodec.param  = (void*)EXTERNAL_PTS;
       if (m_hints.ptsinvalid)
         am_private->gcodec.param = (void*)(EXTERNAL_PTS | SYNC_OUTSIDE);
+      break;
+    case VFORMAT_AVS:
+      am_private->gcodec.format = VIDEO_DEC_FORMAT_AVS;
+      am_private->gcodec.ratio = 0x100;
+      am_private->gcodec.ratio64 = 0;
+      if (hints.fpsrate_doubled && hints.fpsrate > 0 && hints.fpsscale > 0)
+        am_private->gcodec.rate =
+            std::lround(2.0 * UNIT_FREQ * hints.fpsscale / hints.fpsrate);
+      am_private->gcodec.dec_mode = cavsFrameMode ? STREAM_TYPE_FRAME : STREAM_TYPE_SINGLE;
       break;
     case VFORMAT_AVS2:
       am_private->gcodec.format = VIDEO_DEC_FORMAT_AVS2;
@@ -2407,7 +2418,7 @@ void CAMLCodec::Abort()
   m_abort = true;
 }
 
-void CAMLCodec::Reset()
+bool CAMLCodec::Reset()
 {
   m_abort = false;
   const int resetIdx = g_resetSinceOpen.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -2426,7 +2437,7 @@ void CAMLCodec::Reset()
   CLog::Log(LOGDEBUG, "CAMLCodec::Reset");
 
   if (!m_opened)
-    return;
+    return true;
 
   SetPollDevice(-1);
 
@@ -2440,7 +2451,12 @@ void CAMLCodec::Reset()
   // libamcodec closes and initializes the decoder again with this config.
   if (am_private->video_format == VFORMAT_AVS2)
     SetDecoderConfig();
-  m_dll->codec_reset(&am_private->vcodec);
+  const int result = m_dll->codec_reset(&am_private->vcodec);
+  if (am_private->video_format == VFORMAT_AVS && result != 0)
+  {
+    logM(LOGERROR, "Amlogic AVS decoder reset failed: {}", result);
+    return false;
+  }
   RefreshHdrSession();
   m_dll->codec_set_video_delay_limited_ms(&am_private->vcodec, 1000);
 
@@ -2465,10 +2481,16 @@ void CAMLCodec::Reset()
   m_buffer_level_ready = false;
   m_starve_bypass = false;
   m_no_data_since_reset = true;
+  m_cavsStreamWritten = 0;
+  m_cavsStreamPtsChecked = false;
+  m_cavsEndOfInput = false;
+  if (am_private->video_format == VFORMAT_AVS)
+    m_wrFailActive = false;
 
   SetSpeed(m_speed, true);
 
   SetPollDevice(am_private->vcodec.cntl_handle);
+  return true;
 }
 
 bool CAMLCodec::RegisterHdrSession(uint32_t cookie)
@@ -2538,10 +2560,18 @@ bool CAMLCodec::AddData(uint8_t* pData,
 {
   if (needsReset)
     *needsReset = false;
+  const bool cavs = am_private->video_format == VFORMAT_AVS;
+  const bool frameMode = am_private->gcodec.dec_mode == STREAM_TYPE_FRAME;
+  const bool cavsStream = cavs && am_private->gcodec.dec_mode == STREAM_TYPE_SINGLE;
+  if (cavsStream && m_cavsStreamWritten)
+  {
+    pData += m_cavsStreamWritten;
+    iSize -= m_cavsStreamWritten;
+  }
   int data_len, free_len;
   int chunk_size = calc_chunk_size(iSize);
   float new_buffer_level = GetBufferLevel(chunk_size, data_len, free_len);
-  bool streambuffer(am_private->gcodec.dec_mode == STREAM_TYPE_STREAM);
+  const bool streambuffer = am_private->gcodec.dec_mode == STREAM_TYPE_STREAM || cavsStream;
 
   if (!m_buffer_level_ready) {
     m_buffer_level_ready = m_decoder_bypass_buffer_ready ||
@@ -2556,8 +2586,11 @@ bool CAMLCodec::AddData(uint8_t* pData,
 
   // vdec_input reports three nominal blocks even when the frame queue is empty.
   // The first large I picture must reach write() for the driver to grow its block.
-  const bool canGrow = am_private->video_format == VFORMAT_AVS2 && data_len == 0 && free_len > 0;
-  if (!m_opened || !pData || !iSize || free_len <= 0 || (!canGrow && new_buffer_level >= 100.0f))
+  const bool canGrow =
+      (am_private->video_format == VFORMAT_AVS2 || (cavs && frameMode)) &&
+      data_len == 0 && free_len > 0;
+  if (!m_opened || !pData || !iSize || free_len <= 0 ||
+      (!canGrow && !cavsStream && new_buffer_level >= 100.0f))
   {
     LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGVIDEO, 1000,
       "skip add data dl:{:d} fl:{:d} sz:{:d}({:d}) lv:{:.1f}% dts:{:.3f} pts:{:.3f}",
@@ -2572,7 +2605,8 @@ bool CAMLCodec::AddData(uint8_t* pData,
     return false;
   }
 
-  m_no_data_since_reset = false;
+  if (!cavs)
+    m_no_data_since_reset = false;
 
   if (am_private->hdr_buf.size > 0)
   {
@@ -2602,7 +2636,7 @@ bool CAMLCodec::AddData(uint8_t* pData,
     am_private->am_pkt.data_size = iSize;
   }
 
-  am_private->am_pkt.newflag    = 1;
+  am_private->am_pkt.newflag    = !cavsStream || !m_cavsStreamPtsChecked;
   am_private->am_pkt.isvalid    = 1;
   am_private->am_pkt.avduration = 0;
 
@@ -2612,7 +2646,8 @@ bool CAMLCodec::AddData(uint8_t* pData,
   else
   {
     am_private->am_pkt.avpts = pts;
-    m_state |= STATE_HASPTS;
+    if (!cavs)
+      m_state |= STATE_HASPTS;
   }
 
   // handle dts
@@ -2627,18 +2662,21 @@ bool CAMLCodec::AddData(uint8_t* pData,
       am_private->am_pkt.avpts = am_private->am_pkt.avdts;
   }
 
-  // We use this to determine the fill state if no PTS is given
-  if (m_cur_pts == DVD_NOPTS_VALUE)
+  if (cavs)
   {
-    // No PTS given -> use first DTS for AML ptsserver initialization
-    if ((m_state & STATE_HASPTS) == 0)
+    // Raw streams can use the first DTS as a clock origin. The single-instance
+    // stream port also needs an initial ptsserver check-in when available.
+    // Later DTS values are in decode order and cannot anchor presentation.
+    if (m_no_data_since_reset && am_private->am_pkt.avpts == UINT64_0 &&
+        (m_hints.ptsinvalid || !frameMode))
       am_private->am_pkt.avpts = am_private->am_pkt.avdts;
   }
+  else if (m_cur_pts == DVD_NOPTS_VALUE && (m_state & STATE_HASPTS) == 0)
+    am_private->am_pkt.avpts = am_private->am_pkt.avdts;
 
   // some formats need header/data tweaks.
   // the actual write occurs once in write_av_packet
   // and is controlled by am_pkt.newflag.
-  const bool frameMode = am_private->gcodec.dec_mode == STREAM_TYPE_FRAME;
   const bool managedVp9 = m_hdrSessionEpoch && am_private->video_format == VFORMAT_VP9;
   AmlFrameHdrData hdrData{hdr10plus, hdr10plusSize, managedVp9 ? m_hdrSessionEpoch : 0};
   const bool canAttachHdr10plus =
@@ -2678,11 +2716,17 @@ bool CAMLCodec::AddData(uint8_t* pData,
       break;
     }
 
-    // Frame-mode amstream accepts the whole AVS2 access unit or returns EAGAIN.
-    // Give VideoPlayer a chance to dequeue a frame before retrying the packet.
-    if (am_private->video_format == VFORMAT_AVS2 && am_private->am_pkt.isvalid)
+    if ((am_private->video_format == VFORMAT_AVS2 || cavs) && am_private->am_pkt.isvalid)
     {
+      // Frame ports retry the whole unit. The single-instance stream port can
+      // accept a prefix, which must not be written or timestamped again.
+      if (cavsStream)
+      {
+        m_cavsStreamWritten += iSize - am_private->am_pkt.data_size;
+        m_cavsStreamPtsChecked = true;
+      }
       am_private->am_pkt.data = nullptr;
+      m_wrFailActive = false;
       return false;
     }
     loop++;
@@ -2692,8 +2736,13 @@ bool CAMLCodec::AddData(uint8_t* pData,
     CancelDynamicHdrData(am_private->vcodec.handle, hdrData.epoch);
   if (loop > 1)
     LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGVIDEO, 1000, "CAMLCodec::{} Decode: write_av_packet looped {:d} times", __FUNCTION__, loop);
-  if (loop == 100)
+  if (am_private->am_pkt.isvalid && loop == 100)
   {
+    if (needsReset)
+    {
+      *needsReset = true;
+      return false;
+    }
     // Decoder got stuck; Reset
     Reset();
     return false;
@@ -2736,6 +2785,14 @@ bool CAMLCodec::AddData(uint8_t* pData,
     return false;
   }
   m_wrFailActive = false;
+  if (cavs)
+  {
+    m_cavsStreamWritten = 0;
+    m_cavsStreamPtsChecked = false;
+    m_no_data_since_reset = false;
+    if (am_private->am_pkt.avpts != UINT64_0)
+      m_state |= STATE_HASPTS;
+  }
   if (iSize > 50000)
     usleep(2000);
 
@@ -2920,7 +2977,9 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
 
   const float buffer_level = GetBufferLevel();
 
-  bool streambuffer(am_private->gcodec.dec_mode == STREAM_TYPE_STREAM);
+  const bool streambuffer = am_private->gcodec.dec_mode == STREAM_TYPE_STREAM ||
+                            (am_private->video_format == VFORMAT_AVS &&
+                             am_private->gcodec.dec_mode == STREAM_TYPE_SINGLE);
 
   const bool level_gate_open =
       (m_buffer_level_ready && (buffer_level > m_minimum_buffer_level)) || m_drain;
@@ -3074,7 +3133,9 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
     videoPicture.pts = static_cast<double>(m_cur_pts);
 
     if (am_private && am_private->vcodec.handle >= 0 &&
-        am_private->video_format != VFORMAT_AVS2)
+        am_private->video_format != VFORMAT_AVS2 &&
+        !(am_private->video_format == VFORMAT_AVS &&
+          (m_hints.forced_aspect || m_hints.aspect > 0.0)))
     {
       struct vdec_info vi{};
       if (m_dll->codec_get_vdec_info(&am_private->vcodec, &vi) == 0 && vi.ratio_control)
@@ -3091,6 +3152,18 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       videoPicture.stereoMode = "block_lr";
 
     return CDVDVideoCodec::VC_PICTURE;
+  }
+
+  if (am_private->video_format == VFORMAT_AVS &&
+      elapsed_since_last_frame > std::chrono::milliseconds{100})
+  {
+    struct vdec_info status{};
+    constexpr unsigned int fatalErrors = DECODER_FATAL_ERROR_SIZE_OVERFLOW |
+                                         DECODER_FATAL_ERROR_UNKNOW |
+                                         DECODER_FATAL_ERROR_NO_MEM;
+    if (m_dll->codec_get_vdec_info(&am_private->vcodec, &status) == 0 &&
+        (status.status & fatalErrors))
+      return CDVDVideoCodec::VC_FATAL;
   }
 
   if (m_drain)
@@ -3147,6 +3220,9 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
       logComponentM(LOGDEBUG, LOGVIDEO, "drain idle - no progress for [{:d}ms] with buffer level [{:.1f}%], ending drain",
                                     elapsed_since_last_frame.count(), buffer_level);
     }
+    if (buffer_level <= 0.0f && m_cavsEndOfInput &&
+        elapsed_since_last_frame < std::chrono::milliseconds{250})
+      return CDVDVideoCodec::VC_NONE;
     if (buffer_level <= 0.0f)
       LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGVIDEO, 1000, "drain clean exit - buffer empty");
     return CDVDVideoCodec::VC_EOF;
@@ -3167,16 +3243,21 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
 
 void CAMLCodec::SetEof()
 {
-  if (!m_opened || !am_private || !am_private->gcodec.dv_enable ||
-      am_private->gcodec.dec_mode != STREAM_TYPE_STREAM)
+  if (!m_opened || !am_private)
+    return;
+  if (am_private->video_format != VFORMAT_AVS &&
+      (!am_private->gcodec.dv_enable || am_private->gcodec.dec_mode != STREAM_TYPE_STREAM))
     return;
 
-  // Release the dual-layer byte readiness gate for the last, short buffer.
-  // Temporary starvation drains must not signal a terminal kernel EOS.
   const int result = m_dll->codec_set_eos(&am_private->vcodec, 1);
-  logComponentM(LOGDEBUG, LOGVIDEO, "terminal dual-layer EOS result={}", result);
+  if (am_private->video_format == VFORMAT_AVS && result == 0)
+  {
+    m_cavsEndOfInput = true;
+    ResetFrameTimeoutClock();
+  }
+  logComponentM(LOGDEBUG, LOGVIDEO, "terminal decoder EOS result={}", result);
   if (result != 0)
-    logM(LOGERROR, "failed to signal terminal dual-layer EOS: {}", result);
+    logM(LOGERROR, "failed to signal terminal decoder EOS: {}", result);
 }
 
 void CAMLCodec::SetDrain(bool drain)

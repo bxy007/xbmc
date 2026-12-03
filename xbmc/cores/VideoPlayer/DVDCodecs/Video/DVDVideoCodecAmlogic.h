@@ -15,11 +15,13 @@
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "utils/AMLUtils.h"
 #include "utils/AVS2Utils.h"
+#include "utils/CavsUtils.h"
 #include "utils/BitstreamConverter.h"
 #include "utils/VC1BitstreamParser.h"
 #include "AMLFrameMetadata.h"
 
 #include <cstddef>
+#include <deque>
 #include <optional>
 #include <atomic>
 #include <chrono>
@@ -118,6 +120,7 @@ public:
   virtual void SetSpeed(int iSpeed) override;
   virtual void SetCodecControl(int flags) override;
   void SetEof() override;
+  SoftwareFallback TakeSoftwareFallback(CDVDStreamInfo& hints) override;
   virtual void Abort() override;
   virtual const char* GetName(void) override { return (const char*)m_pFormatName; }
   virtual bool SupportsExtention() { return true; }
@@ -267,6 +270,63 @@ private:
   void PublishAvs2Hints();
   void ResetAvs2Access();
   void RestoreAvs2Sequence();
+  struct CavsSequence
+  {
+    // B0 followed by its sequence-level extensions in bitstream order.
+    std::vector<std::vector<uint8_t>> headers;
+    CAVS::StreamMeta meta;
+  };
+  struct CavsAccessUnit
+  {
+    FallbackPacket packet;
+    bool prepared{false};
+    bool reopenDecoder{false};
+    bool sequenceEnd{false};
+    uint8_t codingType{0};
+  };
+  struct CavsParser
+  {
+    struct Timestamp
+    {
+      int64_t start;
+      int64_t end;
+      double pts;
+      double dts;
+      bool drop;
+    };
+    CavsParser();
+    ~CavsParser();
+    AVCodecParserContext* parser;
+    AVCodecContext* codec;
+    int64_t offset{0};
+    std::deque<Timestamp> timestamps;
+  };
+  std::unique_ptr<CavsParser> m_cavsParser;
+  size_t m_cavsBufferedBytes{0};
+  std::shared_ptr<CavsSequence> m_cavsSequence;
+  std::shared_ptr<CavsSequence> m_cavsReplaySequence;
+  AmlAvsCapabilities m_cavsCaps{};
+  bool m_cavsMultiActive{false};
+  bool m_cavsFallback{false};
+  bool m_cavsAtEof{false};
+  bool m_cavsEosSent{false};
+  double m_cavsContainerAspect{0.0};
+  int m_cavsContainerFpsRate{0};
+  int m_cavsContainerFpsScale{0};
+  bool m_cavsContainerInterlaced{false};
+  bool m_cavsContainerFieldRate{false};
+  bool m_cavsSequencePrefix{false};
+  bool m_cavsNeedSecondRef{false};
+  std::deque<CavsAccessUnit> m_cavsPendingUnits;
+  bool RememberCavsHeader(const CAVS::Unit& unit);
+  void QueueCavsAccessUnits(const uint8_t* data, int size, double pts, double dts);
+  bool PrepareCavsAccessUnit(CavsAccessUnit& unit);
+  bool SubmitCavsAccessUnits();
+  bool SupportsCavsHints() const;
+  void ApplyCavsHints();
+  void PublishCavsHints();
+  void ResetCavsAccess();
+  void RestoreCavsSequence();
   int m_nalLengthSize{0};
   double m_lastCommitPts{0.0};
   std::string m_av1HintMdcv;

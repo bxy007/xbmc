@@ -262,9 +262,9 @@ public:
   CAMLCodec(CProcessInfo &processInfo, CDVDStreamInfo &hints, bool manageHdr = false);
   virtual ~CAMLCodec();
 
-  bool          OpenDecoder(bool restart);
+  bool          OpenDecoder(bool restart, bool cavsFrameMode = false);
   void          CloseDecoder(bool restart);
-  void          Reset();
+  bool          Reset();
   void          Abort();
 
   bool          Enable_vadj1();
@@ -326,6 +326,9 @@ private:
   bool             m_fieldRateHeld = false;
   bool             m_drain = false;
   bool             m_no_data_since_reset = false;
+  size_t           m_cavsStreamWritten{0};
+  bool             m_cavsStreamPtsChecked{false};
+  bool             m_cavsEndOfInput{false};
   bool             m_pictureEmitted = false;
   bool             m_stillEosSent = false;
   bool             m_manageHdr;

@@ -2614,7 +2614,10 @@ bool CVideoPlayer::IsWaitingForVideoDrainAtEof()
 
 bool CVideoPlayer::HandleReadPacketEndOfStream()
 {
-  if (m_CurrentVideo.inited)
+  // The AVS parser can hold the last picture even before the first timestamp.
+  if (m_CurrentVideo.inited ||
+      (m_CurrentVideo.id >= 0 && m_CurrentVideo.hint.codec == AV_CODEC_ID_CAVS &&
+       m_CurrentVideo.packets > 0))
   {
     m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::VIDEO_DRAIN_FINAL));
   }

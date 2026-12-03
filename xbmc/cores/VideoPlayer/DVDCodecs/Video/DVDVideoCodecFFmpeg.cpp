@@ -667,7 +667,9 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
   if (packet.recoveryPoint)
     m_started = true;
 
-  m_dts = packet.dts;
+  const bool unreliableCavsTimestamps = m_hints.codec == AV_CODEC_ID_CAVS && m_hints.ptsinvalid;
+  const bool seedCavsTime = unreliableCavsTimestamps && !m_cavsTimestampSeeded && packet.m_keyFrame;
+  m_dts = unreliableCavsTimestamps ? DVD_NOPTS_VALUE : packet.dts;
 
 #if LIBAVCODEC_VERSION_MAJOR < 60
   m_pCodecContext->reordered_opaque = pts_dtoi(packet.pts);
@@ -683,12 +685,16 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
 
   avpkt->data = packet.pData;
   avpkt->size = packet.iSize;
-  avpkt->dts = (packet.dts == DVD_NOPTS_VALUE)
+  avpkt->dts = (m_dts == DVD_NOPTS_VALUE)
                    ? AV_NOPTS_VALUE
-                   : static_cast<int64_t>(packet.dts / DVD_TIME_BASE * AV_TIME_BASE);
-  avpkt->pts = (packet.pts == DVD_NOPTS_VALUE)
+                   : static_cast<int64_t>(m_dts / DVD_TIME_BASE * AV_TIME_BASE);
+  // Use one DTS as the raw stream's presentation origin after a seek or open.
+  // Other raw timestamps follow decode order, including around B-pictures.
+  const double inputPts =
+      seedCavsTime ? packet.dts : (unreliableCavsTimestamps ? DVD_NOPTS_VALUE : packet.pts);
+  avpkt->pts = inputPts == DVD_NOPTS_VALUE
                    ? AV_NOPTS_VALUE
-                   : static_cast<int64_t>(packet.pts / DVD_TIME_BASE * AV_TIME_BASE);
+                   : static_cast<int64_t>(inputPts / DVD_TIME_BASE * AV_TIME_BASE);
   avpkt->side_data = static_cast<AVPacketSideData*>(packet.pSideData);
   avpkt->side_data_elems = packet.iSideDataElems;
 
@@ -736,6 +742,8 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
   }
 
   m_iLastKeyframe++;
+  if (ret == 0 && seedCavsTime)
+    m_cavsTimestampSeeded = true;
   // put a limit on convergence count to avoid huge mem usage on streams without keyframes
   if (m_iLastKeyframe > 300)
     m_iLastKeyframe = 300;
@@ -1070,6 +1078,7 @@ bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
 
 void CDVDVideoCodecFFmpeg::Reset()
 {
+  m_cavsTimestampSeeded = false;
   ClearSwRateCounters();
   m_started = false;
   m_startedInput = false;

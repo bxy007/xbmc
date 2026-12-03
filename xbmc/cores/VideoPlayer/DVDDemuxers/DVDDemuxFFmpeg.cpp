@@ -36,6 +36,7 @@
 #include "utils/AMLUtils.h"
 #include "utils/AVS2Utils.h"
 #include "utils/BitstreamConverter.h"
+#include "utils/CavsUtils.h"
 #include "utils/FontUtils.h"
 #include "utils/HDRMetadataUtils.h"
 #include "utils/HevcSei.h"
@@ -410,6 +411,241 @@ void ExtractAvs2Sequence(AVCodecParameters& par, const AVPacket& pkt)
   par.extradata = copy;
   par.extradata_size = static_cast<int>(size);
   CompleteAvs2Parameters(par, meta);
+}
+
+void CompleteCavsParameters(AVCodecParameters& par, const CAVS::StreamMeta& meta)
+{
+  if (!meta.hasSeq)
+    return;
+  if (par.width <= 0)
+    par.width = meta.width;
+  if (par.height <= 0)
+    par.height = meta.height;
+  if (par.profile == AV_PROFILE_UNKNOWN)
+    par.profile = meta.profile;
+  if (par.level == AV_LEVEL_UNKNOWN)
+    par.level = meta.level;
+  if (par.framerate.num <= 0 || par.framerate.den <= 0)
+  {
+    const auto [num, den] = CAVS::FrameRate(meta.frameRateCode);
+    if (num > 0 && den > 0)
+      par.framerate = {num, den};
+  }
+  if (meta.progressiveSequence)
+    par.field_order = AV_FIELD_PROGRESSIVE;
+  else if (meta.hasPic &&
+           (par.field_order == AV_FIELD_UNKNOWN || par.field_order == AV_FIELD_PROGRESSIVE))
+    par.field_order = meta.fieldOrder;
+}
+
+void ApplyCavsFrameRate(CDemuxStreamVideo& stream,
+                       const AVCodecParameters& par,
+                       const CAVS::StreamMeta& meta,
+                       bool preferSeqRate)
+{
+  const auto [seqNum, seqDen] = CAVS::FrameRate(meta.frameRateCode);
+  stream.interlaced = par.field_order == AV_FIELD_TT || par.field_order == AV_FIELD_BB ||
+                      par.field_order == AV_FIELD_TB || par.field_order == AV_FIELD_BT;
+  stream.bInterlaced = stream.interlaced && par.width <= 1920 && par.height <= 1088;
+  stream.bFpsRateDoubled = false;
+
+  if (seqNum > 0 && (preferSeqRate || stream.iFpsRate <= 0 || stream.iFpsScale <= 0))
+  {
+    stream.iFpsRate = seqNum;
+    stream.iFpsScale = seqDen;
+  }
+  if (!stream.bInterlaced)
+    return;
+
+  // The sequence rate counts coded pictures. The AML driver emits each field
+  // separately, independently of the container's time base or reported rate.
+  if (seqNum > 0)
+  {
+    stream.iFpsRate = seqNum * 2;
+    stream.iFpsScale = seqDen;
+    stream.bFpsRateDoubled = true;
+  }
+  else if (stream.iFpsRate > 0 && stream.iFpsScale > 0)
+  {
+    const double fps = static_cast<double>(stream.iFpsRate) / stream.iFpsScale;
+    if (fps >= 23.0 && fps <= 32.0 && stream.iFpsRate <= INT_MAX / 2)
+    {
+      stream.iFpsRate *= 2;
+      stream.bFpsRateDoubled = true;
+    }
+    else if (fps > 46.0 && fps <= 61.0)
+      stream.bFpsRateDoubled = true;
+  }
+}
+
+void ApplyCavsColors(CDemuxStreamVideo& stream,
+                    const AVCodecParameters& par,
+                    const CAVS::StreamMeta& meta)
+{
+  if (!meta.hasSde)
+    return;
+  if (par.color_primaries == AVCOL_PRI_UNSPECIFIED &&
+      meta.colorPrimaries != AVCOL_PRI_UNSPECIFIED)
+    stream.colorPrimaries = meta.colorPrimaries;
+  if (par.color_space == AVCOL_SPC_UNSPECIFIED && meta.colorSpace != AVCOL_SPC_UNSPECIFIED)
+    stream.colorSpace = meta.colorSpace;
+  if (par.color_trc == AVCOL_TRC_UNSPECIFIED && meta.colorTransfer != AVCOL_TRC_UNSPECIFIED)
+    stream.colorTransferCharacteristic = meta.colorTransfer;
+  if (par.color_range == AVCOL_RANGE_UNSPECIFIED && meta.colorRange != AVCOL_RANGE_UNSPECIFIED)
+    stream.colorRange = meta.colorRange;
+}
+
+struct InitialCavsProbe
+{
+  CAVS::StreamMeta meta;
+  bool started{false};
+  bool finished{false};
+
+  void Inspect(const uint8_t* data, size_t size, bool extradata = false)
+  {
+    if (finished)
+      return;
+    CAVS::ForEachUnit(data, size, [&](const CAVS::Unit& unit)
+    {
+      if (finished)
+        return;
+      if (unit.code == 0xb0)
+      {
+        CAVS::StreamMeta seq;
+        if (unit.size > CAVS::MAX_HEADER_BYTES || !CAVS::ParseUnit(unit, seq))
+        {
+          if (meta.hasSeq)
+            finished = true;
+          return;
+        }
+        if (extradata)
+        {
+          if (!meta.hasSeq)
+            meta = seq;
+          return;
+        }
+        if (started)
+        {
+          if (!CAVS::SameSequenceConfig(seq, meta))
+            finished = true;
+          return;
+        }
+        if (!CAVS::SameSequenceConfig(seq, meta))
+          meta = seq;
+        started = true;
+      }
+      else if (unit.code == 0xb5 && meta.hasSeq && (!extradata || !meta.hasSde) && unit.size > 4 &&
+               unit.size <= CAVS::MAX_HEADER_BYTES && (unit.data[4] >> 4) == 2)
+      {
+        CAVS::ParseUnit(unit, meta);
+      }
+      else if (CAVS::IsPicture(unit) && meta.hasSeq)
+      {
+        if (const auto pic = CAVS::ParsePicture(unit, meta))
+        {
+          CAVS::ObservePicture(meta, *pic);
+          if (!extradata && (meta.progressiveSequence || meta.fieldOrder != AV_FIELD_PROGRESSIVE))
+            finished = true;
+        }
+      }
+      else if (unit.code == 0xb1 && meta.hasSeq)
+        finished = true;
+    });
+  }
+};
+
+CAVS::StreamMeta ExtractCavsSequence(AVCodecParameters& par,
+                                    const AVPacket& pkt,
+                                    bool updateExtradata = true)
+{
+  CAVS::StreamMeta meta;
+  if (!pkt.data || pkt.size <= 0)
+    return meta;
+
+  std::array<CAVS::Unit, 2> headers{}; // sequence, sequence display extension
+  const auto collect = [&](const uint8_t* data, size_t size)
+  {
+    bool found = false;
+    bool seenSequence = false;
+    bool headerDone = false;
+    CAVS::ForEachUnit(data, size, [&](const CAVS::Unit& unit)
+    {
+      if (headerDone)
+        return;
+      if (unit.code == 0xb0)
+      {
+        CAVS::StreamMeta seq;
+        if (seenSequence || unit.size > CAVS::MAX_HEADER_BYTES || !CAVS::ParseUnit(unit, seq))
+        {
+          headerDone = headers[0].data != nullptr;
+          return;
+        }
+        found = true;
+        seenSequence = true;
+        if (!CAVS::SameSequenceConfig(seq, meta))
+        {
+          meta = seq;
+          headers[1] = {};
+        }
+        headers[0] = unit;
+      }
+      else if (headers[0].data && unit.code == 0xb5 && unit.size > 4 &&
+               (unit.data[4] >> 4) == 2 && CAVS::ParseUnit(unit, meta))
+      {
+        headers[1] = unit;
+        found = true;
+      }
+      if (CAVS::IsPicture(unit))
+      {
+        if (const auto pic = CAVS::ParsePicture(unit, meta))
+          CAVS::ObservePicture(meta, *pic);
+        headerDone = true;
+      }
+      else if (unit.code == 0xb1)
+        headerDone = true;
+    });
+    return found;
+  };
+  if (par.extradata && par.extradata_size > 0)
+    collect(par.extradata, static_cast<size_t>(par.extradata_size));
+  if (!updateExtradata && par.field_order == AV_FIELD_PROGRESSIVE && meta.progressiveSequence)
+    return meta;
+  const bool foundHeader = collect(pkt.data, static_cast<size_t>(pkt.size));
+  CompleteCavsParameters(par, meta);
+  if (!updateExtradata || !foundHeader || !headers[0].data)
+    return meta;
+
+  const size_t size = headers[0].size + headers[1].size;
+  if (par.extradata && static_cast<size_t>(par.extradata_size) == size)
+  {
+    size_t offset = 0;
+    bool same = true;
+    for (const auto& header : headers)
+    {
+      if (header.size && std::memcmp(par.extradata + offset, header.data, header.size) != 0)
+        same = false;
+      offset += header.size;
+    }
+    if (same)
+      return meta;
+  }
+
+  uint8_t* copy = static_cast<uint8_t*>(av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE));
+  if (!copy)
+    return meta;
+  size_t offset = 0;
+  for (const auto& header : headers)
+  {
+    if (header.size)
+    {
+      std::memcpy(copy + offset, header.data, header.size);
+      offset += header.size;
+    }
+  }
+  av_freep(&par.extradata);
+  par.extradata = copy;
+  par.extradata_size = static_cast<int>(size);
+  return meta;
 }
 
 uint8_t InspectT35HdrFormats(const uint8_t* data, size_t size)
@@ -1706,7 +1942,11 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
 
         AVStream* stream = m_pFormatContext->streams[m_pkt.pkt.stream_index];
 
-        if (IsTransportStreamReady())
+        const bool cavsPreroll = stream->codecpar->codec_id == AV_CODEC_ID_CAVS &&
+                                 stream->codecpar->extradata &&
+                                 m_pkt.pkt.pts == AV_NOPTS_VALUE &&
+                                 m_pkt.pkt.dts == AV_NOPTS_VALUE;
+        if (IsTransportStreamReady() || cavsPreroll)
         {
           // libavformat is confused by the interleaved SSIF.
           if ((!m_pSSIF || m_pSSIF->IsBluRay()) && m_program != UINT_MAX)
@@ -1733,7 +1973,8 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
         {
           // TS readiness can discard separate untimestamped sequence extensions.
           // Preserve them before the first picture reaches VideoPlayer.
-          if (stream->codecpar->codec_id == AV_CODEC_ID_AVS2 && m_pkt.pkt.dts == AV_NOPTS_VALUE &&
+          if (stream->codecpar->codec_id == AV_CODEC_ID_AVS2 &&
+              m_pkt.pkt.dts == AV_NOPTS_VALUE &&
               stream->codecpar->extradata && stream->codecpar->extradata_size > 0)
           {
             ExtractAvs2Sequence(*stream->codecpar, m_pkt.pkt);
@@ -2457,6 +2698,13 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
           avs2.Inspect(pStream->codecpar->extradata, pStream->codecpar->extradata_size);
           CompleteAvs2Parameters(*pStream->codecpar, avs2Meta);
         }
+        InitialCavsProbe cavs;
+        const auto& cavsMeta = cavs.meta;
+        if (pStream->codecpar->codec_id == AV_CODEC_ID_CAVS && pStream->codecpar->extradata_size > 0)
+        {
+          cavs.Inspect(pStream->codecpar->extradata, pStream->codecpar->extradata_size, true);
+          CompleteCavsParameters(*pStream->codecpar, cavsMeta);
+        }
         auto st = new CDemuxStreamVideoFFmpeg(pStream);
         float fps = 0;
         stream = st;
@@ -2465,10 +2713,15 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
         else
           st->bVFR = false;
 
-        // never trust pts in avi files with h264.
-        if (m_bAVI &&
-           (pStream->codecpar->codec_id == AV_CODEC_ID_H264 ||
-            pStream->codecpar->codec_id == AV_CODEC_ID_H264_MVC))
+        const bool rawNoTimestamps =
+            pStream->codecpar->codec_id == AV_CODEC_ID_CAVS &&
+            (m_pFormatContext->iformat->flags & AVFMT_NOTIMESTAMPS) != 0;
+
+        // never trust pts in avi files with h264, or raw ES without container timestamps.
+        if ((m_bAVI &&
+             (pStream->codecpar->codec_id == AV_CODEC_ID_H264 ||
+              pStream->codecpar->codec_id == AV_CODEC_ID_H264_MVC)) ||
+            rawNoTimestamps)
           st->bPTSInvalid = true;
 
         AVRational r_frame_rate = pStream->r_frame_rate;
@@ -2481,7 +2734,12 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
         st->iFpsRate  = 0;
         st->iFpsScale = 0;
 
-        if (pStream->avg_frame_rate.den && pStream->avg_frame_rate.num)
+        if (rawNoTimestamps && r_frame_rate.num > 0 && r_frame_rate.den > 0)
+        {
+          st->iFpsRate = r_frame_rate.num;
+          st->iFpsScale = r_frame_rate.den;
+        }
+        else if (pStream->avg_frame_rate.den && pStream->avg_frame_rate.num)
         {
           double fps = (double) pStream->avg_frame_rate.num / (double) pStream->avg_frame_rate.den;
           if (fps > 500. && r_frame_rate.num > 0 && r_frame_rate.den > 0) {
@@ -2503,10 +2761,23 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
           st->iFpsRate  = r_frame_rate.num;
           st->iFpsScale = r_frame_rate.den;
         }
+        else if (cavsMeta.hasSeq)
+        {
+          const auto [num, den] = CAVS::FrameRate(cavsMeta.frameRateCode);
+          if (num > 0 && den > 0)
+          {
+            st->iFpsRate = num;
+            st->iFpsScale = den;
+          }
+        }
         if (st->iFpsScale)
           fps = static_cast<float>(st->iFpsRate) / static_cast<float>(st->iFpsScale);
 
-        if (fps > 24.5f && pStream->time_base.num && pStream->time_base.den &&
+        if (pStream->codecpar->codec_id == AV_CODEC_ID_CAVS)
+        {
+          ApplyCavsFrameRate(*st, *pStream->codecpar, cavsMeta, rawNoTimestamps);
+        }
+        else if (fps > 24.5f && pStream->time_base.num && pStream->time_base.den &&
             pStream->codecpar->field_order != AV_FIELD_PROGRESSIVE && pStream->codecpar->field_order != AV_FIELD_UNKNOWN &&
             !(pStream->codecpar->width > 1920 || pStream->codecpar->height > 1080))
         {
@@ -2615,6 +2886,8 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
           st->fAspect *= (double)pStream->codecpar->width / pStream->codecpar->height;
         if (st->fAspect == 0.0 && avs2Meta.hasSeq)
           st->fAspect = AVS2::DisplayAspect(avs2Meta, st->iWidth, st->iHeight);
+        else if (st->fAspect == 0.0 && cavsMeta.hasSeq)
+          st->fAspect = CAVS::DisplayAspect(cavsMeta, st->iWidth, st->iHeight);
         st->iOrientation = 0;
         st->iBitsPerPixel = pStream->codecpar->bits_per_coded_sample;
         st->iBitRate = static_cast<int>(pStream->codecpar->bit_rate);
@@ -2626,6 +2899,8 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
           st->bitDepth = desc->comp[0].depth;
         else if (avs2Meta.bitDepth > 0)
           st->bitDepth = avs2Meta.bitDepth;
+        else if (cavsMeta.bitDepth > 0)
+          st->bitDepth = cavsMeta.bitDepth;
 
         if (st->iBitRate == 0)
           if (auto tag = av_dict_get(pStream->metadata, "BPS", nullptr, 0))
@@ -2651,6 +2926,15 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
         }
 #endif
         SetVideoColors(*st, *pStream->codecpar, st->hdr_type);
+        if (pStream->codecpar->codec_id == AV_CODEC_ID_CAVS)
+        {
+          st->avs2ContainerMetadata = std::make_shared<Avs2ContainerMetadata>(Avs2ContainerMetadata{
+              pStream->codecpar->color_range, pStream->codecpar->color_space,
+              pStream->codecpar->color_primaries, pStream->codecpar->color_trc,
+              StreamHdrType::HDR_TYPE_NONE, false, nullptr, nullptr});
+          if (cavsMeta.hasSde)
+            ApplyCavsColors(*st, *pStream->codecpar, cavsMeta);
+        }
 
         // https://github.com/FFmpeg/FFmpeg/blob/release/7.0/doc/APIchanges
         const AVPacketSideData* sideData = nullptr;
@@ -3376,7 +3660,32 @@ std::string CDVDDemuxFFmpeg::ConvertCodecToInternalStereoMode(const std::string 
 void CDVDDemuxFFmpeg::ParsePacket(AVPacket* pkt)
 {
   AVStream* st = m_pFormatContext->streams[pkt->stream_index];
-  if (!st || st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || st->codecpar->extradata)
+  if (!st || st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
+    return;
+  if (st->codecpar->codec_id == AV_CODEC_ID_CAVS)
+  {
+    AVCodecParameters& par = *st->codecpar;
+    const bool updateExtradata = !par.extradata || (m_checkTransportStream && !m_startTime);
+    if (updateExtradata || par.field_order == AV_FIELD_UNKNOWN ||
+        par.field_order == AV_FIELD_PROGRESSIVE)
+    {
+      const AVFieldOrder previousOrder = par.field_order;
+      const auto meta = ExtractCavsSequence(par, *pkt, updateExtradata);
+      if (auto* video = dynamic_cast<CDemuxStreamVideo*>(GetStream(st->index)))
+      {
+        if (previousOrder != par.field_order)
+        {
+          const bool rawNoTimestamps =
+              (m_pFormatContext->iformat->flags & AVFMT_NOTIMESTAMPS) != 0;
+          ApplyCavsFrameRate(*video, par, meta, rawNoTimestamps);
+          ++video->changes;
+        }
+      }
+    }
+    if (par.extradata)
+      return;
+  }
+  else if (st->codecpar->extradata)
     return;
   if (st->codecpar->codec_id == AV_CODEC_ID_AVS2)
   {
@@ -3495,61 +3804,57 @@ TRANSPORT_STREAM_STATE CDVDDemuxFFmpeg::TransportStreamAudioState()
 
 TRANSPORT_STREAM_STATE CDVDDemuxFFmpeg::TransportStreamVideoState()
 {
-  AVStream* st = nullptr;
   bool hasVideo = false;
 
   if (m_program == 0 && !m_pFormatContext->nb_programs)
     return TRANSPORT_STREAM_STATE::NONE;
 
+  const auto checkStream = [&](unsigned int index)
+  {
+    const AVStream* st = m_pFormatContext->streams[index];
+    if (st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
+      return false;
+    hasVideo = true;
+    if (static_cast<int>(index) != m_pkt.pkt.stream_index || !st->codecpar->extradata)
+      return false;
+
+    const int64_t timestamp =
+        m_pkt.pkt.dts == AV_NOPTS_VALUE && st->codecpar->codec_id == AV_CODEC_ID_CAVS
+            ? m_pkt.pkt.pts
+            : m_pkt.pkt.dts;
+    if (timestamp == AV_NOPTS_VALUE)
+      return false;
+    if (!m_startTime)
+    {
+      m_startTime = st->codecpar->codec_id == AV_CODEC_ID_CAVS
+                        ? timestamp * av_q2d(st->time_base) - 0.000001
+                        : av_rescale(timestamp, st->time_base.num, st->time_base.den) - 0.000001;
+      m_seekStream = index;
+    }
+    return true;
+  };
+
   if (m_program != UINT_MAX)
   {
-    for (unsigned int i = 0; i < m_pFormatContext->programs[m_program]->nb_stream_indexes; i++)
+    const AVProgram* program = m_pFormatContext->programs[m_program];
+    for (unsigned int i = 0; i < program->nb_stream_indexes; ++i)
     {
-      int idx = m_pFormatContext->programs[m_program]->stream_index[i];
-      st = m_pFormatContext->streams[idx];
-      if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
-      {
-        if (idx == m_pkt.pkt.stream_index && m_pkt.pkt.dts != AV_NOPTS_VALUE &&
-            st->codecpar->extradata)
-        {
-          if (!m_startTime)
-          {
-            m_startTime =
-                av_rescale(m_pkt.pkt.dts, st->time_base.num, st->time_base.den) - 0.000001;
-            m_seekStream = idx;
-          }
-          return TRANSPORT_STREAM_STATE::READY;
-        }
-        hasVideo = true;
-      }
+      if (checkStream(program->stream_index[i]))
+        return TRANSPORT_STREAM_STATE::READY;
     }
   }
   else
   {
-    for (unsigned int i = 0; i < m_pFormatContext->nb_streams; i++)
+    for (unsigned int i = 0; i < m_pFormatContext->nb_streams; ++i)
     {
-      st = m_pFormatContext->streams[i];
-      if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
-      {
-        if (static_cast<int>(i) == m_pkt.pkt.stream_index && m_pkt.pkt.dts != AV_NOPTS_VALUE &&
-            st->codecpar->extradata)
-        {
-          if (!m_startTime)
-          {
-            m_startTime =
-                av_rescale(m_pkt.pkt.dts, st->time_base.num, st->time_base.den) - 0.000001;
-            m_seekStream = i;
-          }
-          return TRANSPORT_STREAM_STATE::READY;
-        }
-        hasVideo = true;
-      }
+      if (checkStream(i))
+        return TRANSPORT_STREAM_STATE::READY;
     }
   }
-  if (hasVideo && m_startTime)
-    return TRANSPORT_STREAM_STATE::READY;
 
-  return (hasVideo) ? TRANSPORT_STREAM_STATE::NOTREADY : TRANSPORT_STREAM_STATE::NONE;
+  return hasVideo ? (m_startTime ? TRANSPORT_STREAM_STATE::READY
+                               : TRANSPORT_STREAM_STATE::NOTREADY)
+                  : TRANSPORT_STREAM_STATE::NONE;
 }
 
 bool CDVDDemuxFFmpeg::IsTransportStreamReady()
@@ -3807,6 +4112,7 @@ void CDVDDemuxFFmpeg::ProbeInitialHdrMetadata()
     uint8_t nalLengthSize{0};
     bool hasHlgAtc{false};
     InitialAvs2Probe avs2{};
+    InitialCavsProbe cavs{};
     unsigned int videoPacketsSeen{0};
   };
 
@@ -3830,7 +4136,8 @@ void CDVDDemuxFFmpeg::ProbeInitialHdrMetadata()
 #endif
 
     if (stream->codec != AV_CODEC_ID_HEVC && stream->codec != AV_CODEC_ID_AV1 &&
-        stream->codec != AV_CODEC_ID_VP9 && stream->codec != AV_CODEC_ID_AVS2)
+        stream->codec != AV_CODEC_ID_VP9 && stream->codec != AV_CODEC_ID_AVS2 &&
+        stream->codec != AV_CODEC_ID_CAVS)
       continue;
 
     ProbeCandidate candidate{static_cast<CDemuxStreamVideo*>(stream)};
@@ -3839,6 +4146,8 @@ void CDVDDemuxFFmpeg::ProbeInitialHdrMetadata()
                       candidate.nalLengthSize);
     else if (stream->codec == AV_CODEC_ID_AVS2)
       candidate.avs2.Inspect(stream->extraData.GetData(), stream->extraData.GetSize(), true);
+    else if (stream->codec == AV_CODEC_ID_CAVS)
+      candidate.cavs.Inspect(stream->extraData.GetData(), stream->extraData.GetSize(), true);
     candidates.emplace(index, candidate);
   }
 
@@ -3892,6 +4201,10 @@ void CDVDDemuxFFmpeg::ProbeInitialHdrMetadata()
       else if (stream.codec == AV_CODEC_ID_AVS2)
       {
         candidate.avs2.Inspect(packet->data, static_cast<size_t>(packet->size));
+      }
+      else if (stream.codec == AV_CODEC_ID_CAVS)
+      {
+        candidate.cavs.Inspect(packet->data, static_cast<size_t>(packet->size));
       }
       else if (stream.codec == AV_CODEC_ID_HEVC)
       {
@@ -3954,6 +4267,43 @@ void CDVDDemuxFFmpeg::ProbeInitialHdrMetadata()
              static_cast<int>(stream.colorTransferCharacteristic),
              static_cast<int>(stream.colorSpace),
              static_cast<int>(stream.colorRange), candidate.videoPacketsSeen);
+    }
+    if (stream.codec == AV_CODEC_ID_CAVS)
+    {
+      const auto& meta = candidate.cavs.meta;
+      AVStream* avStream = m_pFormatContext->streams[index];
+      AVCodecParameters& par = *avStream->codecpar;
+      CompleteCavsParameters(par, meta);
+      if (meta.hasSeq)
+      {
+        stream.iWidth = par.width;
+        stream.iHeight = par.height;
+        stream.profile = par.profile;
+        stream.level = par.level;
+        const double sar = SelectAspect(avStream, stream.bForcedAspect);
+        stream.fAspect = sar > 0.0 ? sar * par.width / par.height
+                                   : CAVS::DisplayAspect(meta, par.width, par.height);
+        if (meta.bitDepth > 0 && !av_pix_fmt_desc_get(static_cast<AVPixelFormat>(par.format)))
+          stream.bitDepth = meta.bitDepth;
+        const bool rawNoTimestamps =
+            m_pFormatContext->iformat &&
+            (m_pFormatContext->iformat->flags & AVFMT_NOTIMESTAMPS) != 0;
+        ApplyCavsFrameRate(stream, par, meta, rawNoTimestamps);
+      }
+      if (meta.hasSeq || meta.hasSde)
+      {
+        SetVideoColors(stream, par, DetermineHdrType(avStream));
+        if (meta.hasSde)
+          ApplyCavsColors(stream, par, meta);
+      }
+      if (meta.hasSeq || meta.hasSde || meta.hasPic)
+        logM(LOGDEBUG,
+             "Initial CAVS probe: stream {} hasSeq={} hasPic={} profile={:#x} level={:#x} "
+             "width={} height={} fps={}/{}{} fieldOrder={} aspect={:.3f} bitDepth={} (videoPkts={})",
+             index, meta.hasSeq, meta.hasPic, stream.profile, stream.level, stream.iWidth,
+             stream.iHeight, stream.iFpsRate, stream.iFpsScale, stream.bInterlaced ? "i" : "p",
+             static_cast<int>(par.field_order), stream.fAspect, stream.bitDepth,
+             candidate.videoPacketsSeen);
     }
     if (candidate.hasHlgAtc)
     {

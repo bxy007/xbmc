@@ -130,7 +130,23 @@ public:
     VC_FLUSHED,         //< the decoder lost it's state, we need to restart decoding again
     VC_NOBUFFER,        //< last FFmpeg GetBuffer failed
     VC_REOPEN,          //< decoder request to re-open
-    VC_EOF              //< EOF
+    VC_EOF,             //< EOF
+    VC_SOFTWARE_FALLBACK
+  };
+
+  struct FallbackPacket
+  {
+    std::vector<uint8_t> data;
+    double pts;
+    double dts;
+    bool keyFrame{false};
+    bool drop{false};
+  };
+
+  struct SoftwareFallback
+  {
+    std::vector<FallbackPacket> packets;
+    bool eof{false};
   };
 
   explicit CDVDVideoCodec(CProcessInfo &processInfo) : m_processInfo(processInfo), 
@@ -262,6 +278,8 @@ public:
    * Decoder request to re-open
    */
   virtual void Reopen() {}
+
+  virtual SoftwareFallback TakeSoftwareFallback(CDVDStreamInfo&) { return {}; }
 
   /**
   * Indicates that the decoder supports extention streams.

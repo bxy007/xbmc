@@ -326,7 +326,8 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
   if (!isVc1 &&
       !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_VIDEOPLAYER_USEAMCODEC))
     return false;
-  if ((hints.stills && hints.fpsrate == 0) || (hints.width == 0 && hints.codec != AV_CODEC_ID_AVS2))
+  if ((hints.stills && hints.fpsrate == 0) ||
+      (hints.width == 0 && hints.codec != AV_CODEC_ID_AVS2 && hints.codec != AV_CODEC_ID_CAVS))
     return false;
 
   // close open decoder if necessary
@@ -355,6 +356,10 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
   m_avs2Sequence.reset();
   m_avs2ReplaySequence.reset();
   ResetAvs2Access();
+  m_cavsSequence.reset();
+  m_cavsReplaySequence.reset();
+  m_cavsMultiActive = false;
+  ResetCavsAccess();
   m_hdr10PlusUpgraded = false;
   m_streamMeta = {};
   m_metadataSequencer.Reset();
@@ -536,10 +541,54 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
       if (m_vc1DropFrameEnabled)
         CSysfsPath(VC1_DROP_FRAME_PATH, 1);
       break;
-    case AV_CODEC_ID_AVS:
     case AV_CODEC_ID_CAVS:
+    {
+      m_cavsSequence = std::make_shared<CavsSequence>();
+      m_cavsCaps = aml_get_avs_capabilities();
+      m_cavsMultiActive = false;
+      m_cavsParser = std::make_unique<CavsParser>();
+      if (!m_cavsParser->parser || !m_cavsParser->codec)
+        goto FAIL;
+      m_cavsContainerAspect = hints.aspect;
+      m_cavsContainerFpsRate = hints.fpsrate;
+      m_cavsContainerFpsScale = hints.fpsscale;
+      m_cavsContainerInterlaced = hints.interlaced;
+      m_cavsContainerFieldRate = hints.fpsrate_doubled;
+      if (!m_hints.avs2ContainerMetadata)
+      {
+        m_hints.avs2ContainerMetadata = std::make_shared<const Avs2ContainerMetadata>(
+            Avs2ContainerMetadata{hints.colorRange, hints.colorSpace, hints.colorPrimaries,
+                                  hints.colorTransferCharacteristic, StreamHdrType::HDR_TYPE_NONE,
+                                  false, nullptr, nullptr});
+      }
+      bool sawPicture = false;
+      CAVS::ForEachUnit(hints.extradata.GetData(), hints.extradata.GetSize(),
+                        [&](const CAVS::Unit& unit)
+                        {
+                          if (sawPicture)
+                            return;
+                          if (CAVS::IsPicture(unit))
+                          {
+                            if (const auto pic = CAVS::ParsePicture(unit, m_cavsSequence->meta))
+                              CAVS::ObservePicture(m_cavsSequence->meta, *pic);
+                            sawPicture = true;
+                          }
+                          else
+                            RememberCavsHeader(unit);
+                        });
+      ApplyCavsHints();
+      if (!SupportsCavsHints())
+      {
+        logM(LOGDEBUG, "AVS1/AVS+ hardware does not support {}x{} profile {:#x} at {} bits{}",
+             m_hints.width, m_hints.height, m_hints.profile, m_hints.bitdepth,
+             (m_cavsSequence && m_cavsSequence->meta.legacyDraft) ? " (pre-2006 draft)" : "");
+        goto FAIL;
+      }
+      if (!m_cavsSequence->headers.empty())
+        m_cavsReplaySequence = m_cavsSequence;
       m_pFormatName = "am-avs";
       break;
+    }
     case AV_CODEC_ID_AVS2:
       m_avs2Sequence = std::make_shared<Avs2Sequence>();
       m_avs2Caps = aml_get_avs2_capabilities();
@@ -827,6 +876,10 @@ void CDVDVideoCodecAmlogic::Close(void)
   m_avs2Sequence.reset();
   m_avs2ReplaySequence.reset();
   ResetAvs2Access();
+  m_cavsSequence.reset();
+  m_cavsReplaySequence.reset();
+  m_cavsMultiActive = false;
+  ResetCavsAccess();
   ResetDualLayerState();
 
   if (m_bitstream && (m_hints.codec == AV_CODEC_ID_H264 || m_hints.codec == AV_CODEC_ID_HEVC))
@@ -1747,6 +1800,453 @@ bool CDVDVideoCodecAmlogic::PrepareAvs2Packet(const DemuxPacket& packet, double 
   return true;
 }
 
+CDVDVideoCodecAmlogic::CavsParser::CavsParser()
+  : parser(av_parser_init(AV_CODEC_ID_CAVS)), codec(avcodec_alloc_context3(nullptr))
+{
+  if (codec)
+  {
+    codec->codec_type = AVMEDIA_TYPE_VIDEO;
+    codec->codec_id = AV_CODEC_ID_CAVS;
+  }
+}
+
+CDVDVideoCodecAmlogic::CavsParser::~CavsParser()
+{
+  if (parser)
+    av_parser_close(parser);
+  avcodec_free_context(&codec);
+}
+
+void CDVDVideoCodecAmlogic::ResetCavsAccess()
+{
+  m_has_keyframe = false;
+  m_cavsNeedSecondRef = false;
+  m_cavsSequencePrefix = false;
+  m_cavsFallback = false;
+  m_cavsAtEof = false;
+  m_cavsEosSent = false;
+  m_cavsBufferedBytes = 0;
+  m_cavsParser.reset();
+  m_cavsPendingUnits.clear();
+}
+
+void CDVDVideoCodecAmlogic::RestoreCavsSequence()
+{
+  m_cavsSequence = m_cavsReplaySequence ? m_cavsReplaySequence : std::make_shared<CavsSequence>();
+  ApplyCavsHints();
+  ResetCavsAccess();
+}
+
+bool CDVDVideoCodecAmlogic::RememberCavsHeader(const CAVS::Unit& unit)
+{
+  if (unit.code == 0xb0)
+  {
+    m_cavsSequence = std::make_shared<CavsSequence>();
+    m_cavsSequencePrefix = true;
+    if (unit.size > CAVS::MAX_HEADER_BYTES)
+      return false;
+    m_cavsSequence->headers.emplace_back(unit.data, unit.data + unit.size);
+    return CAVS::ParseUnit(unit, m_cavsSequence->meta);
+  }
+
+  if (unit.code == 0xb2)
+    return false;
+  if (unit.code != 0xb5 || !m_cavsSequencePrefix)
+  {
+    m_cavsSequencePrefix = false;
+    return false;
+  }
+  if (unit.size < 5 || unit.size > CAVS::MAX_HEADER_BYTES)
+    return false;
+
+  const int id = unit.data[4] >> 4;
+  if (id == 0 || id == 7)
+    return false;
+  auto meta = m_cavsSequence->meta;
+  if (id == 2 && !CAVS::ParseUnit(unit, meta))
+    return false;
+  if (m_cavsSequence == m_cavsReplaySequence)
+    m_cavsSequence = std::make_shared<CavsSequence>(*m_cavsSequence);
+  m_cavsSequence->meta = meta;
+  auto& headers = m_cavsSequence->headers;
+  if (!headers.empty())
+  {
+    const auto previous = std::find_if(
+        std::next(headers.begin()), headers.end(),
+        [id](const auto& part) { return part.size() > 4 && (part[4] >> 4) == id; });
+    if (previous != headers.end())
+      headers.erase(previous);
+    headers.emplace_back(unit.data, unit.data + unit.size);
+  }
+  return true;
+}
+
+bool CDVDVideoCodecAmlogic::SupportsCavsHints() const
+{
+  const auto& seq = m_cavsSequence->meta;
+  if (seq.hasSeq)
+    return !seq.legacyDraft && m_cavsCaps.SupportsAny(seq.profile) && seq.chromaFormat == 1 &&
+           seq.bitDepth == 8 && seq.width <= 1920 && seq.height <= 1088;
+  if (!m_cavsSequence->headers.empty())
+    return false;
+
+  // Without a sequence header, defer admission until the first I-picture.
+  return m_cavsCaps.SupportsAny(m_hints.profile) && m_hints.bitdepth <= 8 &&
+         m_hints.width <= 1920 && m_hints.height <= 1088;
+}
+
+void CDVDVideoCodecAmlogic::ApplyCavsHints()
+{
+  if (!m_cavsSequence)
+    return;
+  const auto& meta = m_cavsSequence->meta;
+  if (meta.hasSeq)
+  {
+    m_hints.width = meta.width;
+    m_hints.height = meta.height;
+    m_hints.profile = meta.profile;
+    m_hints.level = meta.level;
+    m_hints.bitdepth = meta.bitDepth;
+    const double dar = CAVS::DisplayAspect(meta, meta.width, meta.height);
+    m_hints.aspect = dar > 0.0 && !m_hints.forced_aspect ? dar : m_cavsContainerAspect;
+    const auto [seqNum, seqDen] = CAVS::FrameRate(meta.frameRateCode);
+    const bool interlacedPicture = meta.fieldOrder != AV_FIELD_PROGRESSIVE &&
+                                   meta.fieldOrder != AV_FIELD_UNKNOWN;
+    const bool sameSequence = !m_cavsReplaySequence ||
+                              CAVS::SameSequenceConfig(meta, m_cavsReplaySequence->meta);
+    m_hints.interlaced = !meta.progressiveSequence &&
+                         (interlacedPicture || (sameSequence && m_cavsContainerInterlaced));
+    m_hints.fpsrate = m_cavsContainerFpsRate;
+    m_hints.fpsscale = m_cavsContainerFpsScale;
+    m_hints.fpsrate_doubled = m_cavsContainerFieldRate;
+    if (seqNum > 0)
+    {
+      m_hints.fpsrate = m_hints.interlaced ? seqNum * 2 : seqNum;
+      m_hints.fpsscale = seqDen;
+      m_hints.fpsrate_doubled = m_hints.interlaced;
+    }
+  }
+
+  const Avs2ContainerMetadata emptyContainer{};
+  const auto& container =
+      m_hints.avs2ContainerMetadata ? *m_hints.avs2ContainerMetadata : emptyContainer;
+  const bool sdrHd = m_hints.width > 1024 || m_hints.height >= 600;
+  m_hints.colorRange =
+      container.colorRange != AVCOL_RANGE_UNSPECIFIED
+          ? container.colorRange
+          : (meta.hasSde && meta.colorRange != AVCOL_RANGE_UNSPECIFIED ? meta.colorRange
+                                                                       : AVCOL_RANGE_MPEG);
+  m_hints.colorPrimaries =
+      container.colorPrimaries != AVCOL_PRI_UNSPECIFIED
+          ? container.colorPrimaries
+          : (meta.hasSde && meta.hasColorDescription &&
+                     meta.colorPrimaries != AVCOL_PRI_UNSPECIFIED
+                 ? meta.colorPrimaries
+                 : (sdrHd ? AVCOL_PRI_BT709 : AVCOL_PRI_SMPTE170M));
+  m_hints.colorSpace =
+      container.colorSpace != AVCOL_SPC_UNSPECIFIED
+          ? container.colorSpace
+          : (meta.hasSde && meta.hasColorDescription && meta.colorSpace != AVCOL_SPC_UNSPECIFIED
+                 ? meta.colorSpace
+                 : (sdrHd ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M));
+  m_hints.colorTransferCharacteristic =
+      container.colorTransferCharacteristic != AVCOL_TRC_UNSPECIFIED
+          ? container.colorTransferCharacteristic
+          : (meta.hasSde && meta.hasColorDescription &&
+                     meta.colorTransfer != AVCOL_TRC_UNSPECIFIED
+                 ? meta.colorTransfer
+                 : (sdrHd ? AVCOL_TRC_BT709 : AVCOL_TRC_SMPTE170M));
+}
+
+void CDVDVideoCodecAmlogic::PublishCavsHints()
+{
+  auto& cache = CServiceBroker::GetDataCacheCore();
+  cache.SetVideoBitDepth(m_hints.bitdepth);
+  cache.SetVideoColorPrimaries(m_hints.colorPrimaries);
+  cache.SetVideoColorSpace(m_hints.colorSpace);
+  cache.SetVideoColorRange(m_hints.colorRange);
+  cache.SetVideoColorTransferCharacteristic(m_hints.colorTransferCharacteristic);
+  m_aspect_ratio = static_cast<float>(m_hints.aspect);
+  m_processInfo.SetVideoDAR(m_aspect_ratio);
+  m_processInfo.SetVideoDimensions(m_hints.width, m_hints.height);
+  m_processInfo.SetVideoInterlaced(m_hints.interlaced);
+  if (m_hints.fpsrate > 0 && m_hints.fpsscale > 0)
+  {
+    const double fps = static_cast<double>(m_hints.fpsrate) / m_hints.fpsscale;
+    m_processInfo.SetVideoFps(static_cast<float>(fps));
+    m_Codec->SetVideoRate(std::lround(96000.0 / fps));
+  }
+  m_videobuffer.iWidth = m_hints.width;
+  m_videobuffer.iHeight = m_hints.height;
+  m_videobuffer.color_range = m_hints.colorRange == AVCOL_RANGE_JPEG;
+  m_videobuffer.colorBits = m_hints.bitdepth;
+  m_videobuffer.color_space = m_hints.colorSpace;
+  m_videobuffer.color_primaries = m_hints.colorPrimaries;
+  m_videobuffer.m_originalColorPrimaries = m_hints.colorPrimaries;
+  m_videobuffer.color_transfer = m_hints.colorTransferCharacteristic;
+}
+
+void CDVDVideoCodecAmlogic::QueueCavsAccessUnits(const uint8_t* data,
+                                                int size,
+                                                double pts,
+                                                double dts)
+{
+  if (!m_cavsParser)
+    m_cavsParser = std::make_unique<CavsParser>();
+
+  auto& state = *m_cavsParser;
+  auto* parser = state.parser;
+  const bool flush = size == 0;
+  if (!parser || !state.codec)
+  {
+    m_cavsFallback = true;
+    if (!flush)
+      m_cavsPendingUnits.push_back({{{data, data + size}, pts, dts}});
+    return;
+  }
+
+  if (!flush && state.timestamps.size() < 256)
+    state.timestamps.push_back(
+        {state.offset, state.offset + size, pts, dts, (m_codecControlFlags & DVD_CODEC_CTRL_DROP) != 0});
+
+  do
+  {
+    uint8_t* frame = nullptr;
+    int frameSize = 0;
+    const int consumed = av_parser_parse2(parser, state.codec, &frame, &frameSize, data,
+                                         size, AV_NOPTS_VALUE, AV_NOPTS_VALUE, state.offset);
+    state.offset += consumed;
+    if (frameSize > 0 && static_cast<size_t>(frameSize) <= MAX_AVS2_PACKET)
+    {
+      const auto picture = CAVS::FindPicture(frame, frameSize);
+      bool keyFrame = false;
+      bool drop = false;
+      double framePts = DVD_NOPTS_VALUE;
+      double frameDts = DVD_NOPTS_VALUE;
+      if (picture < static_cast<size_t>(frameSize))
+      {
+        const int64_t pictureEnd = parser->frame_offset + static_cast<int64_t>(picture) + 4;
+        keyFrame = frame[picture + 3] == 0xb3;
+        // A timestamp can arrive with the picture start after an untimed prefix.
+        // Consume it once even if the input packet holds several pictures.
+        while (!state.timestamps.empty() && state.timestamps.front().start < pictureEnd)
+        {
+          const auto& timestamp = state.timestamps.front();
+          if (timestamp.end > parser->frame_offset)
+          {
+            drop = timestamp.drop;
+            if (framePts == DVD_NOPTS_VALUE && std::abs(timestamp.pts) < MAX_VALID_TIMESTAMP)
+              framePts = timestamp.pts;
+            if (frameDts == DVD_NOPTS_VALUE && std::abs(timestamp.dts) < MAX_VALID_TIMESTAMP)
+              frameDts = timestamp.dts;
+          }
+          state.timestamps.pop_front();
+        }
+      }
+      m_cavsPendingUnits.push_back({{{frame, frame + frameSize}, framePts, frameDts, keyFrame, drop}});
+    }
+    m_cavsBufferedBytes = frameSize > 0 ? 0 : m_cavsBufferedBytes + consumed;
+    if (m_cavsBufferedBytes > MAX_AVS2_PACKET ||
+        static_cast<size_t>(frameSize) > MAX_AVS2_PACKET)
+    {
+      RestoreCavsSequence();
+      return;
+    }
+    if ((!consumed && !frameSize) || flush)
+      return;
+    data += consumed;
+    size -= consumed;
+  } while (size > 0);
+}
+
+bool CDVDVideoCodecAmlogic::PrepareCavsAccessUnit(CavsAccessUnit& unit)
+{
+  auto& data = unit.packet.data;
+  std::optional<CAVS::Unit> picture;
+  bool inBandSequence = false;
+  bool videoEdit = false;
+  CAVS::ForEachUnit(data.data(), data.size(),
+                    [&](const CAVS::Unit& part)
+                    {
+                      if (part.code == 0xb1)
+                        unit.sequenceEnd = true;
+                      if (picture)
+                        return;
+                      if (CAVS::IsPicture(part))
+                      {
+                        picture = part;
+                        m_cavsSequencePrefix = false;
+                        return;
+                      }
+                      inBandSequence |= part.code == 0xb0;
+                      videoEdit |= part.code == 0xb7;
+                      RememberCavsHeader(part);
+                    });
+
+  if (videoEdit || (unit.sequenceEnd && !picture))
+    m_has_keyframe = false;
+  if (!picture)
+    return false;
+
+  const auto pic = CAVS::ParsePicture(*picture, m_cavsSequence->meta);
+  if (pic)
+  {
+    if (m_cavsSequence == m_cavsReplaySequence)
+    {
+      auto updated = m_cavsSequence->meta;
+      if (CAVS::ObservePicture(updated, *pic))
+      {
+        m_cavsSequence = std::make_shared<CavsSequence>(*m_cavsSequence);
+        m_cavsSequence->meta = updated;
+      }
+    }
+    else
+      CAVS::ObservePicture(m_cavsSequence->meta, *pic);
+  }
+  if (!SupportsCavsHints() || (inBandSequence && !m_cavsSequence->meta.hasSeq))
+  {
+    m_has_keyframe = false;
+    if (picture->code == 0xb3)
+      m_cavsFallback = true;
+    return false;
+  }
+  if (!pic)
+    return false;
+
+  const auto& seq = m_cavsSequence->meta;
+  if (m_opened && m_cavsReplaySequence != m_cavsSequence)
+  {
+    const bool activeSupports = m_cavsMultiActive ? m_cavsCaps.SupportsMulti(seq.profile)
+                                                 : m_cavsCaps.SupportsSingle(seq.profile);
+    unit.reopenDecoder = !activeSupports || seq.profile != m_hints.profile ||
+                         seq.width != m_hints.width || seq.height != m_hints.height ||
+                         (m_cavsReplaySequence &&
+                          seq.lowDelay != m_cavsReplaySequence->meta.lowDelay);
+  }
+
+  if (!m_has_keyframe || unit.reopenDecoder)
+  {
+    if (pic->codingType != 0)
+      return false;
+    if (!inBandSequence)
+    {
+      size_t prefixSize = 0;
+      for (const auto& header : m_cavsSequence->headers)
+        prefixSize += header.size();
+      if (prefixSize > MAX_AVS2_PACKET - data.size())
+        return false;
+
+      std::vector<uint8_t> withHeaders;
+      withHeaders.reserve(prefixSize + data.size());
+      for (const auto& header : m_cavsSequence->headers)
+        withHeaders.insert(withHeaders.end(), header.begin(), header.end());
+      withHeaders.insert(withHeaders.end(), data.begin(), data.end());
+      data = std::move(withHeaders);
+    }
+    m_cavsNeedSecondRef = !seq.lowDelay;
+  }
+
+  // B pictures need two references after opening, a seek or a sequence change.
+  if (pic->codingType == 2 && (seq.lowDelay || m_cavsNeedSecondRef))
+    return false;
+  unit.codingType = pic->codingType;
+  unit.prepared = true;
+  return true;
+}
+
+bool CDVDVideoCodecAmlogic::SubmitCavsAccessUnits()
+{
+  while (!m_cavsPendingUnits.empty() && !m_cavsFallback)
+  {
+    auto& unit = m_cavsPendingUnits.front();
+    if (!unit.prepared && !PrepareCavsAccessUnit(unit))
+    {
+      if (!m_cavsFallback)
+        m_cavsPendingUnits.pop_front();
+      continue;
+    }
+
+    if (unit.reopenDecoder && m_opened)
+    {
+      if (m_videoBufferPool)
+        m_videoBufferPool->ReleaseAllBuffers();
+      m_videoBufferPool.reset();
+      m_Codec->CloseDecoder(true);
+      m_opened = false;
+      unit.reopenDecoder = false;
+      m_has_keyframe = false;
+    }
+
+    const bool updateHints = m_cavsSequence != m_cavsReplaySequence || !m_opened;
+    if (updateHints)
+      ApplyCavsHints();
+    if (!m_opened)
+    {
+      m_cavsMultiActive = m_cavsCaps.SupportsMulti(m_hints.profile);
+      if (!m_Codec->OpenDecoder(false, m_cavsMultiActive))
+      {
+        logM(LOGERROR, "Failed to open Amlogic AVS decoder");
+        m_cavsFallback = true;
+        continue;
+      }
+      m_videoBufferPool = std::make_shared<CAMLVideoBufferPool>();
+      m_opened = true;
+      if (aml_dv_mode() == DV_MODE_ON)
+        aml_dv_set_osd_max(aml_dv_osd_max_nits());
+    }
+
+    auto& packet = unit.packet;
+    bool needsReset = false;
+    if (!m_Codec->AddData(packet.data.data(), packet.data.size(), Avs2Timestamp(packet.dts),
+                          Avs2Timestamp(packet.pts), nullptr, 0, &needsReset))
+    {
+      if (!needsReset)
+        return false;
+      // A stream write can have consumed a prefix before returning EAGAIN.
+      // Reset the port before the next random-access picture.
+      if (!m_Codec->Reset())
+      {
+        m_cavsFallback = true;
+        break;
+      }
+      m_has_keyframe = false;
+      m_cavsPendingUnits.pop_front();
+      continue;
+    }
+
+    if (m_has_keyframe && unit.codingType != 2)
+      m_cavsNeedSecondRef = false;
+    m_has_keyframe = !unit.sequenceEnd;
+    m_cavsReplaySequence = m_cavsSequence;
+    if (updateHints)
+      PublishCavsHints();
+    m_cavsPendingUnits.pop_front();
+  }
+  return true;
+}
+
+CDVDVideoCodec::SoftwareFallback CDVDVideoCodecAmlogic::TakeSoftwareFallback(CDVDStreamInfo& hints)
+{
+  if (!m_cavsAtEof && m_cavsParser)
+    QueueCavsAccessUnits(nullptr, 0, DVD_NOPTS_VALUE, DVD_NOPTS_VALUE);
+
+  ApplyCavsHints();
+  hints = m_hints;
+  if (m_cavsSequence && !m_cavsSequence->headers.empty())
+  {
+    std::vector<uint8_t> headers;
+    for (const auto& header : m_cavsSequence->headers)
+      headers.insert(headers.end(), header.begin(), header.end());
+    hints.extradata = FFmpegExtraData(headers.data(), headers.size());
+  }
+
+  SoftwareFallback fallback;
+  fallback.eof = m_cavsAtEof;
+  for (auto& unit : m_cavsPendingUnits)
+    fallback.packets.emplace_back(std::move(unit.packet));
+  return fallback;
+}
+
 bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
 {
   uint8_t *pData(packet.pData);
@@ -1758,6 +2258,7 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
   double effectiveDts = packet.dts;
   double effectivePts = packet.pts;
   const bool avs2 = m_hints.codec == AV_CODEC_ID_AVS2;
+  const bool cavs = m_hints.codec == AV_CODEC_ID_CAVS;
   if (avs2)
   {
     if (!pData || packet.iSize <= 0)
@@ -1781,6 +2282,24 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
       pData += m_avs2PacketOffset;
       iSize -= static_cast<uint32_t>(m_avs2PacketOffset);
     }
+  }
+  else if (cavs)
+  {
+    // Apply backpressure before taking ownership of another demux packet.
+    // Once queued, an access unit stays available for retries and fallback.
+    if (!SubmitCavsAccessUnits() || m_cavsFallback)
+      return false;
+    if (!pData || packet.iSize <= 0)
+      return true;
+    if (iSize > MAX_AVS2_PACKET)
+    {
+      Reset();
+      return true;
+    }
+    QueueCavsAccessUnits(pData, packet.iSize, packet.pts, packet.dts);
+    ApplyDynamicDoViSettings();
+    SubmitCavsAccessUnits();
+    return true;
   }
 
   if (pData)
@@ -1945,7 +2464,8 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
   m_last_added = m_Codec->AddData(pData, iSize, effectiveDts,
                                 m_hints.ptsinvalid ? DVD_NOPTS_VALUE : effectivePts,
                                 m_stripHdr10Plus ? nullptr : hdr10plus,
-                                m_stripHdr10Plus ? 0 : hdr10plusSize, avs2 ? &needsReset : nullptr);
+                                m_stripHdr10Plus ? 0 : hdr10plusSize,
+                                avs2 ? &needsReset : nullptr);
   if (needsReset)
   {
     Reset();
@@ -2083,7 +2603,10 @@ void CDVDVideoCodecAmlogic::Reset(void)
   // configuration that will be replayed in front of the first post-seek I picture.
   if (m_hints.codec == AV_CODEC_ID_AVS2)
     RestoreAvs2Sequence();
-  m_Codec->Reset();
+  else if (m_hints.codec == AV_CODEC_ID_CAVS)
+    RestoreCavsSequence();
+  if (!m_Codec->Reset() && m_hints.codec == AV_CODEC_ID_CAVS)
+    m_cavsFallback = true;
 
   m_last_added = true;
   m_last_pData = nullptr;
@@ -2120,10 +2643,25 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
   if (!m_Codec)
     return VC_ERROR;
 
+  const bool cavs = m_hints.codec == AV_CODEC_ID_CAVS;
+  if (cavs && (!m_cavsPendingUnits.empty() || (m_cavsAtEof && !m_cavsEosSent)))
+  {
+    if (SubmitCavsAccessUnits() && m_cavsAtEof && !m_cavsFallback && !m_cavsEosSent)
+    {
+      m_Codec->SetEof();
+      m_cavsEosSent = true;
+    }
+  }
+  if (m_cavsFallback)
+    return VC_SOFTWARE_FALLBACK;
   if (!m_opened)
     return (m_codecControlFlags & DVD_CODEC_CTRL_DRAIN) ? VC_EOF : VC_BUFFER;
 
   VCReturn retVal = m_Codec->GetPicture(m_videobuffer);
+  if (retVal == VC_FATAL && cavs)
+    return VC_SOFTWARE_FALLBACK;
+  if (!m_cavsPendingUnits.empty() && (retVal == VC_BUFFER || retVal == VC_EOF))
+    return VC_NONE;
 
   if (retVal == VC_PICTURE)
   {
@@ -2134,6 +2672,9 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
       m_videobuffer.color_primaries = m_hints.colorPrimaries;
       m_videobuffer.color_transfer = m_hints.colorTransferCharacteristic;
     }
+    if (m_hints.codec == AV_CODEC_ID_CAVS && !m_hints.forced_aspect &&
+        m_aspect_ratio <= 0.0f && m_hints.aspect > 0.0)
+      m_aspect_ratio = static_cast<float>(m_hints.aspect);
 
     pVideoPicture->SetParams(m_videobuffer);
 
@@ -2152,7 +2693,10 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
 
   pVideoPicture->iDisplayWidth  = pVideoPicture->iWidth;
   pVideoPicture->iDisplayHeight = pVideoPicture->iHeight;
-  if (m_aspect_ratio > (m_hints.codec == AV_CODEC_ID_AVS2 ? 0.0f : 1.0f) && !m_hints.forced_aspect)
+  if (m_aspect_ratio > ((m_hints.codec == AV_CODEC_ID_AVS2 || m_hints.codec == AV_CODEC_ID_CAVS)
+                            ? 0.0f
+                            : 1.0f) &&
+      !m_hints.forced_aspect)
   {
     pVideoPicture->iDisplayWidth  = ((int)lrint(pVideoPicture->iHeight * m_aspect_ratio)) & ~3;
     if (pVideoPicture->iDisplayWidth > pVideoPicture->iWidth)
@@ -2167,7 +2711,13 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
 
 void CDVDVideoCodecAmlogic::SetEof()
 {
-  if (m_Codec)
+  if (m_hints.codec == AV_CODEC_ID_CAVS)
+  {
+    if (!m_cavsAtEof && m_cavsParser)
+      QueueCavsAccessUnits(nullptr, 0, DVD_NOPTS_VALUE, DVD_NOPTS_VALUE);
+    m_cavsAtEof = true;
+  }
+  else if (m_Codec)
     m_Codec->SetEof();
 }
 
