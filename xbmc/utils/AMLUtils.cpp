@@ -187,6 +187,7 @@ enum amdv_hdr_target {
   AMDV_TARGET_SDR10     = 3,
   AMDV_TARGET_SDR8      = 4,
   AMDV_TARGET_ORIGINAL  = 5,
+  AMDV_TARGET_UNRESOLVED = 254,
   AMDV_TARGET_PENDING   = 255,
 };
 
@@ -415,11 +416,13 @@ bool aml_dv_read_hdr_state(AmlHdrPolicyState& out)
     return false;
 
   s_hdrPolicyDetectedFormats |= state.raw_dyn_mask;
-  // A frame may have been latched just before its route was resolved. Keep the
-  // previous selection only while the same epoch and policy remain in effect.
+  // Older kernels can omit the route during a frame boundary. Only reuse
+  // those fields when the snapshot has no transition and the source still matches.
   if (state.effective_vs10_mode != AMDV_TARGET_PENDING)
     s_hdrPolicyState = state;
-  else if (s_hdrPolicyState.session_epoch == state.session_epoch &&
+  else if (state.pending_vs10_mode == AMDV_TARGET_PENDING &&
+           s_hdrPolicyState.session_epoch == state.session_epoch &&
+           s_hdrPolicyState.transfer_characteristic == state.transfer_characteristic &&
            s_hdrPolicyState.policy_generation == state.policy_generation)
   {
     state.selected_dyn_format = s_hdrPolicyState.selected_dyn_format;
