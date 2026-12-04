@@ -70,7 +70,7 @@ public:
   CHevcSei() = default;
   ~CHevcSei() = default;
 
-  uint8_t m_payloadType{0};
+  uint32_t m_payloadType{0};
   size_t m_payloadSize{0};
 
   // In relation to the input SEI rbsp payload
@@ -93,11 +93,8 @@ public:
                                   std::vector<uint8_t>& buf,
                                   std::vector<CHevcSei>& messages);
 
-  // Returns a pair with:
-  //   1) a bool for whether or not the NALU SEI payload contains a HDR10+ SEI message.
-  //   2) a vector of bytes:
-  //      When not empty: the new NALU containing all but the HDR10+ SEI message.
-  //      Otherwise: the NALU contained only one HDR10+ SEI and can be discarded.
+  // Returns the rewritten NALU. An empty result means the message is absent or
+  // the NALU contains no other complete SEI messages.
   static const std::vector<uint8_t> RemoveHdr10PlusFromSeiNalu(
       const uint8_t* inData, const size_t inDataLen);
 
@@ -105,8 +102,10 @@ public:
       const uint8_t* inData, const size_t inDataLen);
 
  private:
-  // Parses single SEI message from the reader and pushes it to the list
-  static int ParseSeiMessage(CBitstreamReader& br, std::vector<CHevcSei>& messages);
+  static bool ParseSeiMessage(const uint8_t* buf,
+                              const uint8_t* end,
+                              const uint8_t*& next,
+                              std::vector<CHevcSei>& messages);
 
   static std::vector<CHevcSei> ParseSeiRbspInternal(const uint8_t* buf, const size_t len);
 

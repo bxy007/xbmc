@@ -203,6 +203,7 @@ public:
   uint16_t GetDoviSourceMaxPq() const { return m_doviSourceMaxPq; }
   uint8_t GetDoviSourceProfile() const { return m_doviSourceProfile; }
   void SetAmlogicElStartupGate(bool enabled) { m_amlElStartupGate = enabled; }
+  void SetDropShortHevcSei(bool enabled) { m_dropShortHevcSei = enabled; }
   bool CanStartDecode() const;
   void SetAppendCMv40(enum DOVICMv40Mode value) {
     if (m_append_cmv40 != value) InvalidateDoViCache();
@@ -325,7 +326,7 @@ protected:
   void ScanAnnexbHdrStaticMetadata(const uint8_t* pData, int iSize);
   void ScanAnnexbDoviSourceMetadata(const uint8_t* data, int size);
   void LatchDoviSourceMaxPq(uint16_t sourceMaxPq);
-  void StripAnnexbHdr10Plus(const uint8_t* data, int size);
+  bool RewriteAnnexbHevcSei(const uint8_t* data, int size, bool stripHdr10Plus);
 
   void ProcessDoViRpuWrap(uint8_t* buf, int32_t nal_size, uint8_t** poutbuf, uint32_t& poutbuf_size, double pts);
   void ProcessDoViRpu(uint8_t* buf, int32_t nal_size, uint8_t** poutbuf, int* poutbuf_size, double pts);
@@ -344,7 +345,7 @@ protected:
   bool m_outputFailed{false};
   bool m_invalidHevcConfig{false};
   std::vector<uint8_t> m_dtdlBuffer;
-  std::vector<uint8_t> m_annexbHdr10PlusBuffer;
+  std::vector<uint8_t> m_annexbSeiBuffer;
   DoviMetaVersionMemo m_doviMetaVerMemo;
   DoviMetaVersionMemo m_doviSrcMetaVerMemo;
   std::vector<uint8_t> m_seiBuf;
@@ -367,6 +368,7 @@ protected:
   StreamHdrType m_initial_hdrType;
   bool m_start_decode;
   bool m_amlElStartupGate{false};
+  bool m_dropShortHevcSei{false};
   bool m_elReady{false};
   bool m_elNeedsReset{false};
   bool m_elDropLeadingRasl{false};

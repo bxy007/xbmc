@@ -675,6 +675,7 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
         m_nalLengthSize = (m_hints.extradata.GetData()[21] & 0x3) + 1;
 
       m_bitstream = std::make_unique<CBitstreamConverter>(m_hints);
+      m_bitstream->SetDropShortHevcSei(!m_hints.cryptoSession);
       m_bitstream->SetAmlogicElStartupGate(!m_hints.cryptoSession &&
                                           aml_dv_mode() != DV_MODE_OFF);
       m_bitstream->Open(true);
@@ -755,10 +756,10 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
         }
       }
 
-      // make sure we do not leak the existing m_hints.extradata
-      m_hints.extradata = {};
-      m_hints.extradata = FFmpegExtraData(m_bitstream->GetExtraSize());
-      memcpy(m_hints.extradata.GetData(), m_bitstream->GetExtraData(), m_hints.extradata.GetSize());
+      if (const int extraSize = m_bitstream->GetExtraSize(); extraSize > 0)
+        m_hints.extradata = FFmpegExtraData(m_bitstream->GetExtraData(), extraSize);
+      else
+        m_hints.extradata = {};
       break;
     default:
       CLog::Log(LOGDEBUG, "{}: Unknown hints.codec({:d})", __MODULE_NAME__, m_hints.codec);

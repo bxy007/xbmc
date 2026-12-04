@@ -805,6 +805,22 @@ const uint8_t* GetWrappedEl(const uint8_t* nal, size_t size)
   return nal + 2;
 }
 
+bool IsShortHevcSei(unsigned type, const uint8_t* nal, size_t size)
+{
+  if (type == HEVC_NAL_UNSPEC63)
+  {
+    if (const uint8_t* el = GetWrappedEl(nal, size))
+    {
+      type = (el[0] >> 1) & 0x3f;
+      size -= 2;
+    }
+  }
+
+  // The decoder needs the two-byte NAL header and at least one byte each for
+  // payload_type and payload_size. A shorter SEI can consume the next start code.
+  return (type == HEVC_NAL_SEI_PREFIX || type == HEVC_NAL_SEI_SUFFIX) && size < 4;
+}
+
 bool IsAnnexbExtraData(const uint8_t* data, int size)
 {
   if (size == 0)
@@ -1395,10 +1411,16 @@ bool CBitstreamConverter::Open(bool to_annexb)
       return false;
       break;
     case AV_CODEC_ID_HEVC:
-      if (UseElStartupGate() && m_to_annexb && IsAnnexbExtraData(in_extradata, in_extrasize))
+      if (m_to_annexb && (m_dropShortHevcSei || UseElStartupGate()) &&
+          IsAnnexbExtraData(in_extradata, in_extrasize))
       {
-        if (in_extrasize)
-          m_extraData = FFmpegExtraData(in_extradata, in_extrasize);
+        if (m_dropShortHevcSei && RewriteAnnexbHevcSei(in_extradata, in_extrasize, false))
+        {
+          in_extradata = m_annexbSeiBuffer.data();
+          in_extrasize = static_cast<int>(m_annexbSeiBuffer.size());
+        }
+        m_extraData = in_extrasize > 0 ? FFmpegExtraData(in_extradata, in_extrasize)
+                                     : FFmpegExtraData{};
         return true;
       }
       if (in_extrasize < 23 || in_extradata == NULL)
@@ -1521,6 +1543,7 @@ bool CBitstreamConverter::Convert(uint8_t* pData, int iSize, double pts)
   m_inputSize = 0;
   m_convertSize = 0;
   m_inputBuffer = NULL;
+  m_combine = false;
   m_useElOutput = m_outputFailed = false;
 
   if (!pData || iSize <= 0 || m_invalidHevcConfig)
@@ -1555,23 +1578,26 @@ bool CBitstreamConverter::Convert(uint8_t* pData, int iSize, double pts)
             return false;
           m_inputSize = iSize;
           m_inputBuffer = pData;
-          ScanAnnexbHdrStaticMetadata(pData, iSize);
-#ifdef HAVE_LIBDOVI
-          ScanAnnexbDoviSourceMetadata(pData, iSize);
-#endif
-          if (m_removeHdr10Plus &&
-              (m_initial_hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
-               m_initial_hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS))
+          const bool stripHdr10Plus = m_removeHdr10Plus &&
+                                      (m_initial_hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
+                                       m_initial_hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS);
+          if (m_codec == AV_CODEC_ID_HEVC && (m_dropShortHevcSei || stripHdr10Plus) &&
+              RewriteAnnexbHevcSei(pData, iSize, stripHdr10Plus))
           {
-            StripAnnexbHdr10Plus(pData, iSize);
+            m_inputSize = static_cast<int>(m_annexbSeiBuffer.size());
+            m_inputBuffer = m_inputSize > 0 ? m_annexbSeiBuffer.data() : nullptr;
             if (m_inputSize == 0)
               return false;
           }
+          ScanAnnexbHdrStaticMetadata(m_inputBuffer, m_inputSize);
+#ifdef HAVE_LIBDOVI
+          ScanAnnexbDoviSourceMetadata(m_inputBuffer, m_inputSize);
+#endif
           if (!m_start_decode)
           {
             constexpr unsigned int START_DECODE_SCAN_FRAME_LIMIT = 120;
-            const uint8_t* buf = pData;
-            const uint8_t* buf_end = pData + iSize;
+            const uint8_t* buf = m_inputBuffer;
+            const uint8_t* buf_end = m_inputBuffer + m_inputSize;
             uint32_t state = -1;
             while (!m_start_decode)
             {
@@ -1732,6 +1758,7 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
     bool convert_vivid_meta = false;
     HdrVividStats vivid_stats{};
     bool au_has_rpu = false;
+    const bool dropShortHevcSei = m_codec == AV_CODEC_ID_HEVC && m_dropShortHevcSei;
 
     TinyBlPicture blPicture;
     const bool padTinyBl = m_hints.dovi.dv_profile == 7 &&
@@ -1740,6 +1767,7 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
     start = buf;
     end = buf + bl_frame_nal_buf_size;
     bool au_has_inband_sps = false;
+    bool hasBlNal = false;
     while (buf < end)
     {
       uint32_t size;
@@ -1748,6 +1776,12 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
         return false;
       buf += lenSize;
       const uint8_t nal_type = (buf[0] >> 1) & 0x3f;
+      if (dropShortHevcSei && IsShortHevcSei(nal_type, buf, size))
+      {
+        buf += size;
+        continue;
+      }
+      hasBlNal = true;
 
       switch (nal_type) {
 
@@ -1813,10 +1847,6 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
 
     InsertHEVCFillerNAL(&m_convertBuffer, offset, blPicture.lastVclEnd, blPicture.FillerSize());
 
-    constexpr unsigned int START_DECODE_SCAN_FRAME_LIMIT = 120;
-    if (!m_start_decode && ++m_annexbStartScanCount >= START_DECODE_SCAN_FRAME_LIMIT)
-      m_start_decode = true;
-
     if (m_convert_bitstream)
       buf = pData_el;
     else
@@ -1824,6 +1854,7 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
 
     // process el frame data
     end = buf + el_frame_nal_buf_size;
+    bool hasElNal = false;
     while (buf < end)
     {
       uint32_t size;
@@ -1831,13 +1862,19 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
       if (!ReadLengthPrefixedNal(nal, end, lenSize, 2, size) || !ValidHevcNalHeader(nal, size))
         return false;
       buf += lenSize;
+      const uint8_t nal_type = (buf[0] >> 1) & 0x3f;
+      if (dropShortHevcSei && IsShortHevcSei(nal_type, buf, size))
+      {
+        buf += size;
+        continue;
+      }
+      hasElNal = true;
+
       const bool elAllowed = !ShouldRemoveDovi() && !convert_hdr10plus_meta &&
                              m_convert_dovi == DOVIMode::MODE_NONE;
       if (useElGate && elAllowed && m_convert_bitstream &&
           avc_find_startcode(buf, buf + size) != buf + size)
         return false;
-      const uint8_t nal_type = (buf[0] >> 1) & 0x3f;
-
       // Annex-B DT-DL seeks can start with EL AUD/SEI/predictive slices before
       // its parameter sets.  Let configuration reach the slave first; starting
       // it on those prefix NALs can make its recovery search skip shared BL data.
@@ -1872,6 +1909,13 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
 
       buf += size;
     }
+
+    if (!hasBlNal && !hasElNal)
+      return false;
+
+    constexpr unsigned int START_DECODE_SCAN_FRAME_LIMIT = 120;
+    if (hasBlNal && !m_start_decode && ++m_annexbStartScanCount >= START_DECODE_SCAN_FRAME_LIMIT)
+      m_start_decode = true;
 
     const bool preserveNativeHdr10Plus =
         m_nativeHdr10PlusActive || m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS;
@@ -2423,22 +2467,32 @@ void CBitstreamConverter::ScanAnnexbDoviSourceMetadata(const uint8_t* data, int 
 }
 #endif
 
-void CBitstreamConverter::StripAnnexbHdr10Plus(const uint8_t* data, int size)
+bool CBitstreamConverter::RewriteAnnexbHevcSei(const uint8_t* data, int size, bool stripHdr10Plus)
 {
-  if (size < 6)
-    return;
+  if (size < 4)
+    return false;
 
   const uint8_t* const end = data + size;
   const uint8_t* unchanged = data;
-  m_annexbHdr10PlusBuffer.clear();
+  bool keptNal = false;
+  m_annexbSeiBuffer.clear();
   const uint8_t* start = avc_find_startcode(data, end);
   while (start < end)
   {
     const uint8_t* nal = start + (start[2] == 1 ? 3 : 4);
     const uint8_t* next = avc_find_startcode(nal, end);
-    if (next - nal > 2 && ((nal[0] >> 1) & 0x3f) == HEVC_NAL_SEI_PREFIX)
+    const size_t nalSize = next - nal;
+    if (nalSize == 0)
     {
-      const size_t nalSize = next - nal;
+      start = next;
+      continue;
+    }
+
+    const unsigned type = (nal[0] >> 1) & 0x3f;
+    bool rewrite = m_dropShortHevcSei && IsShortHevcSei(type, nal, nalSize);
+    std::vector<uint8_t> rewritten;
+    if (!rewrite && stripHdr10Plus && type == HEVC_NAL_SEI_PREFIX && nalSize > 2)
+    {
       const auto meta = CHevcSei::ExtractMetadata(nal, nalSize, m_seiBuf, m_seiMessages);
       if (meta.hdr10Plus)
       {
@@ -2448,24 +2502,28 @@ void CBitstreamConverter::StripAnnexbHdr10Plus(const uint8_t* data, int size)
           m_dataCacheCore.SetVideoSourceHdrType(StreamHdrType::HDR_TYPE_HDR10PLUS);
         }
 
-        const auto rewritten = CHevcSei::RemoveHdr10PlusFromSeiNalu(nal, nalSize);
-        // Keep the original start code if other SEI messages remain in this NAL.
-        m_annexbHdr10PlusBuffer.insert(m_annexbHdr10PlusBuffer.end(), unchanged,
-                                      rewritten.empty() ? start : nal);
-        m_annexbHdr10PlusBuffer.insert(m_annexbHdr10PlusBuffer.end(), rewritten.begin(),
-                                      rewritten.end());
-        unchanged = next;
+        rewritten = CHevcSei::RemoveHdr10PlusFromSeiNalu(nal, nalSize);
+        rewrite = true;
       }
     }
+    if (rewrite)
+    {
+      // Keep the original start code if other SEI messages remain in this NAL.
+      m_annexbSeiBuffer.insert(m_annexbSeiBuffer.end(), unchanged, rewritten.empty() ? start : nal);
+      m_annexbSeiBuffer.insert(m_annexbSeiBuffer.end(), rewritten.begin(), rewritten.end());
+      unchanged = next;
+    }
+    keptNal |= !rewrite || !rewritten.empty();
     start = next;
   }
 
-  if (unchanged != data)
-  {
-    m_annexbHdr10PlusBuffer.insert(m_annexbHdr10PlusBuffer.end(), unchanged, end);
-    m_inputBuffer = m_annexbHdr10PlusBuffer.data();
-    m_inputSize = static_cast<int>(m_annexbHdr10PlusBuffer.size());
-  }
+  if (unchanged == data)
+    return false;
+  if (keptNal)
+    m_annexbSeiBuffer.insert(m_annexbSeiBuffer.end(), unchanged, end);
+  else
+    m_annexbSeiBuffer.clear();
+  return true;
 }
 
 bool CBitstreamConverter::IsPqHdrBaseLayer() const
@@ -2812,6 +2870,7 @@ bool CBitstreamConverter::BitstreamConvert(uint8_t* pData, int iSize, uint8_t **
   bool convert_vivid_meta = false;
   HdrVividStats vivid_stats{};
   bool au_has_rpu = false;
+  bool hasNal = false;
 
   TinyBlPicture blPicture;
   const bool padTinyBl = m_codec == AV_CODEC_ID_HEVC && m_hints.dovi.dv_profile == 7 &&
@@ -2875,7 +2934,13 @@ bool CBitstreamConverter::BitstreamConvert(uint8_t* pData, int iSize, uint8_t **
     else
     {
       unit_type = (*buf >> 1) & 0x3f;
+      if (m_dropShortHevcSei && IsShortHevcSei(unit_type, buf, nal_size))
+      {
+        buf += nal_size;
+        continue;
+      }
     }
+    hasNal = true;
 
     // Don't add sps/pps if the unit already contain them
     if (m_sps_pps_context.first_idr && (unit_type == nal_sps || unit_type == nal_pps))
@@ -2938,6 +3003,9 @@ bool CBitstreamConverter::BitstreamConvert(uint8_t* pData, int iSize, uint8_t **
 
     buf += nal_size;
   }
+
+  if (!hasNal)
+    return false;
 
   uint32_t sizeWithFiller = *poutbuf_size;
   InsertHEVCFillerNAL(poutbuf, sizeWithFiller, blPicture.lastVclEnd, blPicture.FillerSize());

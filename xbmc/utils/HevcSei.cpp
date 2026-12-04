@@ -10,6 +10,7 @@
 #include "HDR10Plus.h"
 
 #include <algorithm>
+#include <limits>
 
 namespace
 {
@@ -19,13 +20,34 @@ constexpr uint8_t SEI_TYPE_CONTENT_LIGHT_LEVEL_INFO = 144;
 // ITU-T H.265 Annex D alternative_transfer_characteristics payload type.
 constexpr uint8_t SEI_TYPE_ALTERNATIVE_TRANSFER_CHARACTERISTICS = 147;
 
+bool IsRbspTrailingBits(const uint8_t* next, const uint8_t* end)
+{
+  return next < end && *next == 0x80 &&
+         std::all_of(next + 1, end, [](uint8_t byte) { return byte == 0x00; });
+}
+
+template<typename T>
+bool ReadSeiValue(const uint8_t*& next, const uint8_t* end, T& value)
+{
+  while (next < end)
+  {
+    const uint8_t byte = *next++;
+    if (value > std::numeric_limits<T>::max() - byte)
+      return false;
+    value += byte;
+    if (byte != 0xff)
+      return true;
+  }
+  return false;
+}
+
 bool HasContainedPayload(
   const CHevcSei& sei,
   const std::vector<uint8_t>& buf,
   size_t minSize = 0)
 {
-  return (sei.m_payloadSize >= minSize) &&
-         ((sei.m_payloadOffset + sei.m_payloadSize) <= buf.size());
+  return sei.m_payloadSize >= minSize && sei.m_payloadOffset <= buf.size() &&
+         sei.m_payloadSize <= buf.size() - sei.m_payloadOffset;
 }
 
 bool HasHdr10PlusPayload(
@@ -66,17 +88,18 @@ bool IsHdrVividSeiMessage(
   const CHevcSei& sei,
   const std::vector<uint8_t>& buf)
 {
-  if (!HasContainedPayload(sei, buf, 5)) return false;
+  if (sei.m_payloadType != SEI_TYPE_USER_DATA_REGISTERED_ITU_T_T35 ||
+      !HasContainedPayload(sei, buf, 5))
+    return false;
 
   CBitstreamReader br(buf.data() + sei.m_payloadOffset, sei.m_payloadSize);
-  const auto itu_t_t35_country_code = br.ReadBits(8);
-  if (itu_t_t35_country_code == 0xFF)
-    br.SkipBits(8);
+  if (br.ReadBits(8) != 0x26)
+    return false;
+
   const auto itu_t_t35_terminal_provider_code = br.ReadBits(16);
   const auto itu_t_t35_terminal_provider_oriented_code = br.ReadBits(16);
 
-  return (itu_t_t35_country_code == 0x26) &&
-         (itu_t_t35_terminal_provider_code == 0x0004) &&
+  return (itu_t_t35_terminal_provider_code == 0x0004) &&
          (itu_t_t35_terminal_provider_oriented_code == 0x0005);
 }
 
@@ -223,13 +246,10 @@ void HevcClearStartCodeEmulationPrevention3Byte(
   const size_t len,
   std::vector<uint8_t>& out)
 {
-  if (len < 3)
-  {
-    out.assign(buf, buf + len);
-    return;
-  }
-
   out.clear();
+  if (len == 0)
+    return;
+
   out.reserve(len);
 
   size_t chunk_start = 0;
@@ -246,43 +266,22 @@ void HevcClearStartCodeEmulationPrevention3Byte(
     out.insert(out.end(), buf + chunk_start, buf + len);
 }
 
-int CHevcSei::ParseSeiMessage(
-  CBitstreamReader& br,
-  std::vector<CHevcSei>& messages)
+bool CHevcSei::ParseSeiMessage(const uint8_t* buf,
+                               const uint8_t* end,
+                               const uint8_t*& next,
+                               std::vector<CHevcSei>& messages)
 {
   CHevcSei sei;
-  uint8_t lastPayloadTypeByte{0};
-  uint8_t lastPayloadSizeByte{0};
+  sei.m_msgOffset = next - buf;
+  if (!ReadSeiValue(next, end, sei.m_payloadType) ||
+      !ReadSeiValue(next, end, sei.m_payloadSize) ||
+      sei.m_payloadSize > static_cast<size_t>(end - next))
+    return false;
 
-  sei.m_msgOffset = br.Position() / 8;
-
-  lastPayloadTypeByte = br.ReadBits(8);
-  while (lastPayloadTypeByte == 0xFF)
-  {
-    lastPayloadTypeByte = br.ReadBits(8);
-    sei.m_payloadType += 255;
-  }
-
-  sei.m_payloadType += lastPayloadTypeByte;
-
-  lastPayloadSizeByte = br.ReadBits(8);
-  while (lastPayloadSizeByte == 0xFF)
-  {
-    lastPayloadSizeByte = br.ReadBits(8);
-    sei.m_payloadSize += 255;
-  }
-
-  sei.m_payloadSize += lastPayloadSizeByte;
-  sei.m_payloadOffset = br.Position() / 8;
-
-  // Invalid size
-  if (sei.m_payloadSize > br.AvailableBits())
-    return 1;
-
-  br.SkipBits(sei.m_payloadSize * 8);
+  sei.m_payloadOffset = next - buf;
+  next += sei.m_payloadSize;
   messages.emplace_back(sei);
-
-  return 0;
+  return true;
 }
 
 std::vector<CHevcSei> CHevcSei::ParseSeiRbspInternal(
@@ -301,25 +300,15 @@ void CHevcSei::ParseSeiRbspInternalInto(
 {
   messages.clear();
 
-  if (len > 4)
+  if (len < 4)
+    return;
+
+  const uint8_t* next = buf + 2; // NAL header
+  const uint8_t* const end = buf + len;
+  while (next < end && !IsRbspTrailingBits(next, end))
   {
-    CBitstreamReader br(buf, len);
-
-    // forbidden_zero_bit, nal_type, nuh_layer_id, temporal_id
-    // nal_type == SEI_PREFIX should already be verified by caller
-    br.SkipBits(16);
-
-    while (true)
-    {
-      if (br.Position() >= len * 8)
-        break;
-
-      if (ParseSeiMessage(br, messages))
-        break;
-
-      if (br.AvailableBits() <= 8)
-        break;
-    }
+    if (!ParseSeiMessage(buf, end, next, messages))
+      break;
   }
 }
 
