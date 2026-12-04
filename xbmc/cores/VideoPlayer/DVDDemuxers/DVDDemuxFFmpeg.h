@@ -166,6 +166,7 @@ protected:
   CCriticalSection m_critSection;
   std::map<int, CDemuxStream*> m_streams;
   std::map<int, std::unique_ptr<CDemuxParserFFmpeg>> m_parsers;
+  std::map<int, bool> m_avs2PrefixClosed;
 
   struct SeamStreamState
   {

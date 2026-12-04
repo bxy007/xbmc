@@ -65,11 +65,6 @@ bool IsNativeDualLayerMatch(const DLDemuxPacket& bl, const DLDemuxPacket& el, do
           std::abs(bl.pts - el.pts) <= tolerance);
 }
 
-// vdec_input's 32 MiB frame-block budget includes 16 KiB extra padding and
-// up to 127 bytes of cache-line padding before block allocation.
-constexpr size_t MAX_AVS2_PACKET = 32 * 1024 * 1024 - 16 * 1024 - 128;
-constexpr int MAX_AVS2_LEADING_PICTURES = 32;
-
 double Avs2Timestamp(double timestamp)
 {
   // vdec_set_pts64 multiplies the microsecond timestamp by 9 before dividing by 100.
@@ -353,9 +348,7 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
                          aml_dv_hdr_policy_supported();
   m_nalLengthSize = 0;
   m_stripHdr10Plus = false;
-  m_avs2Sequence.reset();
-  m_avs2ReplaySequence.reset();
-  ResetAvs2Access();
+  m_avs2 = {};
   m_cavsSequence.reset();
   m_cavsReplaySequence.reset();
   m_cavsMultiActive = false;
@@ -590,7 +583,6 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
       break;
     }
     case AV_CODEC_ID_AVS2:
-      m_avs2Sequence = std::make_shared<Avs2Sequence>();
       m_avs2Caps = aml_get_avs2_capabilities();
       m_avs2ContainerAspect = hints.aspect;
       if (!m_hints.avs2ContainerMetadata)
@@ -601,9 +593,9 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
                                  hints.colorTransferCharacteristic, hints.hdrType, hints.transferInferred,
                                  hints.masteringMetadata, hints.contentLightMetadata});
       }
-      AVS2::ForEachUnit(hints.extradata.GetData(), hints.extradata.GetSize(),
-                        [this](const AVS2::Unit& unit) { RememberAvs2Header(unit); });
-      if (m_avs2Sequence->meta.hasSeq || m_avs2Sequence->meta.hasSde || m_avs2Sequence->meta.hasHdrStatic)
+      m_avs2.Configure(hints.extradata.GetData(), hints.extradata.GetSize(), m_avs2Caps.maxWidth,
+                       m_avs2Caps.maxHeight, m_avs2Caps.maxBitDepth);
+      if (m_avs2.Metadata().hasSeq || m_avs2.Metadata().hasSde || m_avs2.Metadata().hasHdrStatic)
         ApplyAvs2Hints();
       if (!SupportsAvs2Hints())
       {
@@ -611,8 +603,6 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
              m_hints.width, m_hints.height, m_hints.profile, m_hints.bitdepth);
         goto FAIL;
       }
-      if (!m_avs2Sequence->headers.empty())
-        m_avs2ReplaySequence = m_avs2Sequence;
       m_pFormatName = "am-avs2";
       break;
     case AV_CODEC_ID_VP9:
@@ -873,9 +863,7 @@ void CDVDVideoCodecAmlogic::Close(void)
   m_last_iSize = 0;
   m_mpeg2_sequence_pts = 0;
   m_has_keyframe = false;
-  m_avs2Sequence.reset();
-  m_avs2ReplaySequence.reset();
-  ResetAvs2Access();
+  m_avs2 = {};
   m_cavsSequence.reset();
   m_cavsReplaySequence.reset();
   m_cavsMultiActive = false;
@@ -1405,108 +1393,17 @@ bool Av1PacketHasHdr10PlusT35(const uint8_t* data, uint32_t size)
 }
 }
 
-void CDVDVideoCodecAmlogic::ResetAvs2Access()
-{
-  m_has_keyframe = false;
-  m_avs2KeyOrder.reset();
-  m_avs2KeyPts = DVD_NOPTS_VALUE;
-  m_avs2LeadGuardPictures = 0;
-  m_avs2PacketOffset = 0;
-  m_avs2SequencePrefix = false;
-  m_avs2DropSlices = false;
-  m_avs2PendingPrefix.clear();
-  m_avs2Combined.clear();
-  m_avs2HintsDirty = true;
-}
-
-void CDVDVideoCodecAmlogic::RestoreAvs2Sequence()
-{
-  if (m_avs2ReplaySequence != m_avs2Sequence)
-  {
-    if (m_avs2ReplaySequence)
-      m_avs2Sequence = m_avs2ReplaySequence;
-    else if (!m_avs2Sequence->headers.empty())
-      m_avs2ReplaySequence = m_avs2Sequence;
-    if (!m_avs2Sequence->headers.empty())
-      ApplyAvs2Hints();
-  }
-  ResetAvs2Access();
-}
-
-bool CDVDVideoCodecAmlogic::RememberAvs2Header(const AVS2::Unit& unit)
-{
-  if (unit.code == 0xb0)
-  {
-    // Before any frame is accepted, a complete in-band prefix can be the only
-    // available bootstrap for a stream without container extradata.
-    if (!m_avs2ReplaySequence && !m_avs2Sequence->headers.empty())
-      m_avs2ReplaySequence = m_avs2Sequence;
-    m_avs2Sequence = std::make_shared<Avs2Sequence>();
-    AVS2::StreamMeta seq{};
-    if (unit.size > AVS2::MAX_HEADER_BYTES || !AVS2::ParseUnit(unit, seq) ||
-        seq.chromaFormat != 1 || seq.width > m_avs2Caps.maxWidth ||
-        seq.height > m_avs2Caps.maxHeight || static_cast<int>(seq.bitDepth) > m_avs2Caps.maxBitDepth)
-    {
-      // A damaged or unsupported replacement sequence must not inherit an older B0.
-      m_avs2Sequence->meta = seq;
-      ResetAvs2Access();
-      return false;
-    }
-    m_avs2Sequence->headers.emplace_back(unit.data, unit.data + unit.size);
-    m_avs2Sequence->meta = seq;
-    m_avs2SequencePrefix = true;
-    m_avs2HintsDirty = true;
-    return true;
-  }
-
-  if (unit.code != 0xb5 || unit.size < 5 || unit.size > AVS2::MAX_HEADER_BYTES)
-  {
-    // User data may occur between a sequence header and its extensions.
-    if (unit.code != 0xb2 && unit.code != 0xb5)
-      m_avs2SequencePrefix = false;
-    return false;
-  }
-
-  const int id = unit.data[4] >> 4;
-  auto meta = m_avs2Sequence->meta;
-  if (id == 2 || id == 10)
-  {
-    if (!AVS2::ParseUnit(unit, meta))
-      return false;
-    m_avs2HintsDirty = true;
-  }
-  else if (!m_avs2SequencePrefix || id == 0)
-    return false;
-
-  // Never mutate the configuration used to recover after a rejected write.
-  // Most packets contain no headers. Extension updates copy a shared snapshot once.
-  if (m_avs2Sequence == m_avs2ReplaySequence)
-    m_avs2Sequence = std::make_shared<Avs2Sequence>(*m_avs2Sequence);
-  m_avs2Sequence->meta = meta;
-  if (!m_avs2Sequence->headers.empty())
-  {
-    const auto previous =
-        std::find_if(std::next(m_avs2Sequence->headers.begin()), m_avs2Sequence->headers.end(),
-                     [id](const auto& part)
-                     { return part.size() > 4 && part[3] == 0xb5 && (part[4] >> 4) == id; });
-    if (previous != m_avs2Sequence->headers.end())
-      m_avs2Sequence->headers.erase(previous);
-    m_avs2Sequence->headers.emplace_back(unit.data, unit.data + unit.size);
-  }
-  return true;
-}
-
 bool CDVDVideoCodecAmlogic::SupportsAvs2Hints() const
 {
   const int depth = m_hints.bitdepth > 0 ? m_hints.bitdepth : (m_hints.profile == 0x22 ? 10 : 8);
-  return (!m_avs2Sequence->meta.hasSeq || m_avs2Sequence->meta.chromaFormat == 1) &&
+  return (!m_avs2.Metadata().hasSeq || m_avs2.Metadata().chromaFormat == 1) &&
          m_avs2Caps.maxBitDepth >= depth && m_hints.width <= m_avs2Caps.maxWidth &&
          m_hints.height <= m_avs2Caps.maxHeight;
 }
 
 void CDVDVideoCodecAmlogic::ApplyAvs2Hints()
 {
-  const auto& meta = m_avs2Sequence->meta;
+  const auto& meta = m_avs2.Metadata();
   const auto& container = *m_hints.avs2ContainerMetadata;
   if (meta.hasSeq)
   {
@@ -1625,179 +1522,12 @@ void CDVDVideoCodecAmlogic::PublishAvs2Hints()
     m_videobuffer.lightMetadata = *m_hints.contentLightMetadata;
 }
 
-bool CDVDVideoCodecAmlogic::IsAvs2LeadingPicture(const AVS2::Unit& unit, double pts)
+bool CDVDVideoCodecAmlogic::PrepareAvs2Packet(const DemuxPacket& packet, double pts)
 {
-  if (unit.code == 0xb3)
-  {
-    // A non-output background I can supply references before the first visible I.
-    if (m_avs2KeyOrder && !m_avs2KeyOrder->output)
-    {
-      m_avs2KeyOrder = AVS2::PictureOrder(unit, m_avs2Sequence->meta);
-      m_avs2KeyPts = pts;
-      m_avs2LeadGuardPictures = m_avs2KeyOrder ? m_avs2KeyOrder->delay : 0;
-    }
-    else
-      m_avs2LeadGuardPictures = 0;
-    return false;
-  }
-
-  if (!m_avs2LeadGuardPictures)
-    return false;
-  --m_avs2LeadGuardPictures;
-  const auto order = AVS2::PictureOrder(unit, m_avs2Sequence->meta);
-  if (order && m_avs2KeyOrder)
-  {
-    const int distance = (order->doi - m_avs2KeyOrder->doi + 256) % 256;
-    if (distance >= m_avs2KeyOrder->delay)
-      m_avs2LeadGuardPictures = 0;
-    return distance + order->delay < m_avs2KeyOrder->delay;
-  }
-
-  // DTS is decode order. Without a comparable PTS, let the hardware decode.
-  if (pts == DVD_NOPTS_VALUE || m_avs2KeyPts == DVD_NOPTS_VALUE)
-    return false;
   const double frameTime = m_hints.fpsrate > 0 && m_hints.fpsscale > 0
                                ? DVD_SEC_TO_TIME(m_hints.fpsscale) / m_hints.fpsrate
                                : DVD_TIME_BASE / 25.0;
-  const double delta = pts - m_avs2KeyPts;
-  if (std::abs(delta) > MAX_AVS2_LEADING_PICTURES * frameTime)
-  {
-    m_avs2LeadGuardPictures = 0;
-    return false;
-  }
-  return delta < 0.0;
-}
-
-bool CDVDVideoCodecAmlogic::PrepareAvs2Packet(const DemuxPacket& packet, double pts)
-{
-  m_avs2Combined.clear();
-  m_avs2PacketOffset = 0;
-  const uint8_t* seqInPacket = nullptr;
-  const uint8_t* copyFrom = packet.pData;
-  const uint8_t* end = packet.pData + packet.iSize;
-  bool dropContinuation = m_avs2DropSlices;
-  bool headersOnly = true;
-  bool hasHeader = false;
-  bool foundKey = false;
-  bool edited = false;
-  bool oversized = false;
-  AVS2::ForEachUnit(packet.pData, packet.iSize, [&](const AVS2::Unit& unit) {
-    if (oversized)
-      return;
-    if (dropContinuation)
-    {
-      // Bytes before the first start code still belong to the discarded picture.
-      copyFrom = unit.data;
-      m_avs2PacketOffset = static_cast<size_t>(copyFrom - packet.pData);
-      dropContinuation = false;
-    }
-    const bool header = RememberAvs2Header(unit);
-    hasHeader |= header;
-    headersOnly &= header || unit.code == 0xb2;
-    if (unit.code == 0xb0)
-    {
-      seqInPacket = header ? unit.data : nullptr;
-      m_avs2LeadGuardPictures = 0;
-      m_avs2DropSlices = false;
-      if (!header)
-      {
-        foundKey = false;
-        edited = false;
-      }
-      return;
-    }
-
-    if ((unit.code == 0xb3 || unit.code == 0xb6) && !AVS2::IsPicture(unit))
-      seqInPacket = nullptr;
-    if (AVS2::IsPicture(unit))
-    {
-      m_avs2DropSlices = false;
-      if (!m_has_keyframe && !foundKey)
-      {
-        if (unit.code == 0xb3 && !m_avs2Sequence->headers.empty())
-        {
-          const auto order = AVS2::PictureOrder(unit, m_avs2Sequence->meta);
-          if (order)
-          {
-            foundKey = true;
-            copyFrom = seqInPacket ? seqInPacket : unit.data;
-            m_avs2PacketOffset = static_cast<size_t>(copyFrom - packet.pData);
-            if (!seqInPacket)
-            {
-              // Snapshot this sequence before looking at any later unit in the packet.
-              for (const auto& part : m_avs2Sequence->headers)
-                m_avs2Combined.insert(m_avs2Combined.end(), part.begin(), part.end());
-              edited = true;
-            }
-            m_avs2KeyOrder = order;
-            m_avs2KeyPts = pts;
-            m_avs2LeadGuardPictures = order->output ? order->delay : 0;
-          }
-        }
-      }
-      else
-        m_avs2DropSlices = IsAvs2LeadingPicture(unit, pts);
-      seqInPacket = nullptr;
-    }
-
-    if (m_avs2DropSlices && !header)
-    {
-      // Exclude exactly this picture and its slices, even in a multi-picture packet.
-      if (static_cast<size_t>(unit.data - copyFrom) > MAX_AVS2_PACKET - m_avs2Combined.size())
-      {
-        oversized = true;
-        return;
-      }
-      m_avs2Combined.insert(m_avs2Combined.end(), copyFrom, unit.data);
-      copyFrom = unit.data + unit.size;
-      edited = true;
-    }
-  });
-
-  if (oversized)
-  {
-    ResetAvs2Access();
-    return false;
-  }
-  if (!m_has_keyframe && !foundKey)
-    return false;
-  // An access-unit continuation following a skipped PB picture may have no start code.
-  if (m_avs2DropSlices && !edited && !hasHeader)
-    return false;
-
-  if (m_has_keyframe && hasHeader && headersOnly)
-  {
-    if (seqInPacket)
-      m_avs2PendingPrefix.clear();
-    const uint8_t* begin = seqInPacket ? seqInPacket : packet.pData;
-    const size_t count = end - begin;
-    if (count <= 16 * AVS2::MAX_HEADER_BYTES - m_avs2PendingPrefix.size())
-      m_avs2PendingPrefix.insert(m_avs2PendingPrefix.end(), begin, end);
-    else
-    {
-      ResetAvs2Access();
-    }
-    return false;
-  }
-
-  if (edited || !m_avs2PendingPrefix.empty())
-  {
-    const size_t tail = end - copyFrom;
-    if (tail > MAX_AVS2_PACKET - m_avs2Combined.size() ||
-        tail + m_avs2Combined.size() > MAX_AVS2_PACKET - m_avs2PendingPrefix.size())
-    {
-      ResetAvs2Access();
-      return false;
-    }
-    m_avs2Combined.insert(m_avs2Combined.end(), copyFrom, end);
-    if (m_avs2Combined.empty())
-      return false;
-    m_avs2Combined.insert(m_avs2Combined.begin(), m_avs2PendingPrefix.begin(),
-                          m_avs2PendingPrefix.end());
-    m_avs2PendingPrefix.clear();
-  }
-
-  return true;
+  return m_avs2.Prepare(packet.pData, packet.iSize, pts, frameTime);
 }
 
 CDVDVideoCodecAmlogic::CavsParser::CavsParser()
@@ -2016,7 +1746,7 @@ void CDVDVideoCodecAmlogic::QueueCavsAccessUnits(const uint8_t* data,
     const int consumed = av_parser_parse2(parser, state.codec, &frame, &frameSize, data,
                                          size, AV_NOPTS_VALUE, AV_NOPTS_VALUE, state.offset);
     state.offset += consumed;
-    if (frameSize > 0 && static_cast<size_t>(frameSize) <= MAX_AVS2_PACKET)
+    if (frameSize > 0 && static_cast<size_t>(frameSize) <= AVS2::MAX_PACKET_BYTES)
     {
       const auto picture = CAVS::FindPicture(frame, frameSize);
       bool keyFrame = false;
@@ -2046,8 +1776,8 @@ void CDVDVideoCodecAmlogic::QueueCavsAccessUnits(const uint8_t* data,
       m_cavsPendingUnits.push_back({{{frame, frame + frameSize}, framePts, frameDts, keyFrame, drop}});
     }
     m_cavsBufferedBytes = frameSize > 0 ? 0 : m_cavsBufferedBytes + consumed;
-    if (m_cavsBufferedBytes > MAX_AVS2_PACKET ||
-        static_cast<size_t>(frameSize) > MAX_AVS2_PACKET)
+    if (m_cavsBufferedBytes > AVS2::MAX_PACKET_BYTES ||
+        static_cast<size_t>(frameSize) > AVS2::MAX_PACKET_BYTES)
     {
       RestoreCavsSequence();
       return;
@@ -2133,7 +1863,7 @@ bool CDVDVideoCodecAmlogic::PrepareCavsAccessUnit(CavsAccessUnit& unit)
       size_t prefixSize = 0;
       for (const auto& header : m_cavsSequence->headers)
         prefixSize += header.size();
-      if (prefixSize > MAX_AVS2_PACKET - data.size())
+      if (prefixSize > AVS2::MAX_PACKET_BYTES - data.size())
         return false;
 
       std::vector<uint8_t> withHeaders;
@@ -2259,28 +1989,23 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
   double effectivePts = packet.pts;
   const bool avs2 = m_hints.codec == AV_CODEC_ID_AVS2;
   const bool cavs = m_hints.codec == AV_CODEC_ID_CAVS;
+  bool avs2HasPayload = true;
   if (avs2)
   {
     if (!pData || packet.iSize <= 0)
       return true;
-    if (iSize > MAX_AVS2_PACKET)
-    {
-      ResetAvs2Access();
-      return true;
-    }
     effectivePts = Avs2Timestamp(effectivePts);
     effectiveDts = Avs2Timestamp(effectiveDts);
     if (m_last_added && !PrepareAvs2Packet(packet, effectivePts))
       return true;
-    if (!m_avs2Combined.empty())
+    const auto prepared = m_avs2.Output(pData);
+    pData = prepared.data;
+    iSize = static_cast<uint32_t>(prepared.size);
+    avs2HasPayload = m_avs2.HasPayload();
+    if (!avs2HasPayload)
     {
-      pData = m_avs2Combined.data();
-      iSize = static_cast<uint32_t>(m_avs2Combined.size());
-    }
-    else
-    {
-      pData += m_avs2PacketOffset;
-      iSize -= static_cast<uint32_t>(m_avs2PacketOffset);
+      effectivePts = DVD_NOPTS_VALUE;
+      effectiveDts = DVD_NOPTS_VALUE;
     }
   }
   else if (cavs)
@@ -2291,7 +2016,7 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
       return false;
     if (!pData || packet.iSize <= 0)
       return true;
-    if (iSize > MAX_AVS2_PACKET)
+    if (iSize > AVS2::MAX_PACKET_BYTES)
     {
       Reset();
       return true;
@@ -2400,7 +2125,7 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
     if (!m_opened)
     {
       // vavs2 consumes the static HDR configuration when the decoder is opened.
-      if (avs2 && m_avs2HintsDirty)
+      if (avs2 && m_avs2.HintsDirty())
         ApplyAvs2Hints();
       if (!avs2 && effectivePts == DVD_NOPTS_VALUE)
         m_hints.ptsinvalid = true;
@@ -2412,7 +2137,8 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
         if (avs2)
         {
           // Consume this failed access unit and try again at the next I picture.
-          RestoreAvs2Sequence();
+          if (m_avs2.Reset())
+            ApplyAvs2Hints();
           m_pendingMeta = m_streamMeta;
           return true;
         }
@@ -2473,9 +2199,7 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
   }
   if (avs2 && m_last_added)
   {
-    m_avs2ReplaySequence = m_avs2Sequence;
-    m_has_keyframe = true;
-    if (m_avs2HintsDirty)
+    if (m_avs2.HintsDirty())
     {
       ApplyAvs2Hints();
       PublishAvs2Hints();
@@ -2484,8 +2208,7 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
       m_pendingMeta.hdrCll = m_hints.contentLightMetadata
                                  ? AMLSerializeContentLight(*m_hints.contentLightMetadata) : std::string{};
     }
-    m_avs2HintsDirty = false;
-    m_avs2Combined.clear();
+    m_avs2.Commit();
   }
 
   if (m_bitstream && m_stripHdr10Plus &&
@@ -2499,7 +2222,7 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
     m_pendingMeta.flags = m_streamMeta.flags;
   }
 
-  if (m_last_added && packet.pData)
+  if (m_last_added && packet.pData && avs2HasPayload)
   {
     if (avs2 || !m_pendingMeta.hdrMdcv.empty())
       m_streamMeta.hdrMdcv = m_pendingMeta.hdrMdcv;
@@ -2602,7 +2325,10 @@ void CDVDVideoCodecAmlogic::Reset(void)
   // codec_reset reopens vavs2 with the shared hints. Restore the same accepted
   // configuration that will be replayed in front of the first post-seek I picture.
   if (m_hints.codec == AV_CODEC_ID_AVS2)
-    RestoreAvs2Sequence();
+  {
+    if (m_avs2.Reset())
+      ApplyAvs2Hints();
+  }
   else if (m_hints.codec == AV_CODEC_ID_CAVS)
     RestoreCavsSequence();
   if (!m_Codec->Reset() && m_hints.codec == AV_CODEC_ID_CAVS)

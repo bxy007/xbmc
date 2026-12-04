@@ -299,26 +299,27 @@ struct InitialAvs2Probe
         const bool differsFromExtradata =
             extraSequence.data && (unit.size != extraSequence.size ||
                                    std::memcmp(unit.data, extraSequence.data, unit.size) != 0);
-        if (started || differsFromExtradata || unit.size > AVS2::MAX_HEADER_BYTES ||
-            !AVS2::ParseUnit(unit, meta))
+        if (started || differsFromExtradata)
         {
           finished = true;
           return;
         }
+        if (!AVS2::ParseUnit(unit, meta))
+          return;
         if (extradata)
           extraSequence = unit;
         started = true;
       }
-      else if (unit.code == 0xb5 && unit.size > 4 && unit.size <= AVS2::MAX_HEADER_BYTES)
+      else if (unit.code == 0xb5 && unit.size > 4 && (extradata || meta.hasSeq))
       {
         const unsigned id = unit.data[4] >> 4;
         if ((id == 2 && !meta.hasSde) || (id == 10 && !meta.hasHdrStatic))
           started |= AVS2::ParseUnit(unit, meta);
       }
-      else if (unit.code == 0xb1)
-        finished = true;
+      else if (AVS2::IsSequenceBoundary(unit.code))
+        finished = meta.hasSeq || meta.hasSde || meta.hasHdrStatic;
       else if (unit.code <= 0xaf || unit.code == 0xb3 || unit.code == 0xb6)
-        started = true;
+        started |= meta.hasSeq;
     });
     // Containers may duplicate their configuration in the first access unit.
     if (extradata)
@@ -328,17 +329,16 @@ struct InitialAvs2Probe
 
 // FFmpeg's AVS2 extract_extradata filter only terminates at a picture start.
 // Live TS can deliver the sequence header separately, before the first picture.
-void ExtractAvs2Sequence(AVCodecParameters& par, const AVPacket& pkt)
+void ExtractAvs2Sequence(AVCodecParameters& par, const AVPacket& pkt, bool& prefixClosed)
 {
   if (!pkt.data || pkt.size <= 0)
     return;
 
   std::array<AVS2::Unit, 3> headers{}; // sequence, sequence display, mastering display
   AVS2::StreamMeta meta;
-  const auto collect = [&](const uint8_t* data, size_t size)
+  const auto collect = [&](const uint8_t* data, size_t size, bool& closed)
   {
     bool found = false;
-    bool seenSequence = false;
     bool done = false;
     AVS2::ForEachUnit(data, size, [&](const AVS2::Unit& unit)
     {
@@ -347,36 +347,42 @@ void ExtractAvs2Sequence(AVCodecParameters& par, const AVPacket& pkt)
       if (unit.code == 0xb0)
       {
         AVS2::StreamMeta seq;
-        if (seenSequence || unit.size > AVS2::MAX_HEADER_BYTES || !AVS2::ParseUnit(unit, seq))
+        if (found || !AVS2::ParseUnit(unit, seq))
         {
-          done = headers[0].data != nullptr;
+          closed = true;
+          done = found;
           return;
         }
         found = true;
-        seenSequence = true;
+        closed = false;
         meta = seq;
         headers = {};
         headers[0] = unit;
       }
-      else if (headers[0].data)
+      else if (unit.code == 0xb5)
       {
-        if (unit.code == 0xb5)
+        if (!closed && headers[0].data && AVS2::ParseUnit(unit, meta))
         {
-          if (unit.size > 4 && unit.size <= AVS2::MAX_HEADER_BYTES && AVS2::ParseUnit(unit, meta))
-          {
-            headers[(unit.data[4] >> 4) == 2 ? 1 : 2] = unit;
-            found = true;
-          }
+          headers[(unit.data[4] >> 4) == 2 ? 1 : 2] = unit;
+          found = true;
         }
-        else if (unit.code != 0xb2) // User data may separate sequence extensions.
-          done = true;
+      }
+      else if (unit.code != 0xb2) // User data may separate sequence extensions.
+      {
+        closed = true;
+        // A packet may start with a boundary from a sequence we never collected.
+        done = found || !AVS2::IsSequenceBoundary(unit.code);
       }
     });
     return found;
   };
   if (par.extradata && par.extradata_size > 0)
-    collect(par.extradata, static_cast<size_t>(par.extradata_size));
-  if (!collect(pkt.data, static_cast<size_t>(pkt.size)) || !headers[0].data)
+  {
+    bool extraClosed = false;
+    collect(par.extradata, static_cast<size_t>(par.extradata_size), extraClosed);
+    prefixClosed |= extraClosed;
+  }
+  if (!collect(pkt.data, static_cast<size_t>(pkt.size), prefixClosed) || !headers[0].data)
     return;
 
   const size_t size = headers[0].size + headers[1].size + headers[2].size;
@@ -1465,6 +1471,7 @@ void CDVDDemuxFFmpeg::Flush()
   m_dtsAtDisplayTime = DVD_NOPTS_VALUE;
   m_seekToKeyFrame = false;
   m_seamStreamState.clear();
+  m_avs2PrefixClosed.clear();
   m_pipInputSpans.clear();
   m_blurayClipSpans.clear();
 
@@ -1971,13 +1978,11 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
         }
         else
         {
-          // TS readiness can discard separate untimestamped sequence extensions.
-          // Preserve them before the first picture reaches VideoPlayer.
+          // ParsePacket may have collected an untimestamped sequence extension.
           if (stream->codecpar->codec_id == AV_CODEC_ID_AVS2 &&
               m_pkt.pkt.dts == AV_NOPTS_VALUE &&
               stream->codecpar->extradata && stream->codecpar->extradata_size > 0)
           {
-            ExtractAvs2Sequence(*stream->codecpar, m_pkt.pkt);
             const auto* current = GetStream(stream->index);
             const size_t size = static_cast<size_t>(stream->codecpar->extradata_size);
             if (current && (current->extraData.GetSize() != size ||
@@ -2600,6 +2605,7 @@ void CDVDDemuxFFmpeg::DisposeStreams()
   m_dv_base_for_enhancement.clear();
   m_dv_preferred_video_stream = -1;
   m_parsers.clear();
+  m_avs2PrefixClosed.clear();
   m_seamStreamState.clear();
 }
 
@@ -3662,6 +3668,13 @@ void CDVDDemuxFFmpeg::ParsePacket(AVPacket* pkt)
   AVStream* st = m_pFormatContext->streams[pkt->stream_index];
   if (!st || st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
     return;
+  if (st->codecpar->codec_id == AV_CODEC_ID_AVS2)
+  {
+    auto& par = *st->codecpar;
+    if (!par.extradata || (m_checkTransportStream && !m_startTime))
+      ExtractAvs2Sequence(par, *pkt, m_avs2PrefixClosed[st->index]);
+    return;
+  }
   if (st->codecpar->codec_id == AV_CODEC_ID_CAVS)
   {
     AVCodecParameters& par = *st->codecpar;
@@ -3687,11 +3700,6 @@ void CDVDDemuxFFmpeg::ParsePacket(AVPacket* pkt)
   }
   else if (st->codecpar->extradata)
     return;
-  if (st->codecpar->codec_id == AV_CODEC_ID_AVS2)
-  {
-    ExtractAvs2Sequence(*st->codecpar, *pkt);
-    return;
-  }
   if (!GetStream(st->index))
     return;
 

@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -57,17 +58,22 @@ struct Unit
   uint8_t code;
 };
 
+inline bool IsSequenceBoundary(uint8_t code)
+{
+  return code == 0xb1 || code == 0xb7;
+}
+
 namespace detail
 {
 inline size_t FindPrefix(const uint8_t* data, size_t size, size_t from)
 {
-  if (from > size || size - from < 3)
+  if (from > size || size - from < 4)
     return size;
 
   size_t pos = from + 2;
-  while (pos < size)
+  while (pos < size - 1)
   {
-    const auto* one = static_cast<const uint8_t*>(std::memchr(data + pos, 1, size - pos));
+    const auto* one = static_cast<const uint8_t*>(std::memchr(data + pos, 1, size - 1 - pos));
     if (!one)
       break;
     pos = static_cast<size_t>(one - data);
@@ -76,6 +82,12 @@ inline size_t FindPrefix(const uint8_t* data, size_t size, size_t from)
     ++pos;
   }
   return size;
+}
+
+inline bool HasStartCode(const Unit& unit)
+{
+  return unit.data && unit.size >= 4 && unit.data[0] == 0 && unit.data[1] == 0 &&
+         unit.data[2] == 1 && unit.data[3] == unit.code;
 }
 
 class Bits
@@ -125,16 +137,23 @@ public:
 
   bool Valid() const { return m_valid; }
 
-  bool HasTrailingBits(bool allowExtraReservedBit = false)
+  bool HasTrailingBits(bool allowAlignedWithoutStop = false)
   {
-    if (Read(1) == 0 && (!allowExtraReservedBit || Read(1) != 1))
+    if (!Valid())
       return false;
-    while (m_offset != 0)
+    if (!allowAlignedWithoutStop || m_offset != 0 ||
+        (m_byte < m_size && m_data[m_byte] != 0))
     {
-      if (Read(1) != 0)
+      if (Read(1) != 1)
         return false;
+      while (m_offset != 0)
+      {
+        if (Read(1) != 0)
+          return false;
+      }
     }
-    return Valid();
+    // The start-code scanner leaves any intervening zero bytes in this unit.
+    return std::all_of(m_data + m_byte, m_data + m_size, [](uint8_t byte) { return byte == 0; });
   }
 
 private:
@@ -145,6 +164,20 @@ private:
   unsigned m_offset{0};
   bool m_valid{true};
 };
+
+inline bool HasSequenceTail(const Bits& bits)
+{
+  // Broadcast, standard and xavs2 headers use one, two and three reserved bits,
+  // respectively. xavs2 omits the stop bit when its reserved bits end on a byte boundary.
+  for (unsigned reserved = 1; reserved <= 3; ++reserved)
+  {
+    Bits tail = bits;
+    const unsigned value = tail.Read(reserved);
+    if (tail.HasTrailingBits(reserved == 3 && value == 0))
+      return true;
+  }
+  return false;
+}
 
 inline bool ParseSequence(Bits& bits, StreamMeta& meta)
 {
@@ -208,11 +241,8 @@ inline bool ParseSequence(Bits& bits, StreamMeta& meta)
     bits.Read(5); // output_reorder_delay
   bits.Read(1); // cross_slice_loopfilter_enable_flag
   if ((profile == 0x30 || profile == 0x32) && backgroundPictures)
-    bits.Read(2); // bcbr_enable_flag (1) + reserved_bits (1)
-  else
-    bits.Read(2); // reserved_bits (2)
-  // xavs2 writes three reserved bits here, while broadcast streams use two.
-  if (!bits.HasTrailingBits(true))
+    bits.Read(1); // bcbr_enable_flag
+  if (!HasSequenceTail(bits))
     return false;
 
   meta.hasSeq = true;
@@ -324,7 +354,7 @@ void ForEachUnit(const uint8_t* data, size_t size, Callback&& visit)
 
 inline bool ParseUnit(const Unit& unit, StreamMeta& meta)
 {
-  if (!unit.data || unit.size <= 4 || unit.size > MAX_HEADER_BYTES)
+  if (unit.size <= 4 || unit.size > MAX_HEADER_BYTES || !detail::HasStartCode(unit))
     return false;
   if (unit.code == 0xB0)
   {
@@ -334,7 +364,7 @@ inline bool ParseUnit(const Unit& unit, StreamMeta& meta)
   if (unit.code == 0xB5)
   {
     const unsigned id = unit.data[4] >> 4;
-    // Annex A excludes sequence headers and sequence display extensions from unescaping.
+    // AVS2 Annex A exempts sequence headers and sequence display extensions.
     detail::Bits bits(unit, id == 10);
     bits.Read(4);
     if (id == 2)
@@ -348,7 +378,7 @@ inline bool ParseUnit(const Unit& unit, StreamMeta& meta)
 inline bool IsPicture(const Unit& unit)
 {
   // Both picture types contain at least bbv_delay (32), picture flags and DOI (8).
-  return (unit.code == 0xB3 || unit.code == 0xB6) && unit.size >= 10;
+  return (unit.code == 0xB3 || unit.code == 0xB6) && unit.size >= 10 && detail::HasStartCode(unit);
 }
 
 struct PictureTiming
@@ -360,7 +390,7 @@ struct PictureTiming
 
 inline std::optional<PictureTiming> PictureOrder(const Unit& unit, const StreamMeta& seq)
 {
-  if (!unit.data || !seq.hasSeq || !IsPicture(unit))
+  if (!seq.hasSeq || !IsPicture(unit))
     return std::nullopt;
 
   detail::Bits bits(unit, true);

@@ -14,9 +14,11 @@ endif()
 
 if(AML_FOUND)
   list(APPEND SOURCES AMLCodec.cpp
+                      AVS2Packet.cpp
                       DVDVideoCodecAmlogic.cpp)
   list(APPEND HEADERS AMLCodec.h
                       AMLFrameMetadata.h
+                      AVS2Packet.h
                       DVDVideoCodecAmlogic.h)
 endif()
 
