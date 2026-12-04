@@ -10,21 +10,14 @@
 
 #include "GUIMessage.h"
 #include "ServiceBroker.h"
-#include "settings/AdvancedSettings.h"
-#include "settings/SettingsComponent.h"
-#include "utils/URIUtils.h"
 #include "utils/log.h"
+#include "windowing/GraphicContext.h"
+#include "windowing/WinSystem.h"
 
 #include <cassert>
 #include <utility>
 
 using namespace KODI::GUILIB;
-
-namespace
-{
-constexpr std::chrono::milliseconds RAPID_CHANGE_WINDOW_MS{120};
-constexpr std::chrono::milliseconds RAPID_CHANGE_DEBOUNCE_MS{120};
-} // namespace
 
 CGUIImage::CGUIImage(int parentID,
                      int controlID,
@@ -35,8 +28,7 @@ CGUIImage::CGUIImage(int parentID,
                      const CTextureInfo& texture)
   : CGUIControl(parentID, controlID, posX, posY, width, height),
     m_texture(CGUITexture::CreateTexture(posX, posY, width, height, texture)),
-    m_currentTexture(texture.filename),
-    m_allowDebounce(texture.useLarge)
+    m_currentTexture(texture.filename)
 {
   m_crossFadeTime = 0;
   m_currentFadeTime = 0;
@@ -52,8 +44,7 @@ CGUIImage::CGUIImage(const CGUIImage& left)
     m_texture(left.m_texture->Clone()),
     m_lastDiffuseColor(left.m_lastDiffuseColor),
     m_currentTexture(left.m_currentTexture),
-    m_currentFallback(left.m_currentFallback),
-    m_allowDebounce(left.m_allowDebounce)
+    m_currentFallback(left.m_currentFallback)
 {
   m_crossFadeTime = left.m_crossFadeTime;
   // defaults
@@ -99,43 +90,12 @@ void CGUIImage::UpdateInfo(const CGUIListItem *item)
   const std::string& newFile = item ? m_info.GetItemLabel(item, true, &providerFallback)
                                     : m_info.GetLabel(m_parentID, true, &providerFallback);
   const std::string& skinFallback = m_info.GetFallback();
-  const bool isCurrentTarget = newFile == m_currentTexture;
-  const bool isPendingTarget = m_pendingCommitTime && newFile == m_pendingTexture;
-  const bool targetChanged = m_pendingCommitTime ? !isPendingTarget : !isCurrentTarget;
-  bool rapidChange = false;
-  if (targetChanged)
+  if (newFile == m_currentTexture)
   {
-    const auto now = std::chrono::steady_clock::now();
-    rapidChange = m_lastObservedChangeTime && now - *m_lastObservedChangeTime < RAPID_CHANGE_WINDOW_MS;
-    m_lastObservedChangeTime = now;
-  }
-
-  if (isCurrentTarget)
-  {
-    ClearPendingTexture();
     UpdateCurrentFallback(std::move(providerFallback), skinFallback);
     return;
   }
 
-  if (!item && m_allowDebounce && m_crossFadeTime > 1 && IsVisible() && IsVisibleFromSkin() &&
-      m_texture->IsAllocated() &&
-      (isPendingTarget || (rapidChange && !m_currentTexture.empty() && !newFile.empty() &&
-                           !URIUtils::HasExtension(newFile, ".gif"))) &&
-      !CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiSmartRedraw)
-  {
-    if (!isPendingTarget)
-    {
-      m_pendingTexture = newFile;
-      m_pendingCommitTime = *m_lastObservedChangeTime + RAPID_CHANGE_DEBOUNCE_MS;
-    }
-    if (m_pendingFallback.provider != providerFallback)
-      m_pendingFallback.provider = std::move(providerFallback);
-    if (m_pendingFallback.skin != skinFallback)
-      m_pendingFallback.skin = skinFallback;
-    return;
-  }
-
-  ClearPendingTexture();
   m_currentFallback = {std::move(providerFallback), skinFallback};
   SetTextureFileName(newFile, true);
 }
@@ -143,16 +103,6 @@ void CGUIImage::UpdateInfo(const CGUIListItem *item)
 bool CGUIImage::IsHiding()
 {
   return HasProcessed() && IsAnimating(ANIM_TYPE_HIDDEN) && !IsVisibleFromSkin();
-}
-
-void CGUIImage::ClearPendingTexture()
-{
-  if (!m_pendingCommitTime)
-    return;
-
-  m_pendingCommitTime.reset();
-  m_pendingTexture.clear();
-  m_pendingFallback = {};
 }
 
 void CGUIImage::UpdateCurrentFallback(std::string&& providerFallback, const std::string& skinFallback)
@@ -195,14 +145,6 @@ void CGUIImage::AllocateOnDemand()
 
 void CGUIImage::Process(unsigned int currentTime, CDirtyRegionList &dirtyregions)
 {
-  if (m_pendingCommitTime && !IsHiding() && IsVisible() && m_texture->IsAllocated() &&
-      std::chrono::steady_clock::now() >= *m_pendingCommitTime)
-  {
-    m_currentFallback = std::move(m_pendingFallback);
-    SetTextureFileName(m_pendingTexture, true);
-    ClearPendingTexture();
-  }
-
   // check whether our image failed to allocate, and if so drop back to the fallback image
   if (m_texture->FailedToAlloc() && m_texture->GetFileName() != m_currentFallback.skin)
   {
@@ -351,8 +293,6 @@ void CGUIImage::AllocResources()
 
 void CGUIImage::FreeTextures(bool immediately /* = false */)
 {
-  ClearPendingTexture();
-  m_lastObservedChangeTime.reset();
   m_texture->FreeResources(immediately);
   for (const auto& texture : m_fadingTextures)
     texture->FreeResources(immediately);
@@ -437,10 +377,6 @@ void CGUIImage::SetCrossFade(unsigned int time)
 
 void CGUIImage::SetFileName(const std::string& strFileName, bool setConstant, const bool useCache)
 {
-  if (strFileName != (m_pendingCommitTime ? m_pendingTexture : m_currentTexture))
-    m_lastObservedChangeTime = std::chrono::steady_clock::now();
-  ClearPendingTexture();
-
   if (setConstant)
   {
     m_info.SetLabel(strFileName, "", GetParentID());
@@ -509,7 +445,6 @@ void CGUIImage::SetPosition(float posX, float posY)
 
 void CGUIImage::SetInfo(const GUIINFO::CGUIInfoLabel &info)
 {
-  ClearPendingTexture();
   m_info = info;
   // a constant image never needs updating
   if (m_info.IsConstant())

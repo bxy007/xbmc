@@ -17,9 +17,7 @@
 #include "GUITexture.h"
 #include "guilib/guiinfo/GUIInfoLabel.h"
 
-#include <chrono>
 #include <memory>
-#include <optional>
 #include <vector>
 
 /*!
@@ -134,18 +132,10 @@ private:
   };
 
   bool IsHiding();
-  void ClearPendingTexture();
   void SetTextureFileName(const std::string& filename, bool useCache);
   void UpdateCurrentFallback(std::string&& providerFallback, const std::string& skinFallback);
 
   std::string m_currentTexture;
   TextureFallback m_currentFallback;
-
-  // Only standalone crossfading large images are debounced during rapid scrolling.
-  const bool m_allowDebounce;
-  std::string m_pendingTexture;
-  TextureFallback m_pendingFallback;
-  std::optional<std::chrono::steady_clock::time_point> m_lastObservedChangeTime;
-  std::optional<std::chrono::steady_clock::time_point> m_pendingCommitTime;
 };
 
