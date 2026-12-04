@@ -32,6 +32,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <utility>
 
@@ -168,6 +169,20 @@ BDJ_COLOR::BakeKey QueryCurrentOverlayBakeKey(bool isHdrPqAuthored)
     }
   }
   return key;
+}
+
+BDJ_COLOR::BakeKey QueryPalettedOverlayBakeKey(bool isHdrPqAuthored)
+{
+  const auto* renderSystem = dynamic_cast<CRenderSystemGLES*>(CServiceBroker::GetRenderSystem());
+  if (renderSystem && renderSystem->IsGuiRenderTargetTransferBypassed())
+  {
+    // The composite shader applies the output transfer to the SDR render target.
+    BDJ_COLOR::BakeKey key{};
+    if (isHdrPqAuthored)
+      key.mode = BDJ_COLOR::BakeMode::HDR_PGS_SDR_OUT;
+    return key;
+  }
+  return QueryCurrentOverlayBakeKey(isHdrPqAuthored);
 }
 } // namespace
 
@@ -354,11 +369,9 @@ COverlayTextureGLES::COverlayTextureGLES(const CDVDOverlayImage& o, CRect& rSour
   }
   else
   {
-    std::vector<uint32_t> rgbaCopy;
-    const uint32_t* rgbaPtr = nullptr;
     if (o.palette.empty())
     {
-      rgbaCopy.resize(o.width * o.height);
+      std::vector<uint32_t> rgbaCopy(o.width * o.height);
       m_pma = !!USE_PREMULTIPLIED_ALPHA;
       const uint32_t* src = reinterpret_cast<const uint32_t*>(o.pixels.data());
       const int srcStride = o.linesize / 4;
@@ -390,30 +403,39 @@ COverlayTextureGLES::COverlayTextureGLES(const CDVDOverlayImage& o, CRect& rSour
         for (int y = 0; y < o.height; ++y)
           std::memcpy(rgbaCopy.data() + y * o.width, src + y * srcStride, o.width * 4);
       }
-      rgbaPtr = rgbaCopy.data();
-      LoadTexture(GL_TEXTURE_2D, o.width, o.height, o.width * 4, &m_u, &m_v, false, rgbaPtr);
+      LoadTexture(GL_TEXTURE_2D, o.width, o.height, o.width * 4, &m_u, &m_v, false, rgbaCopy.data());
+
+      m_isHdrPqAuthored = o.m_isHdrPq;
+      m_hasMipmaps = true;
+      glGenerateMipmap(GL_TEXTURE_2D);
     }
     else
     {
-      rgbaCopy.resize(o.width * o.height);
-      m_pma = !!USE_PREMULTIPLIED_ALPHA;
-      convert_rgba(o, m_pma, rgbaCopy);
-      rgbaPtr = rgbaCopy.data();
-      LoadTexture(GL_TEXTURE_2D, o.width, o.height, o.width * 4, &m_u, &m_v, false, rgbaPtr);
+      m_isPalettedImage = true;
+      m_pma = true;
+      m_hasMipmaps = false;
+      m_bgraSupported = QueryBgraTextureFormat(m_internalFormat, m_externalFormat);
+      m_u = 1.0f;
+      m_v = 1.0f;
+
+      const auto* renderSystem = CServiceBroker::GetRenderSystem();
+      unsigned int major, minor;
+      renderSystem->GetRenderVersion(major, minor);
+      m_supportsNpotMipmaps = major >= 3 || renderSystem->IsExtSupported("GL_OES_texture_npot");
+
+      UploadPalettedImage(o, QueryPalettedOverlayBakeKey(o.m_isHdrPq));
     }
-
-    // If the overlay is already authored as HDR PQ code values (e.g. UHD-BD PGS HDR subtitles),
-    // we can bypass the GUI shader's SDR->PQ transfer stage during composition.
-    // The final bypass decision is made at render time based on current output state.
-    m_isHdrPqAuthored = o.m_isHdrPq;
-    m_hasMipmaps = true;
-
-    glGenerateMipmap(GL_TEXTURE_2D);
     glBindTexture(GL_TEXTURE_2D, 0);
   }
 
   m_isBitmapOverlay = true;
+  if (o.source_width > 0 && o.source_height > 0)
+    m_videoAspect = rSource.Width() / rSource.Height();
+  SetImageGeometry(o);
+}
 
+void COverlayTextureGLES::SetImageGeometry(const CDVDOverlayImage& o)
+{
   if (o.source_width > 0 && o.source_height > 0)
   {
     m_pos = POSITION_RELATIVE;
@@ -421,12 +443,11 @@ COverlayTextureGLES::COverlayTextureGLES(const CDVDOverlayImage& o, CRect& rSour
     m_y = (0.5f * o.height + o.y) / o.source_height;
 
     const float subRatio{static_cast<float>(o.source_width) / o.source_height};
-    const float vidRatio{rSource.Width() / rSource.Height()};
 
     // We always consider aligning 4/3 subtitles to the video,
     // for example SD DVB subtitles (4/3) must be stretched on fullhd video
 
-    if (std::fabs(subRatio - vidRatio) < 0.001f || IsSquareResolution(subRatio))
+    if (std::fabs(subRatio - m_videoAspect) < 0.001f || IsSquareResolution(subRatio))
     {
       m_align = ALIGN_VIDEO;
       m_width = static_cast<float>(o.width) / o.source_width;
@@ -713,11 +734,119 @@ void COverlayTextureGLES::UploadPipImage(const CDVDOverlayImage& o)
   glBindTexture(GL_TEXTURE_2D, 0);
 }
 
+void COverlayTextureGLES::UploadPalettedImage(const CDVDOverlayImage& o,
+                                             const BDJ_COLOR::BakeKey& desired)
+{
+  // The render thread reuses this storage across subtitle textures.
+  static std::vector<uint32_t> s_palettedUploadScratch;
+  const size_t width = std::max(o.width, 0);
+  const size_t height = std::max(o.height, 0);
+  const unsigned int maxTextureSize = CServiceBroker::GetRenderSystem()->GetMaxTextureSize();
+  if (width == 0 || height == 0 || width > maxTextureSize || height > maxTextureSize ||
+      width > s_palettedUploadScratch.max_size() / height)
+  {
+    m_texWidth = m_texHeight = 0;
+    return;
+  }
+
+  uint32_t lut[256]{};
+  const size_t paletteSize = std::min(o.palette.size(), std::size(lut));
+  const bool bake = desired.mode != BDJ_COLOR::BakeMode::NONE;
+  if (bake)
+  {
+    static std::vector<uint32_t> bakedPalette;
+    bakedPalette.reserve(std::size(lut));
+    const auto* palette = &o.palette;
+    if (paletteSize < o.palette.size())
+    {
+      static std::vector<uint32_t> clampedPalette;
+      clampedPalette.assign(o.palette.begin(), o.palette.begin() + paletteSize);
+      palette = &clampedPalette;
+    }
+    BDJ_COLOR::BakeFullSurface(*palette, bakedPalette, desired, nullptr);
+    std::copy_n(bakedPalette.begin(), paletteSize, lut);
+  }
+  else
+  {
+    std::transform(o.palette.begin(), o.palette.begin() + paletteSize, lut,
+                   BDJ_COLOR::PremultiplyArgbPixel);
+  }
+  if (!m_bgraSupported)
+    std::transform(lut, lut + paletteSize, lut, SwapRB);
+
+  const size_t stride = std::max(o.linesize, 0);
+  const auto expand = [&](auto dest) {
+    size_t offset = 0;
+    for (size_t row = 0; row < height; ++row)
+    {
+      const size_t available = std::min(stride, o.pixels.size() - offset);
+      const size_t columns = std::min(width, available);
+      if (columns > 0)
+      {
+        const auto* src = o.pixels.data() + offset;
+        dest = std::transform(src, src + columns, dest,
+                              [&lut](uint8_t index) { return lut[index]; });
+      }
+      dest = std::fill_n(dest, width - columns, 0u);
+      offset += available;
+    }
+  };
+
+  const size_t count = width * height;
+  if (s_palettedUploadScratch.size() < count)
+  {
+    // Construct new pixels directly when growing the buffer.
+    s_palettedUploadScratch.clear();
+    if (count > s_palettedUploadScratch.capacity())
+    {
+      const size_t growth =
+          std::min(s_palettedUploadScratch.capacity() * 2, s_palettedUploadScratch.max_size());
+      s_palettedUploadScratch.reserve(std::max(count, growth));
+    }
+    expand(std::back_inserter(s_palettedUploadScratch));
+  }
+  else
+    expand(s_palettedUploadScratch.data());
+
+  const auto* uploadPtr = s_palettedUploadScratch.data();
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  if (o.width != m_texWidth || o.height != m_texHeight)
+  {
+    glTexImage2D(GL_TEXTURE_2D, 0, m_internalFormat, o.width, o.height, 0, m_externalFormat,
+                 GL_UNSIGNED_BYTE, uploadPtr);
+  }
+  else
+  {
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, o.width, o.height, m_externalFormat, GL_UNSIGNED_BYTE,
+                    uploadPtr);
+  }
+  m_texWidth = o.width;
+  m_texHeight = o.height;
+  m_isHdrPqAuthored = o.m_isHdrPq;
+  m_uploadedBakeKey = desired;
+  m_bakedRaw = bake;
+  m_hasMipmaps = false;
+}
+
 void COverlayTextureGLES::UpdateFromImage(const CDVDOverlayImage& o)
 {
   if (m_isPipVideo)
   {
     UploadPipImage(o);
+    return;
+  }
+  if (m_isPalettedImage && !o.palette.empty())
+  {
+    const BDJ_COLOR::BakeKey desired = QueryPalettedOverlayBakeKey(o.m_isHdrPq);
+    const bool sizeChanged = o.width != m_texWidth || o.height != m_texHeight;
+    if (m_texture != 0 && (desired != m_uploadedBakeKey || sizeChanged))
+    {
+      glBindTexture(GL_TEXTURE_2D, m_texture);
+      UploadPalettedImage(o, desired);
+      glBindTexture(GL_TEXTURE_2D, 0);
+      if (sizeChanged && m_texWidth > 0)
+        SetImageGeometry(o);
+    }
     return;
   }
   if (!o.m_persistentSurface || m_texture == 0)
@@ -879,6 +1008,9 @@ void COverlayTextureGLES::UpdateFromImage(const CDVDOverlayImage& o)
 
 void COverlayTextureGLES::Render(SRenderState& state)
 {
+  if (m_isPalettedImage && (m_texWidth <= 0 || m_texHeight <= 0))
+    return;
+
   glEnable(GL_BLEND);
 
   glBindTexture(GL_TEXTURE_2D, m_texture);
@@ -890,8 +1022,24 @@ void COverlayTextureGLES::Render(SRenderState& state)
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  bool useMipmaps = m_isBitmapOverlay && m_hasMipmaps;
+  if (m_isBitmapOverlay && m_isPalettedImage)
+  {
+    const bool minified = state.width > 0.0f && state.height > 0.0f &&
+                          (static_cast<float>(m_texWidth) * m_u > state.width * 1.001f ||
+                           static_cast<float>(m_texHeight) * m_v > state.height * 1.001f);
+    const bool canMipmap =
+        m_supportsNpotMipmaps ||
+        ((m_texWidth & (m_texWidth - 1)) == 0 && (m_texHeight & (m_texHeight - 1)) == 0);
+    if (minified && canMipmap && !m_hasMipmaps)
+    {
+      glGenerateMipmap(GL_TEXTURE_2D);
+      m_hasMipmaps = true;
+    }
+    useMipmaps = m_hasMipmaps && minified;
+  }
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
-                  (m_isBitmapOverlay && m_hasMipmaps) ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+                  useMipmaps ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
 
   CRect rd;
   if (m_pos == POSITION_RELATIVE)
@@ -921,6 +1069,8 @@ void COverlayTextureGLES::Render(SRenderState& state)
     texMethod = ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA;
   else if (m_bakedRaw)
     texMethod = ShaderMethodGLES::SM_TEXTURE_NOBLEND_RAW;
+  else if (m_isPalettedImage && renderSystem->IsGuiRenderTargetTransferBypassed())
+    texMethod = ShaderMethodGLES::SM_TEXTURE_NOBLEND_PMA;
   else
     texMethod = GetOverlayTextureShaderMethod(m_isHdrPqAuthored, m_pma);
   if (m_bakedRaw)

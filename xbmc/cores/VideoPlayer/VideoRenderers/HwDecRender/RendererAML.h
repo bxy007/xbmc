@@ -44,9 +44,9 @@ public:
   void BeginAsyncVideoLayerRender(int idx) override;
   void EndAsyncVideoLayerRender(int idx) override;
   void PrepareVideoLayer() override { ManageRenderArea(); }
-  void RenderVideoLayerCommit(int idx, const CRect& src, const CRect& dst) override
+  bool RenderVideoLayerCommit(int idx, const CRect& src, const CRect& dst) override
   {
-    CommitVideoLayer(idx, src, dst);
+    return CommitVideoLayer(idx, src, dst);
   }
   int PollVideoLayer() override;
 
@@ -56,7 +56,7 @@ public:
 
 private:
   void Reset();
-  void CommitVideoLayer(int index, CRect src, CRect dst);
+  bool CommitVideoLayer(int index, const CRect& src, const CRect& dst);
 
   static const int m_numRenderBuffers = NUM_BUFFERS;
 

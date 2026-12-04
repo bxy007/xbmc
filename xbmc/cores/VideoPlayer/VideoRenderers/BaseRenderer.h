@@ -66,7 +66,7 @@ public:
   virtual void BeginAsyncVideoLayerRender(int idx) {}
   virtual void EndAsyncVideoLayerRender(int idx) {}
   virtual void PrepareVideoLayer() {}
-  virtual void RenderVideoLayerCommit(int idx, const CRect& src, const CRect& dst) {}
+  virtual bool RenderVideoLayerCommit(int idx, const CRect& src, const CRect& dst) { return false; }
   virtual int PollVideoLayer() { return 0; }
   virtual bool IsGuiLayer() { return true; }
   // Render info, can be called before configure

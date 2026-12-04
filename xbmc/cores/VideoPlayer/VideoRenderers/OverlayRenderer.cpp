@@ -227,7 +227,8 @@ void CRenderer::Render(int idx, float depth)
   SetMenuAlone(false);
   const bool pruneCache = m_buffersChanged.exchange(false, std::memory_order_relaxed);
 
-  std::vector<SElement>& list = m_buffers[idx];
+  const std::vector<SElement> empty;
+  const auto& list = idx < 0 || idx >= NUM_BUFFERS ? empty : m_buffers[idx];
 
   std::vector<std::pair<std::shared_ptr<COverlay>, SRenderState>> items;
   items.reserve(list.size());

@@ -72,6 +72,8 @@ public:
   virtual void UpdateDisplayHardwareScaling(const RESOLUTION_INFO& resInfo) { }
   virtual bool SetDirtyRegions(const CDirtyRegionList& dirtyRegionsList) { return true; }
   virtual int GetBufferAge() { return 2; }
+  virtual void OnFullScreenVideoChanged(bool fullscreen) {}
+  virtual bool IsPostSwapVsyncLatchActive() const { return false; }
   virtual bool MoveWindow(int topLeft, int topRight){return false;}
   virtual void FinishModeChange(RESOLUTION res){}
   virtual void FinishWindowResize(int newWidth, int newHeight) {ResizeWindow(newWidth, newHeight, -1, -1);}

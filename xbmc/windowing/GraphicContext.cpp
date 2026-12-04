@@ -441,7 +441,11 @@ void CGraphicContext::SetFullScreenVideo(bool bOnOff)
     }
   }
 
-  m_bFullScreenVideo = bOnOff;
+  if (m_bFullScreenVideo != bOnOff)
+  {
+    m_bFullScreenVideo = bOnOff;
+    CServiceBroker::GetWinSystem()->OnFullScreenVideoChanged(bOnOff);
+  }
 
   if (m_bFullScreenRoot)
   {

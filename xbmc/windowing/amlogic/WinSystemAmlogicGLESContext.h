@@ -15,6 +15,8 @@
 #include "utils/StreamDetails.h"
 #include "WinSystemAmlogic.h"
 
+#include <atomic>
+
 namespace KODI
 {
 namespace WINDOWING
@@ -45,6 +47,8 @@ public:
     return m_pGLContext.SetDamagedRegions(dirtyRegions, m_height);
   }
   int GetBufferAge() override;
+  void OnFullScreenVideoChanged(bool fullscreen) override;
+  bool IsPostSwapVsyncLatchActive() const override;
 
   bool BindTextureUploadContext() override;
   bool UnbindTextureUploadContext() override;
@@ -76,6 +80,7 @@ private:
   bool m_failedSwap{false};
   int m_vsyncFd{-1};
   bool m_vsyncAlignFailed{false};
+  std::atomic_bool m_postSwapVsyncLatchActive{false};
   UTILS::POSIX::CFileHandle m_singleLayerPremult;
 };
 

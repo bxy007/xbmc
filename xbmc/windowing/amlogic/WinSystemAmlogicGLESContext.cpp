@@ -78,6 +78,7 @@ bool CWinSystemAmlogicGLESContext::InitWindowSystem()
 
 bool CWinSystemAmlogicGLESContext::DestroyWindowSystem()
 {
+  m_postSwapVsyncLatchActive.store(false, std::memory_order_relaxed);
   m_singleLayerPremult.reset();
 
   if (m_vsyncFd >= 0)
@@ -88,6 +89,23 @@ bool CWinSystemAmlogicGLESContext::DestroyWindowSystem()
   m_pGLContext.DestroyContext();
   m_pGLContext.Destroy();
   return CWinSystemAmlogic::DestroyWindowSystem();
+}
+
+void CWinSystemAmlogicGLESContext::OnFullScreenVideoChanged(bool fullscreen)
+{
+  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+  const auto advancedSettings =
+      settingsComponent ? settingsComponent->GetAdvancedSettings() : nullptr;
+  const bool latchAfterSwap = fullscreen && advancedSettings &&
+                             advancedSettings->m_guiWaitVsyncBeforeSwap &&
+                             advancedSettings->m_guiWaitGpuBeforeSwap == 2 &&
+                             !m_vsyncAlignFailed && !m_delayDispReset;
+  m_postSwapVsyncLatchActive.store(latchAfterSwap, std::memory_order_relaxed);
+}
+
+bool CWinSystemAmlogicGLESContext::IsPostSwapVsyncLatchActive() const
+{
+  return m_postSwapVsyncLatchActive.load(std::memory_order_relaxed);
 }
 
 bool CWinSystemAmlogicGLESContext::BindTextureUploadContext()
@@ -269,6 +287,7 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
                          m_pGLContext.BindContext();
       if (m_bWindowCreated)
       {
+        OnFullScreenVideoChanged(GetGfxContext().IsFullScreenVideo());
         std::lock_guard lock(m_resourceSection);
         for (auto* resource : m_resources)
           resource->OnResetDisplay();
@@ -292,6 +311,7 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
     return false;
   }
   m_bWindowCreated = true;
+  OnFullScreenVideoChanged(GetGfxContext().IsFullScreenVideo());
 
   if (m_framebuffer_name == "fb0" && !m_singleLayerPremult)
   {
@@ -322,6 +342,7 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
 
 bool CWinSystemAmlogicGLESContext::DestroyWindow()
 {
+  m_postSwapVsyncLatchActive.store(false, std::memory_order_relaxed);
   m_pGLContext.DestroySurface();
   return CWinSystemAmlogic::DestroyWindow();
 }
@@ -362,6 +383,7 @@ void CWinSystemAmlogicGLESContext::PresentRenderImpl(bool rendered)
   if (m_delayDispReset && m_dispResetTimer.IsTimePast())
   {
     m_delayDispReset = false;
+    OnFullScreenVideoChanged(GetGfxContext().IsFullScreenVideo());
 
     std::lock_guard lock(m_resourceSection);
 
@@ -456,6 +478,10 @@ void CWinSystemAmlogicGLESContext::PresentRenderImpl(bool rendered)
     }
   }
 
+  const bool postSwapLatchActive =
+      latchAfterSwap && m_vsyncFd >= 0 && !m_vsyncAlignFailed && !m_delayDispReset;
+  m_postSwapVsyncLatchActive.store(postSwapLatchActive, std::memory_order_relaxed);
+
   if (presentFence)
   {
     const bool guiComplete = WaitGuiRenderFence(presentFence, true);
@@ -492,7 +518,7 @@ void CWinSystemAmlogicGLESContext::PresentRenderImpl(bool rendered)
 
   int64_t edgeBeforeSwap = 0;
   bool haveEdgeBeforeSwap = false;
-  if (latchAfterSwap && m_vsyncFd >= 0)
+  if (postSwapLatchActive)
     haveEdgeBeforeSwap = aml_get_vsync_edge(edgeBeforeSwap);
 
   // Ignore errors - eglSwapBuffers() sometimes fails during modeswaps on AML,
@@ -506,7 +532,7 @@ void CWinSystemAmlogicGLESContext::PresentRenderImpl(bool rendered)
   if (swap_ms > 100)
     logM(LOGWARNING, "PresentRenderImpl - eglSwapBuffers blocked {}ms (post-modeswitch vsync stall?)", swap_ms);
 
-  if (latchAfterSwap && m_vsyncFd >= 0 && !m_vsyncAlignFailed)
+  if (postSwapLatchActive)
   {
     int64_t edgeAfterSwap = 0;
     const bool latched = haveEdgeBeforeSwap && aml_get_vsync_edge(edgeAfterSwap) &&
@@ -520,6 +546,7 @@ void CWinSystemAmlogicGLESContext::PresentRenderImpl(bool rendered)
       if (ioctl(m_vsyncFd, FBIO_WAITFORVSYNC_64, &vsyncTs) != 0)
       {
         m_vsyncAlignFailed = true;
+        m_postSwapVsyncLatchActive.store(false, std::memory_order_relaxed);
         logM(LOGWARNING,
              "PresentRenderImpl - FBIO_WAITFORVSYNC_64 failed, vsync alignment disabled");
       }

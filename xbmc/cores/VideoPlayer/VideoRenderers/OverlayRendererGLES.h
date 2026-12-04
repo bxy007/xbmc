@@ -47,15 +47,20 @@ public:
 
 private:
   void UploadPipImage(const CDVDOverlayImage& o);
+  void UploadPalettedImage(const CDVDOverlayImage& o, const BDJ_COLOR::BakeKey& desired);
+  void SetImageGeometry(const CDVDOverlayImage& o);
 
   bool m_isPipVideo{false};
+  bool m_isPalettedImage{false};
   bool m_hasMipmaps{true};
+  bool m_supportsNpotMipmaps{false};
   bool m_bgraSupported{false};
   bool m_bakedRaw{false};
   GLenum m_internalFormat{GL_RGBA};
   GLenum m_externalFormat{GL_RGBA};
   int m_texWidth{0};
   int m_texHeight{0};
+  float m_videoAspect{0.0f};
   uint64_t m_uploadedRevision{0};
   BDJ_COLOR::BakeKey m_uploadedBakeKey{};
   std::vector<uint32_t> m_uploadScratch;

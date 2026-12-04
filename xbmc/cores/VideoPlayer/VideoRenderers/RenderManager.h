@@ -223,8 +223,8 @@ protected:
 
   void VideoBody(bool firstFrame, bool async);
   void GetGuiVideoRect(CRect& source, CRect& dest, CRect& view);
-  void PublishAsyncPresentMirror(int source, double pts);
-  void PublishAsyncMirrorRects(const CRect& source, const CRect& dest, const CRect& view);
+  void ResetAsyncPresentMirror();
+  bool HasGuiOverlay(int source);
   bool VideoWorkerParked();
   bool ParkVideoWorker(std::chrono::milliseconds timeout);
   void ResumeVideoWorker();
@@ -381,15 +381,28 @@ protected:
   };
   CClockSync m_clockSync;
 
-  struct AsyncPresentMirror
+  struct AsyncPresent
   {
-    int presentsource = 0;
-    double pts = 0.0;
+    int presentsource{-1};
+    double pts{DVD_NOPTS_VALUE};
     CRect srcRect;
     CRect dstRect;
     CRect viewRect;
+    bool valid{false};
+    uint64_t generation{0};
   };
+  struct AsyncPresentMirror : AsyncPresent
+  {
+    uint64_t tick{0};
+  };
+  void PublishAsyncPresentMirror(const AsyncPresent& frame);
+
+  // The pending frame, published frame and GUI pin are guarded by m_presentlock.
+  AsyncPresent m_asyncPending;
+  XbmcThreads::EndTime<> m_asyncPendingDeadline;
   AsyncPresentMirror m_asyncMirror;
+  int m_asyncGuiHeldSource{-1};
+  uint64_t m_lastAsyncPaceTick{0};
   std::optional<bool> m_lastPublishedClockSync;
   std::vector<CRect> m_l5Bars;
   int m_lastOsdKey = -1;

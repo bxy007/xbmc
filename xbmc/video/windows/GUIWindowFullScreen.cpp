@@ -400,7 +400,7 @@ void CGUIWindowFullScreen::Process(unsigned int currentTime, CDirtyRegionList &d
     const uint64_t overlaySig = appPlayer->GetVisibleOverlaySetSignature(overlayAnimated);
     const bool sigChanged = overlaySig != m_lastSeenOverlaySig;
     m_lastSeenOverlaySig = overlaySig;
-    if ((overlayAnimated || sigChanged) && (guiLayer || m_lastGuiLayer))
+    if (guiLayer != m_lastGuiLayer || ((overlayAnimated || sigChanged) && guiLayer))
       MarkDirtyRegion();
   }
   else if (guiLayer)

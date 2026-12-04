@@ -165,6 +165,7 @@ public:
   void ReleaseShaders();
   void EnableGUIShader(ShaderMethodGLES method);
   void DisableGUIShader();
+  bool IsGuiRenderTargetTransferBypassed() const;
   bool IsGuiPqOutputActive() const;
 
   GLint GUIShaderGetPos();

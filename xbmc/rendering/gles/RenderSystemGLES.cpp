@@ -1397,6 +1397,11 @@ void CRenderSystemGLES::DisableGUIShader()
   tlsMethod = ShaderMethodGLES::SM_DEFAULT;
 }
 
+bool CRenderSystemGLES::IsGuiRenderTargetTransferBypassed() const
+{
+  return tlsGuiRenderTargetFillBypass;
+}
+
 bool CRenderSystemGLES::IsGuiPqOutputActive() const
 {
   return ActiveGuiShaderConfig().guiHdr == GuiHdr::HDR_PQ && !tlsGuiRenderTargetFillBypass;

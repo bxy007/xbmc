@@ -34,6 +34,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <limits>
 #include <unistd.h>
@@ -2823,16 +2824,14 @@ int CAMLCodec::PollFrame()
   if (m_pollDevice < 0)
     return 0;
 
-  struct pollfd codec_poll_fd[1];
-  codec_poll_fd[0].fd = m_pollDevice;
-  codec_poll_fd[0].events = POLLOUT;
+  struct pollfd codecPollFd{m_pollDevice, POLLOUT, 0};
 
   std::chrono::time_point<std::chrono::steady_clock> now(std::chrono::steady_clock::now());
-  poll(codec_poll_fd, 1, 50);
+  const int ret = poll(&codecPollFd, 1, 50);
   g_aml_sync_event.Set();
   int elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - now).count();
   LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGAVTIMING, 1000, "CAMLCodec::PollFrame elapsed:{:.3f}ms", elapsed / 1000.0);
-  return 1;
+  return ret > 0 && (codecPollFd.revents & POLLOUT);
 }
 
 void CAMLCodec::SetPollDevice(int dev)
@@ -2862,7 +2861,8 @@ int CAMLCodec::ReleaseFrame(const uint32_t index, bool drop)
 
   {
     std::scoped_lock lock(m_ioControlMutex);
-    if (!m_amlVideoFile) return 0;
+    if (!m_amlVideoFile)
+      return ENODEV;
     // amlvideo QBUF releases every queued frame through the requested index.
     // An older render buffer can be discarded after a newer one was presented.
     // Sending that stale index would drain all future frames without finding it.
@@ -2872,7 +2872,7 @@ int CAMLCodec::ReleaseFrame(const uint32_t index, bool drop)
     {
       logComponentM(LOGDEBUG, LOGVIDEO, "amlqbuf: ignore stale idx={} last={} drop={}",
                     index, m_lastReleasedFrameIndex, drop);
-      return 0;
+      return EALREADY;
     }
     ret = (m_amlVideoFile->IOControl(VIDIOC_QBUF, &vbuf) < 0) ? errno : 0;
     if (ret == 0)

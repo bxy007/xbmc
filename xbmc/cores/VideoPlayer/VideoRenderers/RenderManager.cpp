@@ -40,6 +40,7 @@
 #include "utils/XTimeUtils.h"
 #include "utils/log.h"
 #include "utils/LogThrottle.h"
+#include "utils/ScopeGuard.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 
@@ -319,6 +320,8 @@ bool CRenderManager::Configure()
   std::unique_lock lock2(m_presentlock);
   std::unique_lock lock3(m_datalock);
 
+  ResetAsyncPresentMirror();
+
   if (m_pRenderer)
   {
     DeleteRenderer();
@@ -350,6 +353,7 @@ bool CRenderManager::Configure()
 
     m_pRenderer->SetBufferSize(m_QueueSize);
     m_pRenderer->Update();
+    m_pRenderer->GetVideoRect(m_asyncMirror.srcRect, m_asyncMirror.dstRect, m_asyncMirror.viewRect);
 
     m_playerPort->UpdateRenderInfo(info);
     m_playerPort->UpdateGuiRender(true);
@@ -622,8 +626,9 @@ void CRenderManager::VideoBody(bool firstFrame, bool async)
     for (std::deque<int>::iterator it = m_discard.begin(); it != m_discard.end(); )
     {
       // renderer may want to keep the frame for postprocessing
-      if ((!m_pRenderer->NeedBuffer(*it) || !m_bRenderGUI) &&
-          (!m_asyncPinArmed.load(std::memory_order_relaxed) || *it != asyncIdx))
+      if (*it != asyncIdx && *it != m_asyncPending.presentsource &&
+          *it != m_asyncMirror.presentsource && *it != m_asyncGuiHeldSource &&
+          (!m_pRenderer->NeedBuffer(*it) || !m_bRenderGUI))
       {
         m_pRenderer->ReleaseBuffer(*it);
         overlaysToRelease.push_back(*it);
@@ -648,7 +653,8 @@ void CRenderManager::VideoBody(bool firstFrame, bool async)
       m_free.push_back(idx);
   }
 
-  m_playerPort->UpdateGuiRender(IsGuiLayer() || firstFrame);
+  if (!async)
+    m_playerPort->UpdateGuiRender(IsGuiLayer() || firstFrame);
 }
 
 void CRenderManager::GetGuiVideoRect(CRect& source, CRect& dest, CRect& view)
@@ -664,19 +670,24 @@ void CRenderManager::GetGuiVideoRect(CRect& source, CRect& dest, CRect& view)
   m_pRenderer->GetVideoRect(source, dest, view);
 }
 
-void CRenderManager::PublishAsyncPresentMirror(int source, double pts)
+// The caller holds m_presentlock for both the frame and its DoVi lookup PTS.
+void CRenderManager::PublishAsyncPresentMirror(const AsyncPresent& frame)
 {
-  std::unique_lock lock(m_presentlock);
-  m_asyncMirror.presentsource = source;
-  m_asyncMirror.pts = pts;
+  static_cast<AsyncPresent&>(m_asyncMirror) = frame;
+  m_asyncPending = {};
+  m_dataCacheCore.SetVideoDoViLookupPts(m_asyncMirror.pts);
 }
 
-void CRenderManager::PublishAsyncMirrorRects(const CRect& source, const CRect& dest, const CRect& view)
+void CRenderManager::ResetAsyncPresentMirror()
 {
-  std::unique_lock lock(m_presentlock);
-  m_asyncMirror.srcRect = source;
-  m_asyncMirror.dstRect = dest;
-  m_asyncMirror.viewRect = view;
+  ++m_asyncMirror.generation;
+  m_asyncMirror.presentsource = -1;
+  m_asyncMirror.pts = DVD_NOPTS_VALUE;
+  m_asyncMirror.valid = false;
+  m_asyncPending = {};
+  // Render() owns the GUI pin until it finishes, including during a decoder-thread discard.
+  if (m_asyncVideoWorkerActive.load(std::memory_order_relaxed))
+    m_dataCacheCore.SetVideoDoViLookupPts(DVD_NOPTS_VALUE);
 }
 
 bool CRenderManager::VideoWorkerParked()
@@ -715,6 +726,9 @@ bool CRenderManager::ParkVideoWorker(std::chrono::milliseconds timeout)
 void CRenderManager::SetAsyncVideoWorkerActive(bool active)
 {
   std::unique_lock lock(m_statelock);
+  std::unique_lock lock2(m_presentlock);
+  ResetAsyncPresentMirror();
+
   if (active)
   {
     m_asyncWorkerStop.store(false, std::memory_order_relaxed);
@@ -724,19 +738,10 @@ void CRenderManager::SetAsyncVideoWorkerActive(bool active)
     m_asyncResumeEvent.Reset();
     m_asyncFloorPaceEvent.Reset();
     m_asyncRefilling.store(true, std::memory_order_relaxed);
-    {
-      std::unique_lock lock2(m_presentlock);
-      m_asyncDiscardPause = false;
-      m_syncSecondFieldPending = false;
-      m_asyncMirror.presentsource = m_presentsource;
-      m_asyncMirror.pts = m_Queue[m_presentsource].pts;
-    }
+    m_asyncDiscardPause = false;
+    m_syncSecondFieldPending = false;
     if (m_pRenderer)
-    {
-      CRect src, dst, view;
-      m_pRenderer->GetVideoRect(src, dst, view);
-      PublishAsyncMirrorRects(src, dst, view);
-    }
+      m_pRenderer->GetVideoRect(m_asyncMirror.srcRect, m_asyncMirror.dstRect, m_asyncMirror.viewRect);
   }
   m_asyncPinArmed.store(active, std::memory_order_relaxed);
   m_asyncVideoWorkerActive.store(active, std::memory_order_relaxed);
@@ -752,17 +757,10 @@ void CRenderManager::RequestAsyncVideoWorkerStop()
 
 uint64_t CRenderManager::GetVisibleOverlaySetSignature(bool& animated) const
 {
-  int guiSource;
-  if (m_asyncVideoWorkerActive.load(std::memory_order_relaxed))
-  {
-    std::unique_lock<CCriticalSection> lockMirror(m_presentlock);
-    guiSource = m_asyncMirror.presentsource;
-  }
-  else
-  {
-    guiSource = m_presentsource;
-  }
-
+  std::unique_lock lock(m_presentlock);
+  const int guiSource = m_asyncVideoWorkerActive.load(std::memory_order_relaxed)
+                            ? (m_asyncMirror.valid ? m_asyncMirror.presentsource : -1)
+                            : m_presentsource;
   const uint64_t signature = m_overlays.GetOverlaySetSignature(guiSource, animated);
   if (m_renderDebug.load(std::memory_order_relaxed))
     animated = true;
@@ -774,17 +772,32 @@ void CRenderManager::WaitAsyncMainPace()
   static uint32_t s_loops = 0, s_imm = 0, s_waits = 0, s_caps = 0;
   static auto s_statWindow = std::chrono::steady_clock::now();
 
-  if (!m_asyncVideoWorkerActive.load(std::memory_order_relaxed) ||
-      m_asyncWorkerParked.load(std::memory_order_relaxed))
+  const auto running = [this] {
+    return m_asyncVideoWorkerActive.load(std::memory_order_relaxed) &&
+           !m_asyncWorkerParked.load(std::memory_order_relaxed) &&
+           !m_asyncWorkerStop.load(std::memory_order_relaxed);
+  };
+  if (!running())
     return;
 
   ++s_loops;
-  if (m_asyncMainPaceEvent.Wait(0ms))
+  XbmcThreads::EndTime<std::chrono::steady_clock::duration> deadline(20ms);
+  std::unique_lock lock(m_presentlock);
+  const bool needsWait = m_asyncMirror.tick == m_lastAsyncPaceTick;
+  while (m_asyncMirror.tick == m_lastAsyncPaceTick && running() && !deadline.IsTimePast())
+  {
+    lock.unlock();
+    m_asyncMainPaceEvent.Wait(deadline.GetTimeLeft());
+    lock.lock();
+  }
+  if (!needsWait)
     ++s_imm;
-  else if (m_asyncMainPaceEvent.Wait(20ms))
+  else if (m_asyncMirror.tick != m_lastAsyncPaceTick)
     ++s_waits;
   else
     ++s_caps;
+  m_lastAsyncPaceTick = m_asyncMirror.tick;
+  lock.unlock();
 
   const auto now = std::chrono::steady_clock::now();
   if (now - s_statWindow >= std::chrono::seconds(1))
@@ -857,11 +870,14 @@ bool CRenderManager::AsyncVideoWorkerIteration()
   bool presentStarted = false;
   bool discardPause = false;
   int source = -1;
-  double queuePts = 0.0;
+  double queuePts = DVD_NOPTS_VALUE;
+  uint64_t generation;
   {
     std::unique_lock lock(m_presentlock);
+    generation = m_asyncMirror.generation;
     presentStarted = m_presentstarted;
-    if (m_presentstep == PRESENT_FRAME || m_presentstep == PRESENT_FRAME2)
+    discardPause = m_asyncDiscardPause;
+    if (!discardPause && (m_presentstep == PRESENT_FRAME || m_presentstep == PRESENT_FRAME2))
     {
       haveFrame = true;
       source = m_presentsource;
@@ -883,34 +899,81 @@ bool CRenderManager::AsyncVideoWorkerIteration()
           m_presentstep = PRESENT_READY;
       }
       NotifyPresentWaiters();
-      PublishAsyncPresentMirror(source, queuePts);
     }
-    discardPause = m_asyncDiscardPause;
     m_asyncRefilling.store(!haveFrame, std::memory_order_relaxed);
   }
   m_pRenderer->PrepareVideoLayer();
   CRect src, dst, view;
   m_pRenderer->GetVideoRect(src, dst, view);
-  PublishAsyncMirrorRects(src, dst, view);
 
+  bool committed = false;
   if (haveFrame)
   {
     ++s_fsel;
-    m_pRenderer->RenderVideoLayerCommit(source, src, dst);
-    m_firstVideoFrameSubmitted.store(true, std::memory_order_release);
-    ++s_commits;
-    m_pRenderer->EndAsyncVideoLayerRender(source);
-    m_dataCacheCore.SetRenderPts(m_presentpts -
-                                 m_displayLatency.load(std::memory_order_relaxed));
-    m_dataCacheCore.SetVideoDoViLookupPts(queuePts);
+    committed = m_pRenderer->RenderVideoLayerCommit(source, src, dst);
   }
 
-  const bool parkPending = m_asyncParkRequest.load(std::memory_order_relaxed) ||
-                           m_asyncWorkerStop.load(std::memory_order_relaxed) ||
-                           m_renderState.load(std::memory_order_relaxed) != STATE_CONFIGURED;
-  if (!parkPending && presentStarted && !discardPause)
+  const auto parkPending = [this] {
+    return m_asyncParkRequest.load(std::memory_order_relaxed) ||
+           m_asyncWorkerStop.load(std::memory_order_relaxed) || m_renderState != STATE_CONFIGURED;
+  };
   {
-    const int polled = m_pRenderer->PollVideoLayer();
+    std::unique_lock lock(m_presentlock);
+    if (generation == m_asyncMirror.generation && !parkPending())
+    {
+      if (committed && !m_asyncDiscardPause)
+      {
+        ++s_commits;
+        m_firstVideoFrameSubmitted.store(true, std::memory_order_release);
+        m_dataCacheCore.SetRenderPts(m_presentpts -
+                                     m_displayLatency.load(std::memory_order_relaxed));
+        const AsyncPresent frame{source, queuePts, src, dst, view, true, generation};
+        if (CServiceBroker::GetWinSystem()->IsPostSwapVsyncLatchActive())
+        {
+          if (!m_asyncPending.valid)
+            m_asyncPendingDeadline.Set(50ms);
+          m_asyncPending = frame;
+        }
+        else
+          PublishAsyncPresentMirror(frame);
+      }
+      else if (!committed)
+      {
+        m_asyncMirror.srcRect = src;
+        m_asyncMirror.dstRect = dst;
+        m_asyncMirror.viewRect = view;
+        if (m_asyncPending.valid)
+        {
+          m_asyncPending.srcRect = src;
+          m_asyncPending.dstRect = dst;
+          m_asyncPending.viewRect = view;
+        }
+      }
+    }
+    discardPause = m_asyncDiscardPause;
+  }
+  if (haveFrame)
+    m_pRenderer->EndAsyncVideoLayerRender(source);
+
+  const bool pollVideo = !parkPending() && presentStarted && !discardPause;
+  const int polled = pollVideo ? m_pRenderer->PollVideoLayer() : 0;
+  {
+    std::unique_lock lock(m_presentlock);
+    if (pollVideo && !parkPending() && !m_asyncDiscardPause && m_asyncPending.valid &&
+        m_asyncPending.generation == m_asyncMirror.generation &&
+        (polled > 0 || !m_asyncMirror.valid || m_asyncPendingDeadline.IsTimePast()))
+    {
+      // Publish for the next OSD swap at the VD1 edge, with a fallback if polling stalls.
+      PublishAsyncPresentMirror(m_asyncPending);
+    }
+    m_playerPort->UpdateGuiRender(HasGuiOverlay(m_asyncMirror.presentsource));
+    ++m_asyncMirror.tick;
+  }
+  m_asyncMainPaceEvent.Set();
+  m_asyncMainPaceSets.fetch_add(1, std::memory_order_relaxed);
+
+  if (pollVideo)
+  {
     s_hb += polled;
     const float fps = (m_fps > 0.0f && m_fps <= 240.0f) ? m_fps : 25.0f;
     const auto floorCap = std::chrono::milliseconds(
@@ -928,14 +991,11 @@ bool CRenderManager::AsyncVideoWorkerIteration()
       m_asyncFloorPaceEvent.Wait(floorCap - elapsed);
     }
   }
-  else if (!parkPending)
+  else if (!parkPending())
   {
     ++s_starveWaits;
     m_asyncFloorPaceEvent.Wait(50ms);
   }
-
-  m_asyncMainPaceEvent.Set();
-  m_asyncMainPaceSets.fetch_add(1, std::memory_order_relaxed);
 
   const auto now = std::chrono::steady_clock::now();
   if (now - s_statWindow >= std::chrono::seconds(1))
@@ -1012,20 +1072,24 @@ void CRenderManager::UnInit()
   {
     m_initEvent.Reset();
     CServiceBroker::GetAppMessenger()->PostMsg(TMSG_RENDERER_UNINIT);
-    if (!m_initEvent.Wait(2000ms))
-    {
-      CLog::Log(LOGERROR, "{} - timed out waiting for renderer to uninit", __FUNCTION__);
-    }
+    if (m_initEvent.Wait(2000ms))
+      return;
+    CLog::Log(LOGERROR, "{} - timed out waiting for renderer to uninit", __FUNCTION__);
   }
 
-  if (m_asyncVideoWorkerActive.load(std::memory_order_relaxed))
-    ParkVideoWorker(2000ms);
+  if (!ParkVideoWorker(2000ms))
+    return;
 
   std::unique_lock lock(m_statelock);
 
   if (m_asyncVideoWorkerActive.load(std::memory_order_relaxed))
     logM(LOGERROR, "UnInit entered with the async video worker still active");
 
+  {
+    std::unique_lock lock2(m_presentlock);
+    ResetAsyncPresentMirror();
+    m_displayedPts = DVD_NOPTS_VALUE;
+  }
   m_overlays.UnInit();
   m_firstVideoFrameSubmitted.store(false, std::memory_order_relaxed);
   m_debugRenderer.Dispose();
@@ -1034,10 +1098,6 @@ void CRenderManager::UnInit()
 
   m_renderState = STATE_UNCONFIGURED;
   logComponentM(LOGDEBUG, LOGVIDEO, "RenderManager.state -> UNCONFIGURED (UnInit)");
-  {
-    std::unique_lock lock2(m_presentlock);
-    m_displayedPts = DVD_NOPTS_VALUE;
-  }
   m_picture.Reset();
   m_bRenderGUI = false;
   CServiceBroker::GetWinSystem()->GetGfxContext().SetHDRType(m_picture.hdrType);
@@ -1060,7 +1120,11 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
     CSingleExit exitlock(CServiceBroker::GetWinSystem()->GetGfxContext());
 #endif
 
-    ParkVideoWorker(800ms);
+    if (!ParkVideoWorker(800ms))
+    {
+      ResumeVideoWorker();
+      return false;
+    }
 
     std::unique_lock lock(m_statelock);
     std::unique_lock lock2(m_presentlock);
@@ -1068,6 +1132,7 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
 
     if (m_pRenderer)
     {
+      ResetAsyncPresentMirror();
       m_overlays.Flush();
       m_debugRenderer.Flush();
 
@@ -1092,6 +1157,10 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
   }
   else
   {
+    {
+      std::unique_lock lock(m_presentlock);
+      ResetAsyncPresentMirror();
+    }
     m_flushEvent.Reset();
     CServiceBroker::GetAppMessenger()->PostMsg(TMSG_RENDERER_FLUSH);
     if (wait)
@@ -1505,32 +1574,39 @@ void CRenderManager::UpdateDvOsdLift()
 
 void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
 {
-  CSingleExit exitLock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+  CSingleExit exitLock(gfx);
 
+  bool async;
+  SPresent present{};
   {
-    std::unique_lock<CCriticalSection> lock(m_statelock);
+    std::unique_lock lock(m_statelock);
+    std::unique_lock presentLock(m_presentlock);
+    async = m_asyncVideoWorkerActive.load(std::memory_order_relaxed);
 
-    if (!m_presentstarted || (m_renderState != STATE_CONFIGURED))
+    if (m_renderState != STATE_CONFIGURED ||
+        (!m_presentstarted && (!async || !m_overlays.HasPip())))
     {
+      presentLock.unlock();
       lock.unlock();
       if (gui)
       {
         const bool hasMenu = m_overlays.HasMenu();
         m_renderedOverlay.store(hasMenu, std::memory_order_relaxed);
         if (hasMenu)
-          m_overlays.RenderMenuPlane(
-              CServiceBroker::GetWinSystem()->GetGfxContext().GetViewWindow());
+          m_overlays.RenderMenuPlane(gfx.GetViewWindow());
+        aml_dv_set_subtitles(false);
       }
       return;
     }
+    if (!async)
+      present = m_Queue[m_presentsource];
   }
 
   if (!gui && m_pRenderer->IsGuiLayer())
     return;
 
-  const SPresent& present = m_Queue[m_presentsource];
-
-  if (!gui || m_pRenderer->IsGuiLayer())
+  if (!async && (!gui || m_pRenderer->IsGuiLayer()))
   {
     if (present.presentmethod == PRESENT_METHOD_BOB)
       PresentFields(clear, flags, alpha);
@@ -1545,21 +1621,54 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     if (!m_pRenderer->IsGuiLayer())
       m_pRenderer->Update();
 
+    const auto& settings = CRenderSettingsCache::Get();
+    const bool restrictSubsOn = settings.m_restrictToActiveArea.load(std::memory_order_acquire);
+    const auto subAlign = static_cast<KODI::SUBTITLES::Align>(
+        settings.m_subtitleAlign.load(std::memory_order_acquire));
+    const int pgsMode = m_overlays.GetPgsVerticalMode();
+    const bool restrictAppliesToText =
+        restrictSubsOn && pgsMode == 0 && subAlign == KODI::SUBTITLES::Align::ORIGINAL;
+    const bool restrictAppliesToImage = restrictAppliesToText;
+    const bool needsActiveArea = pgsMode == 1 || pgsMode == 2 || restrictSubsOn;
+    const bool dolbyVision = m_picture.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION;
+    const bool dvSourceLevel5 = dolbyVision && settings.m_dvStdL5.load(std::memory_order_acquire);
+    const int subsSignalMode =
+        dvSourceLevel5 ? settings.m_dvL5SubsSignalMode.load(std::memory_order_acquire) : 0;
+
     int guiSource;
     double guiPts;
-    if (m_asyncVideoWorkerActive.load(std::memory_order_relaxed))
+    bool hasOverlay;
+    CRect src, dst, view;
+    DOVIFrameMetadata doviFrameMeta{};
+    KODI::UTILS::CScopeGuard<int, -1, void(int)> releaseGuiSource([this](int) {
+      std::unique_lock lock(m_presentlock);
+      m_asyncGuiHeldSource = -1;
+    });
     {
-      std::unique_lock lockMirror(m_presentlock);
-      guiSource = m_asyncMirror.presentsource;
-      guiPts = m_asyncMirror.pts;
-    }
-    else
-    {
-      guiSource = m_presentsource;
-      guiPts = present.pts;
+      std::unique_lock lock(m_presentlock);
+      if (async)
+      {
+        guiSource = m_asyncMirror.valid ? m_asyncMirror.presentsource : -1;
+        guiPts = m_asyncMirror.pts;
+        src = m_asyncMirror.srcRect;
+        dst = m_asyncMirror.dstRect;
+        view = m_asyncMirror.viewRect;
+        m_asyncGuiHeldSource = guiSource;
+        releaseGuiSource.attach(guiSource);
+      }
+      else
+      {
+        guiSource = m_presentsource;
+        guiPts = present.pts;
+      }
+      hasOverlay = m_overlays.HasOverlay(guiSource);
+      if (hasOverlay && guiSource >= 0 && dolbyVision && (needsActiveArea || subsSignalMode == 2))
+      {
+        m_dataCacheCore.SetVideoDoViLookupPts(guiPts);
+        FillDoViActiveAreaMeta(doviFrameMeta);
+      }
     }
 
-    const bool hasOverlay = m_overlays.HasOverlay(guiSource);
     m_renderedOverlay.store(hasOverlay, std::memory_order_relaxed);
     {
       auto curOverlayCount = m_overlays.GetOverlayCount(guiSource);
@@ -1575,44 +1684,25 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
       }
     }
 
-    const bool restrictSubsOn = CRenderSettingsCache::Get().m_restrictToActiveArea.load(std::memory_order_acquire);
-    const auto subAlign =
-        static_cast<KODI::SUBTITLES::Align>(CRenderSettingsCache::Get().m_subtitleAlign.load(std::memory_order_acquire));
-    const int pgsMode = m_overlays.GetPgsVerticalMode();
-    const bool restrictAppliesToText =
-        restrictSubsOn && pgsMode == 0 && subAlign == KODI::SUBTITLES::Align::ORIGINAL;
-    const bool restrictAppliesToImage =
-        restrictSubsOn && pgsMode == 0 && subAlign == KODI::SUBTITLES::Align::ORIGINAL;
-
-    DOVIFrameMetadata doviFrameMeta{};
-    bool doviFrameMetaValid = false;
-
     if (hasOverlay || m_renderDebug)
     {
-      CRect src, dst, view;
-      GetGuiVideoRect(src, dst, view);
+      if (!async)
+        m_pRenderer->GetVideoRect(src, dst, view);
 
       if (hasOverlay)
       {
         m_overlays.SetVideoRect(src, dst, view);
 
-        const bool needsActiveArea = (pgsMode == 1 || pgsMode == 2 || restrictSubsOn);
-
-        if (needsActiveArea)
+        int topRdPx = 0;
+        int botRdPx = 0;
+        if (guiSource >= 0 && needsActiveArea)
         {
           int topPx = 0, botPx = 0;
           bool haveOffsets = false;
-          const int frameW = static_cast<int>(src.Width());
           const int frameH = static_cast<int>(src.Height());
 
-          if (!doviFrameMetaValid)
-          {
-            FillDoViActiveAreaMeta(doviFrameMeta);
-            doviFrameMetaValid = true;
-          }
           bool l5UsableForMode = false;
-          if (m_picture.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION &&
-              doviFrameMeta.has_level5_metadata)
+          if (doviFrameMeta.has_level5_metadata)
           {
             if (pgsMode == 1)
               l5UsableForMode = (doviFrameMeta.level5_active_area_bottom_offset > 0);
@@ -1648,24 +1738,15 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
           if (haveOffsets && frameH > 0)
           {
             const float scale = dst.Height() / static_cast<float>(frameH);
-            const int topRdPx = static_cast<int>(topPx * scale + 0.5f);
-            const int botRdPx = static_cast<int>(botPx * scale + 0.5f);
-            if (topRdPx != m_lastPushedActiveTopPx || botRdPx != m_lastPushedActiveBottomPx)
-            {
-              m_overlays.SetActiveAreaPx(topRdPx, botRdPx);
-              m_lastPushedActiveTopPx = topRdPx;
-              m_lastPushedActiveBottomPx = botRdPx;
-            }
+            topRdPx = static_cast<int>(topPx * scale + 0.5f);
+            botRdPx = static_cast<int>(botPx * scale + 0.5f);
           }
         }
-        else
+        if (topRdPx != m_lastPushedActiveTopPx || botRdPx != m_lastPushedActiveBottomPx)
         {
-          if (m_lastPushedActiveTopPx != 0 || m_lastPushedActiveBottomPx != 0)
-          {
-            m_overlays.SetActiveAreaPx(0, 0);
-            m_lastPushedActiveTopPx = 0;
-            m_lastPushedActiveBottomPx = 0;
-          }
+          m_overlays.SetActiveAreaPx(topRdPx, botRdPx);
+          m_lastPushedActiveTopPx = topRdPx;
+          m_lastPushedActiveBottomPx = botRdPx;
         }
 
         if (m_overlays.HasPip() && m_picture.iWidth > 0 && m_picture.iHeight > 0)
@@ -1678,7 +1759,10 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
                                         : 1.0f;
           m_overlays.RenderPip(m_picture.iWidth, m_picture.iHeight, pixelAspect);
         }
-        m_overlays.Render(guiSource);
+        if (guiSource < 0 && (src.IsEmpty() || dst.IsEmpty()))
+          m_overlays.RenderMenuPlane(gfx.GetViewWindow());
+        else
+          m_overlays.Render(guiSource);
         if (CServiceBroker::GetLogging().IsLogLevelLogged(LOGDEBUG) &&
             CServiceBroker::GetLogging().CanLogComponent(LOGVIDEO))
         {
@@ -1699,7 +1783,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
 
       if (m_renderDebug)
       {
-        if (m_renderDebugVideo)
+        if (m_renderDebugVideo && guiSource >= 0)
         {
           DEBUG_INFO_VIDEO video = m_pRenderer->GetDebugInfo(guiSource);
           DEBUG_INFO_RENDER render = CServiceBroker::GetWinSystem()->GetDebugInfo();
@@ -1735,21 +1819,15 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
 
         m_debugRenderer.Render(src, dst, view);
 
+        std::unique_lock lock(m_presentlock);
         m_debugTimer.Set(1000ms);
         m_renderedOverlay.store(true, std::memory_order_relaxed);
       }
     }
 
     bool signalSubtitles = false;
-    if (hasOverlay)
+    if (hasOverlay && guiSource >= 0)
     {
-      const bool dvSourceLevel5 =
-          m_picture.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION &&
-          CRenderSettingsCache::Get().m_dvStdL5.load(std::memory_order_acquire);
-      const int subsSignalMode =
-          dvSourceLevel5
-              ? CRenderSettingsCache::Get().m_dvL5SubsSignalMode.load(std::memory_order_acquire)
-              : 0;
       if (subsSignalMode == 1)
       {
         signalSubtitles = true;
@@ -1761,18 +1839,10 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
         const bool subVisible = m_overlays.GetVisibleSubtitleSpan(subTopPx, subBotPx, subImageVisible);
 
         uint16_t sigTop = 0, sigBottom = 0;
-        if (m_picture.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
+        if (doviFrameMeta.has_level5_metadata)
         {
-          if (!doviFrameMetaValid)
-          {
-            FillDoViActiveAreaMeta(doviFrameMeta);
-            doviFrameMetaValid = true;
-          }
-          if (doviFrameMeta.has_level5_metadata)
-          {
-            sigTop = doviFrameMeta.level5_active_area_top_offset;
-            sigBottom = doviFrameMeta.level5_active_area_bottom_offset;
-          }
+          sigTop = doviFrameMeta.level5_active_area_top_offset;
+          sigBottom = doviFrameMeta.level5_active_area_bottom_offset;
         }
 
         if (!subVisible)
@@ -1790,13 +1860,11 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
         else
         {
           signalSubtitles = true;
-          CRect sigSrc, sigDst, sigView;
-          GetGuiVideoRect(sigSrc, sigDst, sigView);
-          if (sigSrc.Height() > 0)
+          if (src.Height() > 0)
           {
-            const float scaleY = sigDst.Height() / sigSrc.Height();
-            const float topBarEdge = sigDst.y1 + sigTop * scaleY;
-            const float botBarEdge = sigDst.y2 - sigBottom * scaleY;
+            const float scaleY = dst.Height() / src.Height();
+            const float topBarEdge = dst.y1 + sigTop * scaleY;
+            const float botBarEdge = dst.y2 - sigBottom * scaleY;
             const bool inTop = sigTop > 0 && static_cast<float>(subTopPx) < topBarEdge;
             const bool inBottom = sigBottom > 0 && static_cast<float>(subBotPx) > botBarEdge;
             signalSubtitles = inTop || inBottom;
@@ -1824,7 +1892,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     aml_dv_set_subtitles(signalSubtitles);
   }
 
-  if (!m_asyncVideoWorkerActive.load(std::memory_order_relaxed))
+  if (!async)
   {
     std::unique_lock<CCriticalSection> lock(m_presentlock);
 
@@ -1861,23 +1929,21 @@ bool CRenderManager::IsGuiLayer()
   if (!m_pRenderer)
     return false;
 
-  // Inline the IsPresenting() check to avoid:
-  //  - recursive re-lock of m_statelock (via IsConfigured())
-  //  - an extra m_presentlock acquisition when we'd return true via overlay/debug paths anyway
-  if (m_pRenderer->IsGuiLayer() && m_renderState == STATE_CONFIGURED)
-  {
-    std::unique_lock<CCriticalSection> plock(m_presentlock);
-    if (!m_presentTimer.IsTimePast())
-      return true;
-  }
-
-  if (m_renderedOverlay.load(std::memory_order_relaxed) || m_overlays.HasOverlay(m_presentsource))
+  std::unique_lock presentLock(m_presentlock);
+  if (m_pRenderer->IsGuiLayer() && m_renderState == STATE_CONFIGURED &&
+      !m_presentTimer.IsTimePast())
     return true;
 
-  if (m_renderDebug && m_debugTimer.IsTimePast())
-    return true;
+  const int guiSource = m_asyncVideoWorkerActive.load(std::memory_order_relaxed)
+                            ? (m_asyncMirror.valid ? m_asyncMirror.presentsource : -1)
+                            : m_presentsource;
+  return HasGuiOverlay(guiSource);
+}
 
-  return false;
+bool CRenderManager::HasGuiOverlay(int source)
+{
+  return m_renderedOverlay.load(std::memory_order_relaxed) || m_overlays.HasOverlay(source) ||
+         (m_renderDebug && m_debugTimer.IsTimePast());
 }
 
 bool CRenderManager::IsVideoLayer() const {
@@ -2072,6 +2138,7 @@ void CRenderManager::TriggerUpdateResolution(float fps, int width, int height, s
 
 void CRenderManager::ToggleDebug()
 {
+  std::unique_lock lock(m_presentlock);
   m_renderDebug = !m_renderDebug;
   m_debugTimer.SetExpired();
   m_renderDebugVideo = false;
@@ -2079,6 +2146,7 @@ void CRenderManager::ToggleDebug()
 
 void CRenderManager::ToggleDebugVideo()
 {
+  std::unique_lock lock(m_presentlock);
   m_renderDebug = !m_renderDebug;
   m_debugTimer.SetExpired();
   m_renderDebugVideo = true;
@@ -2239,12 +2307,13 @@ void CRenderManager::ReplaceSubtitleOverlays(const VecOverlays& overlays, double
   {
     if (index >= 0 && index < NUM_BUFFERS) pts[index] = m_Queue[index].pts;
   };
-  include(m_presentsource);
+  if (m_presentstarted)
+    include(m_presentsource);
   include(m_presentsourcePast);
   for (const int index : m_queued) include(index);
-  if (m_asyncVideoWorkerActive.load(std::memory_order_relaxed) &&
-      m_asyncMirror.presentsource >= 0 && m_asyncMirror.presentsource < NUM_BUFFERS)
-    pts[m_asyncMirror.presentsource] = m_asyncMirror.pts;
+  include(m_asyncPending.presentsource);
+  include(m_asyncMirror.presentsource);
+  include(m_asyncGuiHeldSource);
   m_overlays.ReplaceSubtitleOverlays(overlays, pts, delay, visible);
 }
 
@@ -2450,7 +2519,8 @@ void CRenderManager::PrepareNextRender()
   {
     m_lateframes = 0;
     m_presentstep = PRESENT_FLIP;
-    m_presentsourcePast = m_presentsource;
+    if (m_presentstarted)
+      m_presentsourcePast = m_presentsource;
     m_presentsource = m_queued.front();
     m_presentstarted = true;
     m_queued.pop_front();
@@ -2477,8 +2547,9 @@ void CRenderManager::DiscardBufferLocked()
     m_queued.pop_front();
   }
   m_displayedPts = DVD_NOPTS_VALUE;
+  ResetAsyncPresentMirror();
 
-  if (m_presentstep == PRESENT_READY)
+  if (m_presentstep == PRESENT_READY || m_asyncVideoWorkerActive.load(std::memory_order_relaxed))
     m_presentstep = PRESENT_IDLE;
   m_asyncDiscardPause = true;
   NotifyPresentWaiters();
