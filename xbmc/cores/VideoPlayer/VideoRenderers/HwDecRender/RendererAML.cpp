@@ -169,6 +169,11 @@ bool CRendererAML::Flush(bool saveBuffers)
   return saveBuffers;
 };
 
+bool CRendererAML::ConfigChanged(const VideoPicture& picture)
+{
+  return dynamic_cast<CAMLVideoBuffer*>(picture.videoBuffer) == nullptr;
+}
+
 bool CRendererAML::CommitVideoLayer(int index, const CRect& src, const CRect& dst)
 {
   auto* buffer = static_cast<CAMLVideoBuffer*>(m_buffers[index].videoBuffer);
@@ -176,8 +181,8 @@ bool CRendererAML::CommitVideoLayer(int index, const CRect& src, const CRect& ds
     return false;
 
   // Playlists can reuse timestamps. Submit each decoder buffer only once.
-  const bool submitted = buffer->m_amlCodec->ReleaseFrame(buffer->m_bufferIndex) == 0;
-  buffer->m_amlCodec->SetVideoRect(src, dst);
+  const bool fullSource = src == CRect(0, 0, m_sourceWidth, m_sourceHeight);
+  const bool submitted = buffer->m_amlCodec->SubmitFrame(buffer->m_bufferIndex, dst, fullSource);
   buffer->m_amlCodec.reset();
   return submitted;
 }

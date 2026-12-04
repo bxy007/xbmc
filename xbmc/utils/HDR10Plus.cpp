@@ -6,8 +6,6 @@
  *  See LICENSES/README.md for more information.
  */
 
-#include "utils/log.h"
-
 #include <vector>
 #include <cstdint>
 

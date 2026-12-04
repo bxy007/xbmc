@@ -54,6 +54,7 @@
 #include "input/actions/Action.h"
 #include "input/actions/ActionIDs.h"
 #include "messaging/ApplicationMessenger.h"
+#include "pvr/channels/PVRChannel.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/MediaSettings.h"
 #include "settings/SettingUtils.h"
@@ -983,6 +984,8 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
 bool CVideoPlayer::CloseFile(bool reopen)
 {
   CLog::Log(LOGDEBUG, "CVideoPlayer::CloseFile()");
+  m_bCloseRequest = true;
+  m_VideoPlayerVideo->CancelPvrSwitch("playback stopped", true);
 
   if (m_CurrentVideo.id >= 0)
   {
@@ -992,7 +995,6 @@ bool CVideoPlayer::CloseFile(bool reopen)
 
   // set the abort request so that other threads can finish up
   m_bAbortRequest = true;
-  m_bCloseRequest = true;
   m_videoSettingsEvent.Set();
 
   // tell demuxer to abort
@@ -1235,7 +1237,7 @@ void CVideoPlayer::CloseDemuxer()
   CServiceBroker::GetDataCacheCore().SignalSubtitleInfoChange();
 }
 
-void CVideoPlayer::OpenDefaultStreams(bool reset)
+void CVideoPlayer::OpenDefaultStreams(bool reset, uint64_t pvrSwitch)
 {
   // if input stream dictate, we will open later
   // unless we are loading a bluray playlist directly in which case set now
@@ -1268,7 +1270,7 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
   PredicateVideoFilter vf(videoStreamPref);
   for (const auto &stream : m_SelectionStreams.Get(STREAM_VIDEO, vf))
   {
-    if (OpenStream(m_CurrentVideo, stream.demuxerId, stream.id, stream.source, reset))
+    if (OpenStream(m_CurrentVideo, stream.demuxerId, stream.id, stream.source, reset, pvrSwitch))
     {
       valid = true;
       break;
@@ -1276,6 +1278,8 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
   }
   if (!valid)
   {
+    if (pvrSwitch)
+      m_VideoPlayerVideo->CancelPvrSwitch("channel has no playable video");
     CloseStream(m_CurrentVideo, true);
     m_processInfo->ResetVideoCodecInfo();
   }
@@ -1848,7 +1852,7 @@ void CVideoPlayer::UpdateBluraySubtitleStream()
   }
 }
 
-void CVideoPlayer::Prepare()
+void CVideoPlayer::Prepare(uint64_t pvrSwitch)
 {
   m_menuDomainSegment = false;
   m_menuDomainClampPending = false;
@@ -1944,6 +1948,8 @@ void CVideoPlayer::Prepare()
 
   if (!OpenInputStream())
   {
+    if (pvrSwitch)
+      m_VideoPlayerVideo->CancelPvrSwitch("channel input open failed");
     m_bAbortRequest = true;
     m_error = true;
     return;
@@ -1980,6 +1986,8 @@ void CVideoPlayer::Prepare()
   // a disc program may start with no playlist, which the main loop waits for
   if (OpenDemuxStream() == DemuxOpenResult::FAILED)
   {
+    if (pvrSwitch)
+      m_VideoPlayerVideo->CancelPvrSwitch("channel demux open failed");
     m_bAbortRequest = true;
     m_error = true;
     return;
@@ -1999,7 +2007,7 @@ void CVideoPlayer::Prepare()
       m_videoSettingsLoadedGen.load(std::memory_order_acquire) == settingsGen;
   if (!discStateRestored)
   {
-    OpenDefaultStreams();
+    OpenDefaultStreams(true, pvrSwitch);
     if (m_blurayMenu.load(std::memory_order_acquire))
     {
       // Fresh Blu-ray main-menu launch: keep the disc's subtitle state, never stale DB rows.
@@ -4683,6 +4691,7 @@ void CVideoPlayer::SendPlayerMessage(std::shared_ptr<CDVDMsg> pMsg, unsigned int
 void CVideoPlayer::OnExit()
 {
   CLog::Log(LOGDEBUG, "CVideoPlayer::OnExit()");
+  m_VideoPlayerVideo->CancelPvrSwitch("playback thread exited", true);
   m_renderManager.GetBlurayPip().Select({});
   m_pgsProbe.Reset(false, "");
   m_subtitleSwitchCache.Clear();
@@ -4813,6 +4822,29 @@ void CVideoPlayer::HandleMessages()
         cb->OnPlayerCloseFile(fileItem, bookmark);
       });
 
+      const auto fromChannel = m_item.GetPVRChannelInfoTag();
+      const auto toChannel = msg.GetItem().GetPVRChannelInfoTag();
+      uint64_t pvrSwitch = 0;
+      if (fromChannel && toChannel && !fromChannel->IsRadio() && !toChannel->IsRadio() &&
+          (fromChannel->ClientID() != toChannel->ClientID() ||
+           fromChannel->UniqueID() != toChannel->UniqueID()) &&
+          m_CurrentVideo.id >= 0 && !m_bCloseRequest && !m_bAbortRequest && !m_displayLost)
+      {
+        pvrSwitch = m_VideoPlayerVideo->BeginPvrSwitch();
+        if (m_bCloseRequest || m_bAbortRequest)
+        {
+          m_VideoPlayerVideo->CancelPvrSwitch("stop during channel switch", true);
+          pvrSwitch = 0;
+        }
+        else if (m_displayLost)
+        {
+          m_VideoPlayerVideo->CancelPvrSwitch("display loss during channel switch");
+          pvrSwitch = 0;
+        }
+      }
+      else
+        m_VideoPlayerVideo->CancelPvrSwitch("file replacement");
+
       m_item = msg.GetItem();
       m_playerOptions = msg.GetOptions();
 
@@ -4823,8 +4855,9 @@ void CVideoPlayer::HandleMessages()
       });
 
       CServiceBroker::GetActiveAE()->HoldConfiguration(false);
-      FlushBuffers(DVD_NOPTS_VALUE, true, true);
-      m_renderManager.Flush(false, false);
+      FlushBuffers(DVD_NOPTS_VALUE, true, true, false, pvrSwitch);
+      if (!pvrSwitch)
+        m_renderManager.Flush(false, false);
       m_pDemuxer.reset();
       m_pSubtitleDemuxer.reset();
       m_subtitleDemuxerMap.clear();
@@ -4839,7 +4872,7 @@ void CVideoPlayer::HandleMessages()
 
       m_SelectionStreams.Clear(STREAM_NONE, STREAM_SOURCE_NONE);
 
-      Prepare();
+      Prepare(pvrSwitch);
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_SEEK) &&
         m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK) == 0 &&
@@ -5467,6 +5500,7 @@ void CVideoPlayer::HandleMessages()
     {
       logComponentM(LOGDEBUG, LOGVIDEO, "CVideoPlayer - CDVDMsg::PLAYER_ABORT");
       m_bAbortRequest = true;
+      m_VideoPlayerVideo->CancelPvrSwitch("playback aborted", true);
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_SET_UPDATE_STREAM_DETAILS))
       m_UpdateStreamDetails = true;
@@ -6003,7 +6037,12 @@ void CVideoPlayer::UpdateAudioPassthroughForSpeed(double speed)
 }
 
 
-bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iStream, int source, bool reset /*= true*/)
+bool CVideoPlayer::OpenStream(CCurrentStream& current,
+                             int64_t demuxerId,
+                             int iStream,
+                             int source,
+                             bool reset,
+                             uint64_t pvrSwitch)
 {
   CDemuxStream* stream = nullptr;
   CDVDStreamInfo hint;
@@ -6103,7 +6142,7 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
       res = OpenAudioStream(hint, reset);
       break;
     case STREAM_VIDEO:
-      res = OpenVideoStream(hint, reset);
+      res = OpenVideoStream(hint, reset, pvrSwitch);
       if (res)
         UpdateMenuDomainQueueDepth(true);
       break;
@@ -6217,7 +6256,7 @@ bool CVideoPlayer::OpenAudioStream(CDVDStreamInfo& hint, bool reset)
   return true;
 }
 
-bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset, uint64_t pvrSwitch)
 {
   m_eofRenderWaitStart = {};
 
@@ -6343,7 +6382,7 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
   }
   m_bdStreamReuse = false;
 
-  if(!reuse && (m_CurrentVideo.id < 0 ||
+  if(!reuse && (pvrSwitch || m_CurrentVideo.id < 0 ||
      m_CurrentVideo.hint != hint))
   {
     if (hint.codec == AV_CODEC_ID_MPEG2VIDEO || hint.codec == AV_CODEC_ID_H264)
@@ -6354,7 +6393,7 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
     dataCacheCore.SetVideoSourceAdditionalHdrType(StreamHdrType::HDR_TYPE_NONE);
     dataCacheCore.SetVideoSourceDoViStreamInfo({});
 
-    if (!player->OpenStream(hint))
+    if (!m_VideoPlayerVideo->OpenStream(hint, pvrSwitch))
       return false;
 
     if (deferredRefresh && m_processInfo->IsVideoHwDecoder())
@@ -6543,7 +6582,7 @@ void CVideoPlayer::SwitchAudioStream(int64_t demuxerId, int iStream, int source)
   m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
 }
 
-void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync, bool nav)
+void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync, bool nav, uint64_t pvrSwitch)
 {
   // a nav stop finds the players empty when nothing was sent to them since the last sync flush
   const bool flushPlayers = !nav || !m_playersFlushed;
@@ -6624,7 +6663,7 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync, bool nav)
   if (flushPlayers)
   {
     m_VideoPlayerAudio->Flush(sync);
-    m_VideoPlayerVideo->Flush(sync);
+    m_VideoPlayerVideo->Flush(sync, pvrSwitch);
     m_VideoPlayerSubtitle->Flush();
     m_VideoPlayerTeletext->Flush();
     m_VideoPlayerRadioRDS->Flush();
@@ -8282,10 +8321,11 @@ void CVideoPlayer::UpdateVideoRender(bool video)
 void CVideoPlayer::OnLostDisplay()
 {
   CLog::Log(LOGDEBUG, "VideoPlayer: OnLostDisplay received");
+  m_displayLost = true;
+  m_VideoPlayerVideo->PvrDisplayLost();
   m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true), 1);
   m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true), 1);
   m_clock.Pause(true);
-  m_displayLost = true;
   // Causes https://github.com/xbmc/xbmc/issues/15447
   // FlushRenderer();
 }
@@ -8300,6 +8340,7 @@ void CVideoPlayer::OnResetDisplay()
   m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, false), 1);
   m_clock.Pause(false);
   m_displayLost = false;
+  m_VideoPlayerVideo->PvrDisplayReset();
   m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_DISPLAY_RESET), 1);
   m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_DISPLAY_RESET), 1);
 }

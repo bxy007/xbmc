@@ -300,13 +300,17 @@ static const uint8_t* hevc_find_sps_nal(const uint8_t* extradata, size_t size,
   return nullptr;
 }
 
-static bool hevc_skip_profile_tier_level(nal_bitstream& bs, int max_sub_layers_minus1)
+static bool hevc_skip_profile_tier_level(nal_bitstream& bs,
+                                        int max_sub_layers_minus1,
+                                        H26xVideoSignal* signal)
 {
   nal_bs_read(&bs, 2);
   nal_bs_read(&bs, 1);
   nal_bs_read(&bs, 5);
   nal_bs_read(&bs, 32);
-  nal_bs_read(&bs, 16);
+  const auto sourceFlags = nal_bs_read(&bs, 16);
+  if (signal)
+    signal->interlaced = (sourceFlags & 0xc000) == 0x4000;
   nal_bs_read(&bs, 16);
   nal_bs_read(&bs, 16);
   nal_bs_read(&bs, 8);
@@ -426,21 +430,21 @@ static bool hevc_parse_st_ref_pic_set(nal_bitstream& bs, int stRpsIdx,
   return !nal_bs_eos(&bs);
 }
 
-std::optional<uint8_t> CBitstreamConverter::hevc_extract_sps_vui_transfer(
-    const uint8_t* extradata, size_t size)
+static std::optional<uint8_t> HevcSpsVuiTransfer(const uint8_t* spsNal,
+                                                 size_t size,
+                                                 H26xVideoSignal* signal)
 {
-  size_t sps_nal_size = 0;
-  const uint8_t* sps_nal = hevc_find_sps_nal(extradata, size, sps_nal_size);
-  if (!sps_nal || sps_nal_size < 3) return std::nullopt;
+  if (!spsNal || size < 3)
+    return std::nullopt;
 
   nal_bitstream bs;
-  nal_bs_init(&bs, sps_nal + 2, sps_nal_size - 2);
+  nal_bs_init(&bs, spsNal + 2, size - 2);
 
   nal_bs_read(&bs, 4);
   int max_sub_layers_minus1 = nal_bs_read(&bs, 3);
   nal_bs_read(&bs, 1);
 
-  if (!hevc_skip_profile_tier_level(bs, max_sub_layers_minus1))
+  if (!hevc_skip_profile_tier_level(bs, max_sub_layers_minus1, signal))
     return std::nullopt;
 
   nal_bs_read_ue(&bs);
@@ -460,8 +464,13 @@ std::optional<uint8_t> CBitstreamConverter::hevc_extract_sps_vui_transfer(
     nal_bs_read_ue(&bs);
   }
 
-  nal_bs_read_ue(&bs);
-  nal_bs_read_ue(&bs);
+  const int lumaDepth = nal_bs_read_ue(&bs);
+  const int chromaDepth = nal_bs_read_ue(&bs);
+  if (signal && !nal_bs_eos(&bs))
+  {
+    signal->chromaFormat = chroma_format_idc;
+    signal->bitDepth = 8 + std::min(std::max(lumaDepth, chromaDepth), 8);
+  }
   int log2_max_pic_order_cnt_lsb_minus4 = nal_bs_read_ue(&bs);
 
   int sps_sub_layer_ordering_info_present_flag = nal_bs_read(&bs, 1);
@@ -544,19 +553,45 @@ std::optional<uint8_t> CBitstreamConverter::hevc_extract_sps_vui_transfer(
   if (nal_bs_read(&bs, 1))
     nal_bs_read(&bs, 1);
 
+  std::optional<uint8_t> vuiTransfer;
   if (nal_bs_read(&bs, 1))
   {
     nal_bs_read(&bs, 3);
     nal_bs_read(&bs, 1);
     if (nal_bs_read(&bs, 1))
     {
-      nal_bs_read(&bs, 8);
+      const auto primaries = nal_bs_read(&bs, 8);
       uint8_t transfer = static_cast<uint8_t>(nal_bs_read(&bs, 8));
-      return transfer;
+      if (signal)
+      {
+        signal->bt2020 = primaries == AVCOL_PRI_BT2020;
+        signal->primaries = static_cast<AVColorPrimaries>(primaries);
+        signal->transfer = static_cast<AVColorTransferCharacteristic>(transfer);
+      }
+      vuiTransfer = transfer;
     }
   }
 
-  return std::nullopt;
+  if (signal && !nal_bs_eos(&bs))
+  {
+    if (nal_bs_read(&bs, 1)) // chroma_loc_info_present_flag
+    {
+      nal_bs_read_ue(&bs);
+      nal_bs_read_ue(&bs);
+    }
+    nal_bs_read(&bs, 1); // neutral_chroma_indication_flag
+    if (nal_bs_read(&bs, 1)) // field_seq_flag
+      signal->interlaced = true;
+  }
+  return vuiTransfer;
+}
+
+std::optional<uint8_t> CBitstreamConverter::hevc_extract_sps_vui_transfer(
+    const uint8_t* extradata, size_t size, H26xVideoSignal* signal)
+{
+  size_t spsSize = 0;
+  const uint8_t* sps = hevc_find_sps_nal(extradata, size, spsSize);
+  return HevcSpsVuiTransfer(sps, spsSize, signal);
 }
 
 static const uint8_t* avc_find_startcode_internal(const uint8_t* p, const uint8_t* end)
@@ -579,6 +614,60 @@ static const uint8_t* avc_find_startcode(const uint8_t* p, const uint8_t* end)
   if (p < out && out < end && !out[-1])
     out--;
   return out;
+}
+
+H26xVideoSignal CBitstreamConverter::H26xAnnexBVideoSignal(AVCodecID codec,
+                                                           const uint8_t* data,
+                                                           size_t size)
+{
+  H26xVideoSignal signal;
+  if (!data || size < 4)
+    return signal;
+
+  const bool hevc = codec == AV_CODEC_ID_HEVC;
+  const uint8_t* const end = data + size;
+  for (const uint8_t* start = avc_find_startcode(data, end); start < end;)
+  {
+    const uint8_t* const prefix = start;
+    while (start < end && *start == 0)
+      ++start;
+    if (start == end || ++start == end)
+      break;
+    const uint8_t* next = avc_find_startcode(start, end);
+    const auto type = hevc ? (start[0] >> 1) & 0x3f : start[0] & 0x1f;
+    if (hevc && type == HEVC_NAL_SPS)
+      HevcSpsVuiTransfer(start, next - start, &signal);
+    else if (!hevc && type == AVC_NAL_SPS)
+    {
+      h264_sequence sequence{};
+      h264_sequence_header(prefix, next - prefix, &sequence, &signal);
+    }
+    else if (hevc && type == HEVC_NAL_UNSPEC62)
+      signal.hdr = StreamHdrType::HDR_TYPE_DOLBYVISION;
+    else if (hevc ? (type == HEVC_NAL_SEI_PREFIX || type == HEVC_NAL_SEI_SUFFIX)
+                  : type == AVC_NAL_SEI)
+    {
+      const auto sei = CHevcSei::ExtractMetadata(start, next - start, hevc ? 2 : 1);
+      if (sei.alternativeTransferCharacteristics)
+        signal.transfer = static_cast<AVColorTransferCharacteristic>(
+            *sei.alternativeTransferCharacteristics);
+      if (sei.hdr10Plus)
+        signal.hdr = StreamHdrType::HDR_TYPE_HDR10PLUS;
+      else if (sei.hdrVivid)
+        signal.hdr = StreamHdrType::HDR_TYPE_HDR_VIVID;
+      else if ((sei.masteringDisplayColourVolume || sei.contentLightLevel) &&
+               signal.hdr == StreamHdrType::HDR_TYPE_NONE)
+        signal.hdr = StreamHdrType::HDR_TYPE_HDR10;
+    }
+
+    if (signal.transfer == AVCOL_TRC_ARIB_STD_B67 &&
+        (signal.hdr == StreamHdrType::HDR_TYPE_NONE || signal.hdr == StreamHdrType::HDR_TYPE_HDR10))
+      signal.hdr = StreamHdrType::HDR_TYPE_HLG;
+    else if (signal.transfer == AVCOL_TRC_SMPTE2084 && signal.hdr == StreamHdrType::HDR_TYPE_NONE)
+      signal.hdr = StreamHdrType::HDR_TYPE_HDR10;
+    start = next;
+  }
+  return signal;
 }
 
 static bool has_sei_recovery_point(const uint8_t* p, const uint8_t* end)
@@ -3431,7 +3520,10 @@ bool CBitstreamConverter::mpeg2_sequence_header(const uint8_t* data,
   return changed;
 }
 
-bool CBitstreamConverter::h264_sequence_header(const uint8_t *data, const uint32_t size, h264_sequence *sequence)
+bool CBitstreamConverter::h264_sequence_header(const uint8_t* data,
+                                              const uint32_t size,
+                                              h264_sequence* sequence,
+                                              H26xVideoSignal* signal)
 {
     // parse nal units until SPS is found
     // and return the width, height and aspect ratio if changed.
@@ -3465,14 +3557,17 @@ bool CBitstreamConverter::h264_sequence_header(const uint8_t *data, const uint32
 
     while (nal_start < end)
     {
-        while (!*(nal_start++));
+        while (nal_start < end && *nal_start == 0)
+            ++nal_start;
+        if (nal_start == end || ++nal_start == end)
+            break;
 
         nal_end = avc_find_startcode(nal_start, end);
 
         if ((*nal_start & 0x1f) == 7) // SPS
         {
             nal_bitstream bs;
-            nal_bs_init(&bs, nal_start, end - nal_start);
+            nal_bs_init(&bs, nal_start, nal_end - nal_start);
 
             nal_bs_read(&bs, 8); // NAL unit type
 
@@ -3498,8 +3593,10 @@ bool CBitstreamConverter::h264_sequence_header(const uint8_t *data, const uint32
                     separate_colour_plane_flag = nal_bs_read(&bs, 1); // separate_colour_plane_flag
                 }
 
-                nal_bs_read_ue(&bs); // bit_depth_luma_minus8
-                nal_bs_read_ue(&bs); // bit_depth_chroma_minus8
+                const int lumaDepth = nal_bs_read_ue(&bs);
+                const int chromaDepth = nal_bs_read_ue(&bs);
+                if (signal)
+                    signal->bitDepth = 8 + std::min(std::max(lumaDepth, chromaDepth), 8);
                 nal_bs_read(&bs, 1); // qpprime_y_zero_transform_bypass_flag
 
                 if (nal_bs_read (&bs, 1)) // seq_scaling_matrix_present_flag
@@ -3552,6 +3649,13 @@ bool CBitstreamConverter::h264_sequence_header(const uint8_t *data, const uint32
             pic_height = (nal_bs_read_ue(&bs) + 1) * 16; // pic_height
 
             frame_mbs_only_flag = nal_bs_read(&bs, 1); // frame_mbs_only_flag
+            if (signal)
+            {
+                if (!signal->bitDepth)
+                    signal->bitDepth = 8;
+                signal->chromaFormat = chroma_format_idc;
+                signal->interlaced = !frame_mbs_only_flag;
+            }
             if (!frame_mbs_only_flag)
             {
                 pic_height *= 2;
@@ -3591,8 +3695,14 @@ bool CBitstreamConverter::h264_sequence_header(const uint8_t *data, const uint32
                     nal_bs_read(&bs, 1); //video_full_range_flag
                     if (nal_bs_read(&bs, 1)) // colour_description_present_flag
                     {
-                        nal_bs_read(&bs, 8); // colour_primaries
-                        nal_bs_read(&bs, 8); // transfer_characteristics
+                        const auto primaries = nal_bs_read(&bs, 8);
+                        const auto transfer = nal_bs_read(&bs, 8);
+                        if (signal)
+                        {
+                            signal->bt2020 = primaries == AVCOL_PRI_BT2020;
+                            signal->primaries = static_cast<AVColorPrimaries>(primaries);
+                            signal->transfer = static_cast<AVColorTransferCharacteristic>(transfer);
+                        }
                         nal_bs_read(&bs, 8); // matrix_coefficients
                     }
                 }

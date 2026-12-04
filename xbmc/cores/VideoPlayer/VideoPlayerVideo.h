@@ -18,10 +18,12 @@
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "threads/Thread.h"
 #include "threads/SystemClock.h"
+#include "threads/Timer.h"
 #include "utils/BitstreamStats.h"
 
 #include <atomic>
 #include <chrono>
+#include <mutex>
 
 #define DROP_DROPPED 1
 #define DROP_VERYLATE 2
@@ -57,10 +59,16 @@ public:
   ~CVideoPlayerVideo() override;
 
   bool OpenStream(CDVDStreamInfo hint) override;
+  bool OpenStream(CDVDStreamInfo hint, uint64_t pvrSwitch);
+  uint64_t BeginPvrSwitch();
+  void CancelPvrSwitch(const char* reason, bool stopPresenting = false);
+  void PvrDisplayLost();
+  void PvrDisplayReset();
   void CloseStream(bool bWaitForBuffers) override;
   void SetSpeed(int iSpeed) override;
   void SetEOS(bool eos) override { m_isEOS = eos; }
   void Flush(bool sync) override;
+  void Flush(bool sync, uint64_t pvrSwitch);
   bool AcceptsData() const override;
   bool HasData() const override;
   int  GetLevel() const override { return m_messageQueue.GetLevel(); }
@@ -90,8 +98,8 @@ public:
   double GetOutputDelay() override; /* returns the expected delay, from that a packet is put in queue */
   std::string GetPlayerInfo() override;
   int GetVideoBitrate() override;
-  bool SupportsExtention() const override { return m_pVideoCodec && m_pVideoCodec->SupportsExtention(); }
-  bool HonorsAccurateSeek() const override { return !m_pVideoCodec || m_pVideoCodec->HonorsAccurateSeek(); }
+  bool SupportsExtention() const override;
+  bool HonorsAccurateSeek() const override;
 
   // classes
   CDVDOverlayContainer* m_pOverlayContainer;
@@ -119,7 +127,11 @@ protected:
 
   EOutputState OutputPicture(const VideoPicture& src);
   void ProcessOverlays(const VideoPicture& source, double pts) const;
-  void OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVideoCodec> codec);
+  void OpenStream(CDVDStreamInfo& hint,
+                  std::unique_ptr<CDVDVideoCodec> codec,
+                  uint64_t pvrSwitch,
+                  uint64_t epoch);
+  void CancelDecoderPvrSwitch(const char* reason);
 
   void ResetFrameRateCalc();
   void CalcFrameRate();
@@ -174,7 +186,12 @@ protected:
   CDVDMessageQueue m_messageQueue;
   CDVDMessageQueue& m_messageParent;
   CDVDStreamInfo m_hints;
+  mutable std::mutex m_codecMutex;
   std::unique_ptr<CDVDVideoCodec> m_pVideoCodec;
+  std::atomic_uint64_t m_latestPvrSwitch{0};
+  uint64_t m_flushedPvrSwitch{0};
+  uint64_t m_decoderPvrSwitch{0};
+  CTimer m_pvrSwitchWatchdog;
   CPtsTracker m_ptsTracker;
   std::list<DVDMessageListItem> m_packets;
   CDroppingStats m_droppingStats;

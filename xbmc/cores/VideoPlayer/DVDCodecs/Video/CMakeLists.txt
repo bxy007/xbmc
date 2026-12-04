@@ -18,6 +18,7 @@ if(AML_FOUND)
                       DVDVideoCodecAmlogic.cpp)
   list(APPEND HEADERS AMLCodec.h
                       AMLFrameMetadata.h
+                      AMLVideoHandoff.h
                       AVS2Packet.h
                       DVDVideoCodecAmlogic.h)
 endif()

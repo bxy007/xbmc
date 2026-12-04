@@ -116,6 +116,9 @@ public:
   virtual bool Open(CDVDStreamInfo &hints, CDVDCodecOptions &options) override;
   virtual bool AddData(const DemuxPacket &packet) override;
   virtual void Reset() override;
+  void ResetForPvrSwitch(uint64_t generation);
+  bool CanKeepPvrFrame() const;
+  void SetPvrSwitch(uint64_t generation);
   virtual VCReturn GetPicture(VideoPicture* pVideoPicture) override;
   virtual void SetSpeed(int iSpeed) override;
   virtual void SetCodecControl(int flags) override;
@@ -139,12 +142,15 @@ public:
 protected:
   void Close(void);
   void FrameRateTracking(uint8_t *pData, int iSize, double dts, double pts);
+  void CheckPvrVideoSignal(const H26xVideoSignal& signal);
 
   std::shared_ptr<CAMLCodec> m_Codec;
 
   const char     *m_pFormatName;
   VideoPicture    m_videobuffer;
   bool            m_opened;
+  bool            m_openFailed{false};
+  bool            m_pvrHeadersChecked{false};
   int             m_codecControlFlags;
   CDVDStreamInfo  m_hints;
   double          m_framerate;
@@ -186,7 +192,10 @@ private:
   };
 
   bool DualLayerConvert(uint8_t *pData, uint32_t iSize, const DemuxPacket &packet);
-  bool SingleLayerConvert(uint8_t *pData, uint32_t iSize, const DemuxPacket &packet) const;
+  bool SingleLayerConvert(uint8_t* data,
+                          uint32_t size,
+                          const DemuxPacket& packet,
+                          bool checkPvrSignal);
   DLDemuxPacket AcquireDualLayerPacket(std::size_t requiredCapacity);
   void RecycleDualLayerPacket(DLDemuxPacket&& packet);
   void ResetDualLayerState();

@@ -1290,7 +1290,7 @@ AmlHdmiWirePlan aml_resolve_hdmi_wire_plan(const RESOLUTION_INFO& res,
   return plan;
 }
 
-static AmlHdmiTxWireState aml_read_hdmi_tx_wire_state(bool refreshEdid)
+AmlHdmiTxWireState aml_read_hdmi_tx_wire_state(bool refreshEdid)
 {
   if (refreshEdid)
     aml_dv_refresh_edid_generation();
@@ -1393,11 +1393,6 @@ static AmlHdmiTxWireState aml_read_hdmi_tx_wire_state(bool refreshEdid)
       st.fracRatePolicy = fracPath.Get<int>().value_or(-1);
   }
   return st;
-}
-
-AmlHdmiTxWireState aml_read_hdmi_tx_wire_state()
-{
-  return aml_read_hdmi_tx_wire_state(true);
 }
 
 static std::string normalize_hdmi_mode_name(std::string mode)
@@ -4713,7 +4708,8 @@ static bool aml_dv_open_impl(StreamHdrType hdrType,
                              const RESOLUTION_INFO* targetRes = nullptr,
                              const std::string* targetMode = nullptr,
                              const AmlDvRuntimePlan* precomputedPlan = nullptr,
-                             std::optional<unsigned int>* pendingIptExit = nullptr)
+                             std::optional<unsigned int>* pendingIptExit = nullptr,
+                             uint64_t* openedGeneration = nullptr)
 {
   if (allowDeferred)
   {
@@ -4745,7 +4741,9 @@ static bool aml_dv_open_impl(StreamHdrType hdrType,
   {
     s_pendingDeferredCloseGen.store(0, std::memory_order_release);
     s_pendingDvOutput.reset();
-    s_dvPlaybackSessionGen.fetch_add(1, std::memory_order_acq_rel);
+    const uint64_t generation = s_dvPlaybackSessionGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (openedGeneration)
+      *openedGeneration = generation;
     s_dvPlaybackActive.store(true, std::memory_order_release);
     if (aml_dv_is_desktop_preview_active())
     {
@@ -4886,13 +4884,34 @@ static bool aml_dv_open_impl(StreamHdrType hdrType,
   return true;
 }
 
-void aml_dv_open(StreamHdrType hdrType,
+uint64_t aml_dv_open(StreamHdrType hdrType,
                  unsigned int bitDepth,
                  AVColorPrimaries colorPrimaries,
                  bool swDecoded,
                  uint32_t wireCookie)
 {
-  aml_dv_open_impl(hdrType, bitDepth, colorPrimaries, swDecoded, true, wireCookie);
+  uint64_t generation = 0;
+  aml_dv_open_impl(hdrType, bitDepth, colorPrimaries, swDecoded, true, wireCookie,
+                   nullptr, nullptr, nullptr, nullptr, &generation);
+  return generation;
+}
+
+bool aml_dv_can_keep_native_sdr(uint64_t generation,
+                                unsigned int bitDepth,
+                                bool bt2020,
+                                uint32_t hdrCookie)
+{
+  CDVCoreGuard lock(__FUNCTION__, CDVCoreGuard::Acquire::TryOnce);
+  if (!lock.Owns() || !generation || !aml_dv_playback_active() ||
+      aml_dv_playback_session_generation() != generation || s_pendingDvOutput ||
+      s_pendingDeferredCloseGen.load(std::memory_order_acquire) == generation ||
+      hdrCookie != s_hdrPolicyCookie.load(std::memory_order_acquire) || aml_is_dv_enable() ||
+      bt2020 != (s_currentColorPrimaries.load(std::memory_order_relaxed) == AVCOL_PRI_BT2020))
+    return false;
+
+  const auto vs10Mode = aml_vs10_by_hdrtype(StreamHdrType::HDR_TYPE_NONE, bitDepth);
+  return aml_dv_mode() == DV_MODE_OFF || vs10Mode == DOLBY_VISION_OUTPUT_MODE_BYPASS ||
+         (vs10Mode == DOLBY_VISION_OUTPUT_MODE_SDR10 && bt2020); // Native WCG bypass.
 }
 
 static bool aml_dv_pending_output_current(const PendingDvOutput& pending)
@@ -4996,7 +5015,7 @@ static void aml_dv_close_impl(uint64_t closeGen)
   {
     // Do NOT clear s_dvPlaybackActive or cancel mode switch while DV-core lock is held by an
     // active/stalled call; defer teardown keyed to this exact playback session generation.
-    s_pendingDeferredCloseGen.store(closeGen, std::memory_order_release);
+    aml_dv_defer_close(closeGen);
     logM(LOGERROR, "aml_dv_close: deferred for session gen={}, the DV-core lock holder is stalled",
          closeGen);
     return;
@@ -5131,10 +5150,21 @@ static void aml_dv_close_impl(uint64_t closeGen)
        aml_dv_gui_mode_to_string(aml_dv_gui_mode()), aml_is_dv_enable());
 }
 
-void aml_dv_close()
+void aml_dv_close(uint64_t generation)
 {
-  const uint64_t closeGen = s_dvPlaybackSessionGen.load(std::memory_order_acquire);
-  aml_dv_close_impl(closeGen);
+  aml_dv_close_impl(generation ? generation : aml_dv_playback_session_generation());
+}
+
+void aml_dv_defer_close(uint64_t generation)
+{
+  if (generation == aml_dv_playback_session_generation())
+  {
+    uint64_t pending = s_pendingDeferredCloseGen.load(std::memory_order_acquire);
+    while (pending < generation &&
+           !s_pendingDeferredCloseGen.compare_exchange_weak(pending, generation))
+    {
+    }
+  }
 }
 
 bool aml_dv_playback_active()
@@ -7629,7 +7659,7 @@ void aml_dv_push_color_profile(AmlDisplayProfileMode mode,
 namespace
 {
 std::mutex s_governorMutex;
-bool s_governorsSet = false;
+unsigned int s_governorUsers = 0;
 std::vector<std::pair<std::string, std::string>> s_savedGovernors;
 std::optional<std::string> s_savedMaliMinFreq;
 }
@@ -7637,7 +7667,7 @@ std::optional<std::string> s_savedMaliMinFreq;
 void aml_set_perf_governors_for_playback()
 {
   std::lock_guard<std::mutex> lock(s_governorMutex);
-  if (s_governorsSet)
+  if (s_governorUsers++ != 0)
     return;
 
   {
@@ -7707,15 +7737,12 @@ void aml_set_perf_governors_for_playback()
     }
   }
   closedir(dirp);
-
-  if (!s_savedGovernors.empty() || s_savedMaliMinFreq.has_value())
-    s_governorsSet = true;
 }
 
 void aml_restore_governors_after_playback()
 {
   std::lock_guard<std::mutex> lock(s_governorMutex);
-  if (!s_governorsSet)
+  if (s_governorUsers == 0 || --s_governorUsers != 0)
     return;
 
   if (s_savedMaliMinFreq.has_value())
@@ -7743,7 +7770,6 @@ void aml_restore_governors_after_playback()
     }
   }
   s_savedGovernors.clear();
-  s_governorsSet = false;
 }
 
 std::string aml_dv_output_state_to_string(uint8_t state)

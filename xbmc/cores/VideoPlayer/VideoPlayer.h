@@ -108,6 +108,7 @@ class CDemuxStreamAudio;
 class CStreamInfo;
 class CDVDDemuxCC;
 class CVideoPlayer;
+class CVideoPlayerVideo;
 
 #define DVDSTATE_NORMAL           0x00000001 // normal dvd state
 #define DVDSTATE_STILL            0x00000002 // currently displaying a still frame
@@ -413,7 +414,7 @@ protected:
   void CreatePlayers();
   void DestroyPlayers();
 
-  void Prepare();
+  void Prepare(uint64_t pvrSwitch = 0);
   std::shared_ptr<CDVDInputStreamBluray> GetBlurayInputStream() const;
   bool IsBlurayTitleEnded() const;
   bool IsBlurayTitleEndWait() const;
@@ -439,9 +440,14 @@ protected:
   bool TakeDiscAudioPick(CDemuxStream* stream);
   void UpdateBluraySubtitleStream();
   void UpdateBlurayPip();
-  bool OpenStream(CCurrentStream& current, int64_t demuxerId, int iStream, int source, bool reset = true);
+  bool OpenStream(CCurrentStream& current,
+                  int64_t demuxerId,
+                  int iStream,
+                  int source,
+                  bool reset = true,
+                  uint64_t pvrSwitch = 0);
   bool OpenAudioStream(CDVDStreamInfo& hint, bool reset = true);
-  bool OpenVideoStream(CDVDStreamInfo& hint, bool reset = true);
+  bool OpenVideoStream(CDVDStreamInfo& hint, bool reset = true, uint64_t pvrSwitch = 0);
   bool OpenSubtitleStream(const CDVDStreamInfo& hint);
   bool OpenTeletextStream(CDVDStreamInfo& hint);
   bool OpenRadioRDSStream(CDVDStreamInfo& hint);
@@ -501,7 +507,7 @@ protected:
   double GetQueueTime() const;
   CacheInfo GetCachingTimes();
 
-  void FlushBuffers(double pts, bool accurate, bool sync, bool nav = false);
+  void FlushBuffers(double pts, bool accurate, bool sync, bool nav = false, uint64_t pvrSwitch = 0);
   void DrainStreamsAtBoundary();
 
   void HandleMessages();
@@ -537,7 +543,7 @@ protected:
   DemuxOpenResult OpenDemuxStream();
   bool SkipExpiredStill();
   void CloseDemuxer();
-  void OpenDefaultStreams(bool reset = true);
+  void OpenDefaultStreams(bool reset = true, uint64_t pvrSwitch = 0);
 
   void UpdatePlayState(double timeout);
   void GetGeneralInfo(std::string& strVideoInfo);
@@ -568,7 +574,7 @@ protected:
   bool m_subtitleDemuxerEof{false};
   std::shared_ptr<CDVDInputStream::IMenus> m_menus;
   bool m_error;
-  bool m_bCloseRequest;
+  std::atomic_bool m_bCloseRequest;
 
   bool m_brokenFileNotified = false;
   bool m_brokenFileStallStarveLogged = false;
@@ -664,7 +670,7 @@ protected:
   CDVDMessageQueue m_messenger;
   std::unique_ptr<CJobQueue> m_outboundEvents;
 
-  IDVDStreamPlayerVideo *m_VideoPlayerVideo;
+  CVideoPlayerVideo* m_VideoPlayerVideo;
   IDVDStreamPlayerAudio *m_VideoPlayerAudio;
   CVideoPlayerSubtitle *m_VideoPlayerSubtitle;
   CDVDTeletextData *m_VideoPlayerTeletext;

@@ -86,7 +86,9 @@ public:
     const size_t inDataLen,
     std::vector<uint8_t>& buf);
 
-  static Metadata ExtractMetadata(const uint8_t* inData, const size_t inDataLen);
+  static Metadata ExtractMetadata(const uint8_t* inData,
+                                  const size_t inDataLen,
+                                  size_t nalHeaderSize = 2);
 
   static Metadata ExtractMetadata(const uint8_t* inData,
                                   const size_t inDataLen,
@@ -111,5 +113,6 @@ public:
 
   static void ParseSeiRbspInternalInto(const uint8_t* buf,
                                        const size_t len,
-                                       std::vector<CHevcSei>& messages);
+                                      std::vector<CHevcSei>& messages,
+                                      size_t nalHeaderSize = 2);
 };

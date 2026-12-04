@@ -36,7 +36,9 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <fstream>
 #include <limits>
+#include <tuple>
 #include <unistd.h>
 #include <queue>
 #include <vector>
@@ -53,10 +55,136 @@
 #include "aom_integer.h"
 #include "obu_util.h"
 
+extern "C"
+{
+#include <libavutil/pixdesc.h>
+}
+
 namespace
 {
 std::mutex pollSyncMutex;
 std::atomic<bool> pollDeviceClosing{false};
+std::atomic<const CAMLCodec*> pollOwner{nullptr};
+
+using Handoff = AML::VideoHandoff;
+constexpr auto BLACKOUT = "/sys/class/video/blackout_policy";
+constexpr auto DISABLE_VIDEO = "/sys/class/video/disable_video";
+constexpr auto FREE_KEEP_BUFFER = "/sys/class/video/free_keep_buffer";
+constexpr auto FIRST_FRAME = "/sys/module/amvideo/parameters/first_frame_toggled";
+
+// Serializes the two presentation paths with provider reset/close and keeper cancellation.
+// Never wait for the DV core or a renderer while holding this lock.
+std::mutex videoPlaneMutex;
+Handoff pvrHandoff;
+std::atomic_uint64_t activePvrSwitch{0};
+AML::VideoVisibility videoVisibility;
+const CAMLCodec* primaryProvider{nullptr};
+uint64_t displayBlockedPvrSwitch{0};
+
+struct PvrVideoOutput
+{
+  AmlHdmiTxWireState wire;
+  AML::VideoGeometry geometry;
+};
+
+PvrVideoOutput heldOutput;
+
+int ReadVideoControl(const char* path)
+{
+  int value = -1;
+  return std::ifstream(path) >> value ? value : -1;
+}
+
+bool WriteVideoControl(const char* path, int value)
+{
+  std::ofstream file(path);
+  file << value;
+  file.close();
+  if (file)
+    return true;
+  CLog::Log(LOGERROR, "Amlogic video: could not write {} to {}", value, path);
+  return false;
+}
+
+bool WriteVideoVisibility(int disabled)
+{
+  return WriteVideoControl(DISABLE_VIDEO, disabled);
+}
+
+bool ShowMainVideo(bool show, bool force = false)
+{
+  return videoVisibility.Set(show, force, WriteVideoVisibility);
+}
+
+bool PrimaryVideoPath()
+{
+  std::string vd1, vd2;
+  int primary, secondary;
+  return (std::ifstream("/sys/class/video/path_select") >> vd1 >> primary >> vd2 >> secondary) &&
+         vd1 == "vd1:" && vd2 == "vd2:" && (primary == -1 || primary == 0) &&
+         secondary != 0;
+}
+
+bool ReadVideoGeometry(AML::VideoGeometry& geometry)
+{
+  std::array<int, 4> crop{};
+  auto& axis = geometry.axis;
+  geometry.screenMode = ReadVideoControl("/sys/class/video/screen_mode");
+  return (geometry.screenMode == 1 || geometry.screenMode == 4) &&
+         (std::ifstream("/sys/class/video/axis") >> axis[0] >> axis[1] >> axis[2] >> axis[3]) &&
+         (std::ifstream("/sys/class/video/crop") >> crop[0] >> crop[1] >> crop[2] >> crop[3]) &&
+         std::all_of(crop.begin(), crop.end(), [](int value) { return value == 0; });
+}
+
+bool NativeSdrWire(const AmlHdmiTxWireState& wire)
+{
+  return wire.valid && !wire.dvEnabled && wire.curVic > 0 && !wire.modeName.empty() &&
+         !wire.colourSpace.empty() && !wire.colourDepth.empty() && wire.eotf == "SDR" &&
+         wire.dvTransport <= 0 && wire.appliedDvTransport <= 0 && wire.hdrSdrPendingMs <= 0;
+}
+
+auto WireTiming(const AmlHdmiTxWireState& wire)
+{
+  return std::tie(wire.curVic, wire.modeName, wire.fracRatePolicy, wire.colourSpace,
+                  wire.colourDepth, wire.physicalColourSpace, wire.physicalColourDepth,
+                  wire.colourimetry, wire.edidGen, wire.capsGen);
+}
+
+bool MatchesHeldOutput()
+{
+  const auto wire = aml_read_hdmi_tx_wire_state(false);
+  AML::VideoGeometry geometry;
+  return NativeSdrWire(wire) && WireTiming(wire) == WireTiming(heldOutput.wire) &&
+         PrimaryVideoPath() && ReadVideoGeometry(geometry) && heldOutput.geometry.Matches(geometry);
+}
+
+// The keeper's forced free must precede disable_video, including with no open provider.
+AML::PlaybackResources CancelHeldFrame(uint64_t generation, const char* reason)
+{
+  auto resources = pvrHandoff.Cancel(generation, [] {
+    videoVisibility.HideKeptFrame(
+        [] { WriteVideoControl(FREE_KEEP_BUFFER, 1); }, WriteVideoVisibility);
+  });
+  if (resources)
+  {
+    activePvrSwitch = 0;
+    CLog::Log(LOGDEBUG, "PVR video handoff {} canceled ({})", generation, reason);
+  }
+  return resources.value_or(AML::PlaybackResources{});
+}
+
+void ReleasePlayback(AML::PlaybackResources playback, bool deferOutputClose = false)
+{
+  if (playback.outputGeneration)
+  {
+    if (deferOutputClose)
+      aml_dv_defer_close(playback.outputGeneration);
+    else
+      aml_dv_close(playback.outputGeneration);
+  }
+  if (playback.perfGovernorsActive)
+    aml_restore_governors_after_playback();
+}
 
 // amstream frame-port ABI. The older libamcodec headers omit these commands.
 constexpr unsigned int HDR_SESSION_COOKIE = 0x870;
@@ -178,6 +306,52 @@ public:
 private:
   int m_fd;
 };
+
+namespace
+{
+struct CaptureSignal
+{
+  StreamHdrType hdr{StreamHdrType::HDR_TYPE_NONE};
+  AVColorTransferCharacteristic transfer{AVCOL_TRC_UNSPECIFIED};
+  bool nativeSdr{false};
+  bool bt2020{false};
+};
+
+CaptureSignal ReadCaptureSignal(const PosixFile& video)
+{
+  v4l2_streamparm parameters{};
+  parameters.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  if (video.IOControl(VIDIOC_G_PARM, &parameters) < 0)
+    return {};
+
+  // Prefix of the Amlogic VIDIOC_G_PARM payload from video_dev/amlvideo.h.
+  struct
+  {
+    uint32_t signalType;
+    uint32_t masteringPresent;
+    uint32_t mastering[10];
+    uint32_t lightLevelPresent;
+    uint32_t lightLevels[2];
+    uint32_t hdr10PlusSize;
+  } info;
+  static_assert(sizeof(info) <= sizeof(parameters.parm.raw_data));
+  std::memcpy(&info, parameters.parm.raw_data, sizeof(info));
+
+  CaptureSignal signal;
+  signal.transfer = static_cast<AVColorTransferCharacteristic>((info.signalType >> 8) & 0xff);
+  if (info.signalType & (1u << 31))
+    signal.hdr = StreamHdrType::HDR_TYPE_HDR_VIVID;
+  else if (info.hdr10PlusSize)
+    signal.hdr = StreamHdrType::HDR_TYPE_HDR10PLUS;
+  else if (signal.transfer == AVCOL_TRC_ARIB_STD_B67)
+    signal.hdr = StreamHdrType::HDR_TYPE_HLG;
+  else if (signal.transfer == AVCOL_TRC_SMPTE2084 || info.masteringPresent || info.lightLevelPresent)
+    signal.hdr = StreamHdrType::HDR_TYPE_HDR10;
+  signal.nativeSdr = signal.hdr == StreamHdrType::HDR_TYPE_NONE;
+  signal.bt2020 = ((info.signalType >> 16) & 0xff) == AVCOL_PRI_BT2020;
+  return signal;
+}
+} // namespace
 
 //-----------------------------------------------------------------------------------
 //-----------------------------------------------------------------------------------
@@ -1735,7 +1909,7 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDStreamInfo &hints, bool mana
 
 CAMLCodec::~CAMLCodec()
 {
-  aml_restore_governors_after_playback();
+  CloseDecoder(false);
   delete am_private;
   am_private = nullptr;
   delete m_dll, m_dll = nullptr;
@@ -1838,9 +2012,212 @@ void CAMLCodec::SetProcessInfoVideoDetails()
   }
 }
 
+uint64_t CAMLCodec::BeginPvrSwitch()
+{
+  AML::PlaybackResources playback;
+  uint64_t generation;
+  {
+    std::scoped_lock lock(videoPlaneMutex);
+    const uint64_t previous = pvrHandoff.ActiveGeneration();
+    if (previous)
+    {
+      pvrHandoff.BlockPresentation(previous);
+      playback = CancelHeldFrame(previous, "superseded");
+    }
+    generation = pvrHandoff.Begin(Handoff::Clock::now());
+    activePvrSwitch = generation;
+  }
+  ReleasePlayback(playback, true);
+  return generation;
+}
+
+void CAMLCodec::CancelPvrSwitch(uint64_t generation, const char* reason, bool stopPresenting)
+{
+  if (!generation)
+    return;
+  AML::PlaybackResources playback;
+  {
+    std::scoped_lock lock(videoPlaneMutex);
+    if (stopPresenting)
+      pvrHandoff.BlockPresentation(generation);
+    playback = CancelHeldFrame(generation, reason);
+  }
+  ReleasePlayback(playback);
+}
+
+void CAMLCodec::PvrDisplayLost(uint64_t generation)
+{
+  AML::PlaybackResources playback;
+  {
+    std::scoped_lock lock(videoPlaneMutex);
+    displayBlockedPvrSwitch = generation;
+    videoVisibility.Invalidate();
+    playback = CancelHeldFrame(generation, "display lost");
+  }
+  // OnLostDisplay runs with the window system's resource lock held.
+  ReleasePlayback(playback, true);
+}
+
+void CAMLCodec::PvrDisplayReset()
+{
+  std::scoped_lock lock(videoPlaneMutex);
+  displayBlockedPvrSwitch = 0;
+  videoVisibility.Invalidate();
+}
+
+bool CAMLCodec::CheckPvrSwitch(uint64_t generation)
+{
+  if (!generation || activePvrSwitch.load() != generation)
+    return false;
+  AML::PlaybackResources playback;
+  bool active;
+  {
+    std::scoped_lock lock(videoPlaneMutex);
+    const bool toggled = pvrHandoff.Is(generation, Handoff::Stage::Submitted) &&
+                         ReadVideoControl(FIRST_FRAME) == 1;
+    const auto result = pvrHandoff.Check(generation, Handoff::Clock::now(), toggled);
+    if (result == Handoff::Result::Complete)
+    {
+      pvrHandoff.Complete(generation);
+      activePvrSwitch = 0;
+      CLog::Log(LOGDEBUG, "PVR video handoff {} completed at first frame", generation);
+    }
+    else if (result == Handoff::Result::Expired)
+      playback = CancelHeldFrame(generation, "deadline expired");
+    active = pvrHandoff.IsActive(generation);
+  }
+  ReleasePlayback(playback);
+  return active;
+}
+
+bool CAMLCodec::CanKeepPvrFrame() const
+{
+  return CanKeepPvrFrame(m_hints);
+}
+
+bool CAMLCodec::CanKeepPvrFrame(const CDVDStreamInfo& hints)
+{
+  const bool hevc = hints.codec == AV_CODEC_ID_HEVC;
+  const auto transfer = hints.colorTransferCharacteristic;
+  const auto* format = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(hints.pixelFormat));
+  return (hints.codec == AV_CODEC_ID_H264 || hevc) &&
+         !hints.interlaced && !(hints.codecOptions & CODEC_INTERLACED) && !hints.cryptoSession &&
+         !hints.stills && !hints.orientation && !hints.is_dual_track &&
+         (hints.stereo_mode.empty() || hints.stereo_mode == "mono") &&
+         hints.codec_tag != CODEC_TAG_AMVC && hints.codec_tag != CODEC_TAG_MVC1 &&
+         hints.hdrType == StreamHdrType::HDR_TYPE_NONE && !hints.dynamicHdrFormats &&
+         !hints.masteringMetadata && !hints.contentLightMetadata && !hints.dovi.dv_profile &&
+         !hints.dovi.el_present_flag &&
+         (!format || (format->log2_chroma_w == 1 && format->log2_chroma_h == 1)) &&
+         transfer != AVCOL_TRC_SMPTE2084 && transfer != AVCOL_TRC_ARIB_STD_B67 &&
+         (hints.bitdepth == 0 || hints.bitdepth == 8 || (hevc && hints.bitdepth == 10));
+}
+
+bool CAMLCodec::CanKeepPvrOutput(uint64_t outputGeneration) const
+{
+  if (!CanKeepPvrFrame() || (m_manageHdr && !m_hdrSessionCookie && m_opened))
+    return false;
+  // Inputstream addons may leave bit depth unset. For unknown HEVC depth, require both
+  // SDR policies to bypass until the SPS supplies the actual depth.
+  const bool bt2020 = m_hints.colorPrimaries == AVCOL_PRI_BT2020;
+  return aml_dv_can_keep_native_sdr(outputGeneration,
+                                    m_hints.bitdepth > 0 ? m_hints.bitdepth : 8, bt2020,
+                                    m_hdrSessionCookie) &&
+         (m_hints.bitdepth > 0 || m_hints.codec != AV_CODEC_ID_HEVC ||
+          aml_dv_can_keep_native_sdr(outputGeneration, 10, bt2020, m_hdrSessionCookie));
+}
+
+void CAMLCodec::ClosePlaybackResources()
+{
+  ReleasePlayback(m_playback.Take());
+}
+
+void CAMLCodec::OpenPlaybackOutput()
+{
+  const auto generation = aml_dv_open(m_hints.hdrType, m_hints.bitdepth, m_hints.colorPrimaries,
+                                      false, m_hdrSessionCookie);
+  if (generation)
+    m_playback.outputGeneration = generation;
+}
+
+void CAMLCodec::RejectPvrFrame(StreamHdrType hdr,
+                               AVColorTransferCharacteristic transfer,
+                               std::optional<bool> bt2020)
+{
+  if (!m_incomingPvrSwitch)
+    return;
+  CancelPvrSwitch(m_incomingPvrSwitch, "incoming frame is not progressive native SDR");
+  bool primariesChanged = false;
+  if (bt2020 && *bt2020 != (m_hints.colorPrimaries == AVCOL_PRI_BT2020))
+  {
+    m_hints.colorPrimaries = *bt2020 ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
+    primariesChanged = true;
+  }
+  if (hdr == StreamHdrType::HDR_TYPE_NONE && !primariesChanged)
+    return;
+  if (hdr != StreamHdrType::HDR_TYPE_NONE)
+  {
+    m_hints.hdrType = hdr;
+    if (hdr == StreamHdrType::HDR_TYPE_HDR10PLUS)
+      m_hints.dynamicHdrFormats |= STREAM_DYN_HDR_HDR10PLUS;
+    else if (hdr == StreamHdrType::HDR_TYPE_HDR_VIVID)
+      m_hints.dynamicHdrFormats |= STREAM_DYN_HDR_VIVID;
+    m_dataCacheCore.SetVideoSourceHdrType(hdr);
+  }
+  if (transfer != AVCOL_TRC_UNSPECIFIED)
+    m_hints.colorTransferCharacteristic = transfer;
+  if (m_opened)
+  {
+    SetProcessInfoVideoDetails();
+    if (m_hdrSessionCookie)
+      RegisterHdrSession(m_hdrSessionCookie);
+    OpenPlaybackOutput();
+  }
+}
+
+bool CAMLCodec::HasPendingPvrSwitch() const
+{
+  return CheckPvrSwitch(m_incomingPvrSwitch);
+}
+
 bool CAMLCodec::OpenDecoder(bool restart, bool cavsFrameMode)
 {
-  aml_set_perf_governors_for_playback();
+  if (m_opened)
+    return true;
+  CheckPvrSwitch(m_incomingPvrSwitch);
+  bool retainedOutput = false;
+  AML::PlaybackResources canceled;
+  {
+    std::scoped_lock lock(videoPlaneMutex);
+    if (primaryProvider && primaryProvider != this)
+    {
+      CLog::Log(LOGERROR, "Amlogic video: primary decoder already in use");
+      return false;
+    }
+    primaryProvider = this;
+    const uint64_t activeGen = pvrHandoff.ActiveGeneration();
+    if (activeGen && pvrHandoff.Is(m_incomingPvrSwitch, Handoff::Stage::WaitingForOpen))
+    {
+      retainedOutput = MatchesHeldOutput() && CanKeepPvrOutput(pvrHandoff.RetainedOutput());
+      if (!retainedOutput)
+        canceled = CancelHeldFrame(m_incomingPvrSwitch, "incompatible decoder/output");
+    }
+    else if (activeGen)
+    {
+      canceled = CancelHeldFrame(activeGen, "superseded by non-handoff decoder open");
+    }
+    videoVisibility.Invalidate();
+    if (!retainedOutput)
+      ShowMainVideo(false, true);
+    if (g_planeGapArmed)
+      g_planeGapOpenTime = std::chrono::steady_clock::now();
+  }
+  if (!m_playback.perfGovernorsActive)
+  {
+    aml_set_perf_governors_for_playback();
+    m_playback.perfGovernorsActive = true;
+  }
+  ReleasePlayback(canceled);
   g_writeHeaderFailRun.store(0, std::memory_order_relaxed);
   g_writeHeaderFailTotal.store(0, std::memory_order_relaxed);
   g_writeHeaderSuccessTotal.store(0, std::memory_order_relaxed);
@@ -1851,8 +2228,6 @@ bool CAMLCodec::OpenDecoder(bool restart, bool cavsFrameMode)
   m_pictureEmitted = false;
   m_stillEosSent = false;
   BDSTAGE::DecoderOpen();
-  if (g_planeGapArmed)
-    g_planeGapOpenTime = std::chrono::steady_clock::now();
   m_cur_pts = DVD_NOPTS_VALUE;
   m_dst_rect.SetRect(0, 0, 0, 0);
   m_zoom = -1.0f;
@@ -1874,6 +2249,7 @@ bool CAMLCodec::OpenDecoder(bool restart, bool cavsFrameMode)
   m_buffer_level_ready = false;
   m_starve_bypass = false;
   m_no_data_since_reset = true;
+  m_canKeepCaptureFrame = false;
   m_cavsStreamWritten = 0;
   m_cavsStreamPtsChecked = false;
   m_cavsEndOfInput = false;
@@ -1881,10 +2257,11 @@ bool CAMLCodec::OpenDecoder(bool restart, bool cavsFrameMode)
   if (!OpenAmlVideo())
   {
     CLog::Log(LOGERROR, "CAMLCodec::OpenDecoder - cannot open amlvideo device");
+    CancelPvrSwitch(m_incomingPvrSwitch, "amlvideo open failed");
+    ClosePlaybackResources();
+    ReleasePrimaryProvider();
     return false;
   }
-
-  ShowMainVideo(false);
 
   am_packet_init(am_private->am_pkt);
 
@@ -2033,8 +2410,8 @@ bool CAMLCodec::OpenDecoder(bool restart, bool cavsFrameMode)
   // compatibility before configuring the output, including the first open.
   SetProcessInfoVideoDetails();
 
-  if (!restart && !m_manageHdr)
-    aml_dv_open(m_hints.hdrType, m_hints.bitdepth, m_hints.colorPrimaries);
+  if (!restart && !m_manageHdr && !retainedOutput)
+    OpenPlaybackOutput();
 
   // Setup Codec for DV Content
   const bool dolbySource = hints.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION ||
@@ -2160,6 +2537,13 @@ bool CAMLCodec::OpenDecoder(bool restart, bool cavsFrameMode)
 
   SetDecoderConfig();
 
+  if (retainedOutput && (am_private->gcodec.dec_mode != STREAM_TYPE_FRAME ||
+                         am_private->gcodec.video_path != FRAME_BASE_PATH_AMLVIDEO_AMVIDEO))
+  {
+    CancelPvrSwitch(m_incomingPvrSwitch, "incompatible decoder route");
+    retainedOutput = false;
+  }
+
   if (am_private->vcodec.dec_mode == STREAM_TYPE_SINGLE)
   {
     SetVfmMap("default", "decoder ppmgr amlvideo deinterlace amvideo");
@@ -2170,17 +2554,49 @@ bool CAMLCodec::OpenDecoder(bool restart, bool cavsFrameMode)
   if (ret != CODEC_ERROR_NONE)
   {
     CLog::Log(LOGDEBUG, "CAMLCodec::OpenDecoder codec init failed, ret=0x{:x}", -ret);
+    CancelPvrSwitch(m_incomingPvrSwitch, "decoder open failed");
     CloseAmlVideo();
-    if (!restart && !m_manageHdr)
-      aml_dv_close();
+    am_packet_release(am_private->am_pkt);
+    ClosePlaybackResources();
+    ReleasePrimaryProvider();
     return false;
   }
 
+  {
+    std::scoped_lock lock(videoPlaneMutex);
+    m_opened = true;
+  }
   RefreshHdrSession();
+  if (retainedOutput)
+  {
+    CheckPvrSwitch(m_incomingPvrSwitch);
+    AML::PlaybackResources redundantLease;
+    {
+      std::scoped_lock lock(videoPlaneMutex);
+      retainedOutput =
+          pvrHandoff.Is(m_incomingPvrSwitch, Handoff::Stage::WaitingForOpen) &&
+          am_private->gcodec.dec_mode == STREAM_TYPE_FRAME &&
+          am_private->gcodec.video_path == FRAME_BASE_PATH_AMLVIDEO_AMVIDEO &&
+          !m_vfmDefaultModified && !m_vfmDvblpathModified &&
+          (!m_manageHdr || m_hdrSessionCookie) && MatchesHeldOutput() &&
+          CanKeepPvrOutput(pvrHandoff.RetainedOutput()) &&
+          ReadVideoControl(FIRST_FRAME) == 0;
+      if (retainedOutput)
+      {
+        // RefreshHdrSession registered B's cookie with AMLUtils for the retained output.
+        redundantLease = pvrHandoff.ProviderOpened(m_incomingPvrSwitch, m_playback).value();
+        CLog::Log(LOGDEBUG, "PVR video handoff {} adopted output generation {} with HDR cookie {}",
+                  m_incomingPvrSwitch.load(), m_playback.outputGeneration, m_hdrSessionCookie);
+      }
+      else
+        canceled = CancelHeldFrame(m_incomingPvrSwitch, "decoder/output changed during open");
+    }
+    ReleasePlayback(redundantLease);
+    ReleasePlayback(canceled);
+  }
   // Managed startup can select wire ownership only after decoder registration.
-  if (!restart && m_manageHdr)
-    aml_dv_open(m_hints.hdrType, m_hints.bitdepth, m_hints.colorPrimaries, false,
-                m_hdrSessionCookie);
+  if (!restart && !retainedOutput && (m_manageHdr || !m_playback.outputGeneration))
+    OpenPlaybackOutput();
   am_private->dumpdemux = false;
   dumpfile_open(am_private);
 
@@ -2208,7 +2624,13 @@ bool CAMLCodec::OpenDecoder(bool restart, bool cavsFrameMode)
 
   CSysfsPath("/sys/class/video/freerun_mode", 1);
 
-  m_opened = true;
+  {
+    std::scoped_lock lock(videoPlaneMutex);
+    std::scoped_lock ioLock(m_ioControlMutex);
+    m_captureReleasesEnabled = true;
+    m_presentable = true;
+    m_fullSource = false;
+  }
   logM(LOGDEBUG, "AMLCodec::OpenDecoder READY m_opened=true vcodec_handle={}",
        am_private->vcodec.cntl_handle);
   // vcodec is open, update speed if it was
@@ -2336,29 +2758,73 @@ void CAMLCodec::SetVfmMap(const std::string &name, const std::string &map) const
 
 void CAMLCodec::CloseDecoder(bool restart)
 {
-  CLog::Log(LOGDEBUG, "CAMLCodec::CloseDecoder");
-
-  SetPollDevice(-1);
-
-  g_planeGapDiag = PlaneGapDiagEnabled();
-  if (g_planeGapDiag)
+  if (!m_opened)
   {
-    g_planeGapCloseTime = std::chrono::steady_clock::now();
-    g_planeGapHideTime = {};
-    g_planeGapShowTime = {};
-    g_planeGapOpenTime = {};
-    g_planeGapArmed = true;
+    CancelPvrSwitch(m_incomingPvrSwitch.exchange(0), "closed before decoder open");
+    if (!restart)
+      ClosePlaybackResources();
+    CloseAmlVideo();
+    ReleasePrimaryProvider();
+    return;
   }
 
-  int blackout_policy = aml_blackout_policy(1);
-  if (g_planeGapDiag)
-    g_planeGapCloseBlackout = blackout_policy;
+  CLog::Log(LOGDEBUG, "CAMLCodec::CloseDecoder");
+  CancelPvrSwitch(m_incomingPvrSwitch.load(), "decoder closed");
+  CheckPvrSwitch(m_outgoingPvrSwitch);
+  SetPollDevice(-1);
+  bool keepFrame;
+  AML::PlaybackResources canceled;
+  {
+    std::scoped_lock lock(videoPlaneMutex);
+    {
+      std::scoped_lock ioLock(m_ioControlMutex);
+      m_captureReleasesEnabled = false;
+    }
+    m_presentable = false;
+    m_incomingPvrSwitch = 0;
+    const int blackoutPolicy = ReadVideoControl(BLACKOUT);
+    keepFrame = !restart && blackoutPolicy == 0 &&
+                pvrHandoff.Is(m_outgoingPvrSwitch, Handoff::Stage::Held) &&
+                MatchesHeldOutput() && CanKeepPvrOutput(m_playback.outputGeneration);
 
-  // never leave vcodec ff/rw or paused.
-  if (m_speed != DVD_PLAYSPEED_NORMAL)
-    m_dll->codec_set_cntl_mode(&am_private->vcodec, TRICKMODE_NONE);
+    g_planeGapDiag = PlaneGapDiagEnabled();
+    if (g_planeGapDiag)
+    {
+      g_planeGapCloseTime = std::chrono::steady_clock::now();
+      g_planeGapHideTime = {};
+      g_planeGapShowTime = {};
+      g_planeGapOpenTime = {};
+      g_planeGapArmed = true;
+      g_planeGapCloseBlackout = blackoutPolicy;
+    }
 
-  m_dll->codec_close(&am_private->vcodec);
+    if (!keepFrame)
+      WriteVideoControl(BLACKOUT, 1);
+    // Never leave vcodec ff/rw or paused.
+    if (m_speed != DVD_PLAYSPEED_NORMAL)
+      m_dll->codec_set_cntl_mode(&am_private->vcodec, TRICKMODE_NONE);
+    const int result = m_dll->codec_close(&am_private->vcodec);
+    m_opened = false;
+    videoVisibility.Invalidate();
+
+    if (keepFrame && (result != CODEC_ERROR_NONE || ReadVideoControl(FIRST_FRAME) != 0))
+      keepFrame = false;
+    if (keepFrame)
+    {
+      pvrHandoff.ProviderClosed(m_outgoingPvrSwitch, m_playback);
+    }
+    else
+    {
+      canceled = CancelHeldFrame(m_outgoingPvrSwitch, "outgoing decoder closed without hold");
+      ShowMainVideo(false, true);
+      if (g_planeGapDiag)
+        g_planeGapHideTime = std::chrono::steady_clock::now();
+      if (blackoutPolicy >= 0)
+        WriteVideoControl(BLACKOUT, blackoutPolicy);
+    }
+    m_outgoingPvrSwitch = 0;
+  }
+  ReleasePlayback(canceled);
   if (m_hdrSessionCookie)
   {
     aml_dv_hdr_session_end(m_hdrSessionCookie);
@@ -2366,7 +2832,6 @@ void CAMLCodec::CloseDecoder(bool restart)
     m_hdrSessionEpoch = 0;
   }
   dumpfile_close(am_private);
-  m_opened = false;
 
   am_packet_release(am_private->am_pkt);
   free(am_private->hdr_buf.data);
@@ -2378,28 +2843,30 @@ void CAMLCodec::CloseDecoder(bool restart)
   am_private->vcodec.config_len = 0;
   m_decoderConfig.clear();
 
-  // return tsync to default so external apps work
-  CSysfsPath("/sys/class/tsync/enable", 1);
-
-  if (!restart) aml_dv_wait_video_off(m_decoder_timeout);
-
-  // restore the saved system blackout_policy value
-  aml_blackout_policy(blackout_policy);
-
-  ShowMainVideo(false);
-
   CloseAmlVideo();
 
-  if (!restart)
+  // Return tsync to default while no decoder is active.
+  CSysfsPath("/sys/class/tsync/enable", 1);
+  if (!keepFrame && !restart)
   {
-    aml_dv_close();
+    aml_dv_wait_video_off(m_decoder_timeout);
+    ClosePlaybackResources();
   }
+  ReleasePrimaryProvider();
+}
+
+void CAMLCodec::ReleasePrimaryProvider()
+{
+  std::scoped_lock lock(videoPlaneMutex);
+  if (primaryProvider == this)
+    primaryProvider = nullptr;
 }
 
 void CAMLCodec::CloseAmlVideo()
 {
   {
     std::scoped_lock lock(m_ioControlMutex);
+    m_captureReleasesEnabled = false;
     m_amlVideoFile.reset();
   }
 
@@ -2408,10 +2875,8 @@ void CAMLCodec::CloseAmlVideo()
   if (m_vfmDvblpathModified && !m_dvblpathVfmMap.empty())
     SetVfmMap("dvblpath", m_dvblpathVfmMap);
 
-  {
-    std::scoped_lock lock(m_ioControlMutex);
-    m_amlVideoFile = nullptr;
-  }
+  m_vfmDefaultModified = false;
+  m_vfmDvblpathModified = false;
 }
 
 void CAMLCodec::Abort()
@@ -2419,7 +2884,7 @@ void CAMLCodec::Abort()
   m_abort = true;
 }
 
-bool CAMLCodec::Reset()
+bool CAMLCodec::Reset(uint64_t pvrSwitch)
 {
   m_abort = false;
   const int resetIdx = g_resetSinceOpen.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -2438,7 +2903,18 @@ bool CAMLCodec::Reset()
   CLog::Log(LOGDEBUG, "CAMLCodec::Reset");
 
   if (!m_opened)
+  {
+    CancelPvrSwitch(pvrSwitch, "outgoing decoder never opened");
     return true;
+  }
+
+  if (!pvrSwitch)
+  {
+    CancelPvrSwitch(m_incomingPvrSwitch, "decoder reset");
+    CancelPvrSwitch(m_outgoingPvrSwitch, "outgoing decoder reset again");
+  }
+  else
+    CheckPvrSwitch(pvrSwitch);
 
   SetPollDevice(-1);
 
@@ -2452,13 +2928,72 @@ bool CAMLCodec::Reset()
   // libamcodec closes and initializes the decoder again with this config.
   if (am_private->video_format == VFORMAT_AVS2)
     SetDecoderConfig();
-  const int result = m_dll->codec_reset(&am_private->vcodec);
+  int result;
+  AML::PlaybackResources canceled;
+  {
+    std::scoped_lock lock(videoPlaneMutex);
+    videoVisibility.Invalidate();
+    const bool resetWithBlackout =
+        pvrSwitch || m_outgoingPvrSwitch ||
+        (m_incomingPvrSwitch && ReadVideoControl(FIRST_FRAME) != 1);
+    m_outgoingPvrSwitch = 0;
+    bool captureSdr = false;
+    if (pvrSwitch)
+    {
+      m_presentable = false;
+      std::scoped_lock ioLock(m_ioControlMutex);
+      m_captureReleasesEnabled = false;
+      if (m_canKeepCaptureFrame && m_amlVideoFile)
+      {
+        const auto signal = ReadCaptureSignal(*m_amlVideoFile);
+        captureSdr = signal.nativeSdr && signal.bt2020 == (m_hints.colorPrimaries == AVCOL_PRI_BT2020);
+      }
+    }
+    const int blackoutPolicy = resetWithBlackout ? ReadVideoControl(BLACKOUT) : -1;
+    const bool mayHold =
+        pvrHandoff.Is(pvrSwitch, Handoff::Stage::Requested) &&
+        blackoutPolicy == 0 && m_speed == DVD_PLAYSPEED_NORMAL && m_fullSource &&
+        captureSdr && m_pictureEmitted &&
+        !m_vfmDefaultModified && !m_vfmDvblpathModified &&
+        am_private->gcodec.dec_mode == STREAM_TYPE_FRAME &&
+        am_private->gcodec.video_path == FRAME_BASE_PATH_AMLVIDEO_AMVIDEO &&
+        CanKeepPvrOutput(m_playback.outputGeneration) && PrimaryVideoPath() &&
+        access(FREE_KEEP_BUFFER, W_OK) == 0 &&
+        ReadVideoControl(DISABLE_VIDEO) == 0 && ReadVideoControl(FIRST_FRAME) == 1;
+    PvrVideoOutput output;
+    if (mayHold)
+      output.wire = aml_read_hdmi_tx_wire_state(false);
+    const bool keepFrame = mayHold && NativeSdrWire(output.wire) &&
+                           ReadVideoGeometry(output.geometry);
+    if (keepFrame)
+    {
+      heldOutput = std::move(output);
+      m_outgoingPvrSwitch = pvrSwitch;
+      pvrHandoff.Hold(pvrSwitch);
+      CLog::Log(LOGDEBUG, "PVR video handoff {} keeping VD1 in {}", pvrSwitch,
+                heldOutput.wire.modeName);
+    }
+    else if (resetWithBlackout)
+      WriteVideoControl(BLACKOUT, 1);
+
+    result = m_dll->codec_reset(&am_private->vcodec);
+
+    if (resetWithBlackout && (!keepFrame || result != CODEC_ERROR_NONE))
+    {
+      canceled = CancelHeldFrame(pvrSwitch, "outgoing decoder cannot retain frame");
+      ShowMainVideo(false, true);
+      if (blackoutPolicy >= 0 && !keepFrame)
+        WriteVideoControl(BLACKOUT, blackoutPolicy);
+    }
+  }
+  ReleasePlayback(canceled);
   if (am_private->video_format == VFORMAT_AVS && result != 0)
   {
     logM(LOGERROR, "Amlogic AVS decoder reset failed: {}", result);
     return false;
   }
-  RefreshHdrSession();
+  if (!pvrSwitch)
+    RefreshHdrSession();
   m_dll->codec_set_video_delay_limited_ms(&am_private->vcodec, 1000);
 
   dumpfile_close(am_private);
@@ -2490,7 +3025,8 @@ bool CAMLCodec::Reset()
 
   SetSpeed(m_speed, true);
 
-  SetPollDevice(am_private->vcodec.cntl_handle);
+  if (!pvrSwitch)
+    SetPollDevice(am_private->vcodec.cntl_handle);
   return true;
 }
 
@@ -2812,7 +3348,7 @@ bool CAMLCodec::AddData(uint8_t* pData,
   return true;
 }
 
-int CAMLCodec::m_pollDevice;
+std::atomic_int CAMLCodec::m_pollDevice{-1};
 
 int CAMLCodec::PollFrame()
 {
@@ -2837,13 +3373,24 @@ int CAMLCodec::PollFrame()
 void CAMLCodec::SetPollDevice(int dev)
 {
   if (dev < 0)
+  {
+    if (pollOwner.load() != this)
+      return;
     pollDeviceClosing.store(true, std::memory_order_release);
+  }
 
   std::lock_guard<std::mutex> lock(pollSyncMutex);
-  m_pollDevice = dev;
-
   if (dev >= 0)
+  {
+    pollOwner = this;
+    m_pollDevice = dev;
     pollDeviceClosing.store(false, std::memory_order_release);
+  }
+  else if (pollOwner.load() == this)
+  {
+    m_pollDevice = -1;
+    pollOwner = nullptr;
+  }
 }
 
 int CAMLCodec::ReleaseFrame(const uint32_t index, bool drop)
@@ -2861,7 +3408,7 @@ int CAMLCodec::ReleaseFrame(const uint32_t index, bool drop)
 
   {
     std::scoped_lock lock(m_ioControlMutex);
-    if (!m_amlVideoFile)
+    if (!m_amlVideoFile || !m_captureReleasesEnabled)
       return ENODEV;
     // amlvideo QBUF releases every queued frame through the requested index.
     // An older render buffer can be discarded after a newer one was presented.
@@ -2927,7 +3474,8 @@ bool CAMLCodec::TryDequeueCaptureBuffer(v4l2_buffer& vbuf)
   vbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   vbuf.memory = V4L2_MEMORY_MMAP;
 
-  std::scoped_lock lock(m_ioControlMutex);
+  const bool checkHandoff = CheckPvrSwitch(m_incomingPvrSwitch);
+  std::unique_lock lock(m_ioControlMutex);
   if (!m_amlVideoFile) return false;
   if (m_amlVideoFile->IOControl(VIDIOC_DQBUF, &vbuf) < 0)
   {
@@ -2938,6 +3486,17 @@ bool CAMLCodec::TryDequeueCaptureBuffer(v4l2_buffer& vbuf)
     return false;
   }
 
+  if ((!m_pictureEmitted || checkHandoff) && CanKeepPvrFrame())
+  {
+    const auto signal = ReadCaptureSignal(*m_amlVideoFile);
+    lock.unlock();
+    m_canKeepCaptureFrame = signal.nativeSdr && vbuf.field != V4L2_FIELD_INTERLACED &&
+                            signal.bt2020 == (m_hints.colorPrimaries == AVCOL_PRI_BT2020);
+    if (checkHandoff && !m_canKeepCaptureFrame)
+      RejectPvrFrame(signal.hdr, signal.transfer, signal.bt2020);
+  }
+  else if (vbuf.field == V4L2_FIELD_INTERLACED)
+    m_canKeepCaptureFrame = false;
   return true;
 }
 
@@ -3004,11 +3563,14 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
 
     ResetFrameTimeoutClock();
     BDSTAGE::PictureEmitted();
-    if (!m_pictureEmitted && g_planeGapArmed)
+    if (!m_pictureEmitted)
     {
-      g_planeGapArmed = false;
-      const auto planeGapPicTime = std::chrono::steady_clock::now();
-      logComponentM(LOGDEBUG, LOGVIDEO,
+      std::scoped_lock lock(videoPlaneMutex);
+      if (g_planeGapArmed)
+      {
+        g_planeGapArmed = false;
+        const auto planeGapPicTime = std::chrono::steady_clock::now();
+        logComponentM(LOGDEBUG, LOGVIDEO,
                     "planegap: closeToPicMs={} planeHiddenMs={} closeToOpenMs={} openToPicMs={} "
                     "blackoutOnClose={} stills={}",
                     PlaneGapMs(g_planeGapCloseTime, planeGapPicTime),
@@ -3016,6 +3578,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture& videoPicture)
                     PlaneGapMs(g_planeGapCloseTime, g_planeGapOpenTime),
                     PlaneGapMs(g_planeGapOpenTime, planeGapPicTime),
                     g_planeGapCloseBlackout, m_hints.stills);
+      }
     }
     m_pictureEmitted = true;
     if (m_drain) m_last_drain_buffer_level = buffer_level;
@@ -3312,26 +3875,63 @@ void CAMLCodec::SetSpeed(int speed, bool force)
   }
 }
 
-void CAMLCodec::ShowMainVideo(const bool show)
+bool CAMLCodec::SubmitFrame(uint32_t index, const CRect& dst, bool fullSource)
 {
-  static int saved_disable_video = -1;
-
-  int disable_video = show ? 0:1;
-  if (saved_disable_video == disable_video)
-    return;
-
-  if (g_planeGapDiag)
+  const uint64_t generation = m_incomingPvrSwitch.load();
+  CheckPvrSwitch(generation);
+  std::scoped_lock lock(videoPlaneMutex);
+  if (!m_presentable || !pvrHandoff.CanPresent(generation) ||
+      (generation && generation == displayBlockedPvrSwitch))
   {
-    if (show)
-      g_planeGapShowTime = std::chrono::steady_clock::now();
-    else
-      g_planeGapHideTime = std::chrono::steady_clock::now();
+    ReleaseFrame(index, true);
+    return false;
   }
 
-  logComponentM(LOGDEBUG, LOGVIDEO, "video plane {} (disable_video={})",
-                show ? "show" : "hide", disable_video);
-  CSysfsPath("/sys/class/video/disable_video", disable_video);
-  saved_disable_video = disable_video;
+  bool keeping = pvrHandoff.Is(generation, Handoff::Stage::WaitingForFrame) ||
+                 pvrHandoff.Is(generation, Handoff::Stage::Submitted);
+  if (keeping)
+  {
+    const auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+    const auto& res = CDisplaySettings::GetInstance().GetResolutionInfo(gfx.GetVideoResolution());
+    AML::VideoGeometry geometry;
+    if (res.iWidth > 0 && res.iHeight > 0)
+    {
+      const float xScale = static_cast<float>(res.iScreenWidth) / res.iWidth;
+      const float yScale = static_cast<float>(res.iScreenHeight) / res.iHeight;
+      geometry.axis = {static_cast<int>(dst.x1 * xScale), static_cast<int>(dst.y1 * yScale),
+                       static_cast<int>(dst.x2 * xScale - 1), static_cast<int>(dst.y2 * yScale - 1)};
+      geometry.screenMode = CDisplaySettings::GetInstance().IsNonLinearStretched() ? 4 : 1;
+    }
+    if (!fullSource || gfx.GetStereoMode() != RENDER_STEREO_MODE_OFF ||
+        (res.dwFlags & D3DPRESENTFLAG_MODE3DFP) != 0 || !heldOutput.geometry.Matches(geometry) ||
+        !MatchesHeldOutput() ||
+        ReadVideoControl(DISABLE_VIDEO) != 0)
+    {
+      // The decoder owns the output by this stage, so cancellation only touches VD1.
+      CancelHeldFrame(generation, "presentation geometry or output changed");
+      keeping = false;
+    }
+    else if (pvrHandoff.Is(generation, Handoff::Stage::WaitingForFrame) &&
+             pvrHandoff.Check(generation, Handoff::Clock::now(), false) == Handoff::Result::Expired)
+    {
+      CancelHeldFrame(generation, "deadline expired before first submission");
+      keeping = false;
+    }
+  }
+
+  if (ReleaseFrame(index) != 0)
+    return false;
+  m_fullSource = fullSource;
+  if (keeping)
+  {
+    pvrHandoff.FrameSubmitted(generation);
+    return true;
+  }
+  SetVideoRect(dst);
+  const bool shown = ShowMainVideo(true);
+  if (g_planeGapDiag && g_planeGapShowTime.time_since_epoch().count() == 0)
+    g_planeGapShowTime = std::chrono::steady_clock::now();
+  return shown;
 }
 
 void CAMLCodec::SetVideoZoom(const float zoom)
@@ -3363,7 +3963,7 @@ void CAMLCodec::SetVideoSaturation(const int saturation)
   CSysfsPath("/sys/class/video/saturation", saturation);
 }
 
-void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+void CAMLCodec::SetVideoRect(const CRect& DestRect)
 {
   // this routine gets called every video frame
   // and is in the context of the renderer thread so
@@ -3416,7 +4016,7 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
                         "now={} held={} knob={} speed={:d} poll={:d} opened={}",
                         video_rate, am_private ? am_private->video_rate : 0u, m_hints.interlaced,
                         m_hints.fpsrate_doubled, field_rate_now, field_rate_held,
-                        field_rate_hold_enabled, m_speed, m_pollDevice, m_opened);
+                        field_rate_hold_enabled, m_speed, m_pollDevice.load(), m_opened);
 
   if (field_rate_held && field_rate_hold_enabled)
     video_rate = 0;
@@ -3484,11 +4084,7 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
   }
 
   if (!update)
-  {
-    // mainvideo 'should' be showing already if we get here, make sure.
-    ShowMainVideo(true);
     return;
-  }
 
   CRect gui, display;
 
@@ -3595,9 +4191,6 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
   CSysfsPath("/sys/class/video/axis", video_axis);
   CSysfsPath("/sys/class/video/screen_mode", screen_mode);
 
-  // we only get called once gui has changed to something
-  // that would show video playback, so show it.
-  ShowMainVideo(true);
 }
 
 void CAMLCodec::SetVideoRate(int videoRate) const {

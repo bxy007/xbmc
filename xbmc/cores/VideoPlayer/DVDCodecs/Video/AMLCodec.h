@@ -9,6 +9,7 @@
 #pragma once
 
 #include "DVDVideoCodec.h"
+#include "AMLVideoHandoff.h"
 #include "DynamicDll.h"
 #include "cores/VideoPlayer/DVDStreamInfo.h"
 #include "cores/IPlayer.h"
@@ -264,8 +265,20 @@ public:
 
   bool          OpenDecoder(bool restart, bool cavsFrameMode = false);
   void          CloseDecoder(bool restart);
-  bool          Reset();
+  bool          Reset(uint64_t pvrSwitch = 0);
   void          Abort();
+  bool          CanKeepPvrFrame() const;
+  static bool   CanKeepPvrFrame(const CDVDStreamInfo& hints);
+  void          SetPvrSwitch(uint64_t generation) { m_incomingPvrSwitch = generation; }
+  bool          HasPendingPvrSwitch() const;
+  void          RejectPvrFrame(StreamHdrType hdr = StreamHdrType::HDR_TYPE_NONE,
+                               AVColorTransferCharacteristic transfer = AVCOL_TRC_UNSPECIFIED,
+                               std::optional<bool> bt2020 = std::nullopt);
+  static uint64_t BeginPvrSwitch();
+  static void   CancelPvrSwitch(uint64_t generation, const char* reason, bool stopPresenting = false);
+  static bool   CheckPvrSwitch(uint64_t generation);
+  static void   PvrDisplayLost(uint64_t generation);
+  static void   PvrDisplayReset();
 
   bool          Enable_vadj1();
   void          SetDoviSourceMetadata(uint16_t sourceMaxPq, uint8_t sourceProfile);
@@ -282,7 +295,7 @@ public:
   void          SetSpeed(int speed, bool force = false);
   void          SetDrain(bool drain);
   void          SetEof();
-  void          SetVideoRect(const CRect &SrcRect, const CRect &DestRect);
+  bool          SubmitFrame(uint32_t index, const CRect& dst, bool fullSource);
   void          SetVideoRate(int videoRate) const;
   double        GetPts() const { return static_cast<double>(m_cur_pts); }
   uint32_t      GetBufferIndex() const { return m_bufferIndex; };
@@ -292,10 +305,14 @@ public:
   int           ReleaseFrame(const uint32_t index, bool bDrop = false);
 
   static int    PollFrame();
-  static void   SetPollDevice(int device);
 
 private:
-  void          ShowMainVideo(const bool show);
+  void          SetPollDevice(int device);
+  void          SetVideoRect(const CRect& dst);
+  bool          CanKeepPvrOutput(uint64_t outputGeneration) const;
+  void          ClosePlaybackResources();
+  void          OpenPlaybackOutput();
+  void          ReleasePrimaryProvider();
   void          SetVideoZoom(const float zoom);
   void          SetVideoContrast(const int contrast);
   void          SetVideoBrightness(const int brightness);
@@ -323,6 +340,12 @@ private:
 
   DllLibAmCodec   *m_dll;
   bool             m_opened;
+  bool             m_presentable{false}; // Protected by the VD1 submission lock.
+  bool             m_fullSource{false};
+  bool             m_canKeepCaptureFrame{false};
+  uint64_t         m_outgoingPvrSwitch{0};
+  std::atomic_uint64_t m_incomingPvrSwitch{0};
+  AML::PlaybackResources m_playback;
   bool             m_fieldRateHeld = false;
   bool             m_drain = false;
   bool             m_no_data_since_reset = false;
@@ -367,6 +390,7 @@ private:
 
   PosixFilePtr     m_amlVideoFile;
   // Protected by m_ioControlMutex, like the capture queue itself.
+  bool            m_captureReleasesEnabled{false};
   bool            m_releaseFrameIndexValid{false};
   uint32_t        m_lastReleasedFrameIndex{0};
   std::string      m_decoderConfig;
@@ -375,9 +399,7 @@ private:
   bool             m_vfmDefaultModified = false;
   bool             m_vfmDvblpathModified = false;
 
-  static           std::atomic_flag  m_pollSync;
-  static int       m_pollDevice;
-  static double    m_ttd;
+  static std::atomic_int m_pollDevice;
 
   CDVDStreamInfo  &m_hints;         // Reference as values can change.
   CProcessInfo    &m_processInfo;

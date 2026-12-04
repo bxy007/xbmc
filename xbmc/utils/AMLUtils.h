@@ -265,12 +265,17 @@ void aml_set_perf_governors_for_playback();
 void aml_restore_governors_after_playback();
 
 unsigned int aml_dv_dolby_vision_mode();
-void aml_dv_open(StreamHdrType hdrType,
+uint64_t aml_dv_open(StreamHdrType hdrType,
                  unsigned int bitDepth,
                  AVColorPrimaries colorPrimaries = AVCOL_PRI_UNSPECIFIED,
                  bool swDecoded = false,
                  uint32_t wireCookie = 0);
-void aml_dv_close();
+void aml_dv_close(uint64_t generation = 0);
+void aml_dv_defer_close(uint64_t generation);
+bool aml_dv_can_keep_native_sdr(uint64_t generation,
+                                unsigned int bitDepth,
+                                bool bt2020,
+                                uint32_t hdrCookie);
 bool aml_dv_decoder_enabled();
 bool aml_dv_apply_pending_output();
 bool aml_dv_playback_active();
@@ -673,7 +678,7 @@ struct AmlHdmiTxWireState
   unsigned int edidGen{0};
 };
 
-AmlHdmiTxWireState aml_read_hdmi_tx_wire_state();
+AmlHdmiTxWireState aml_read_hdmi_tx_wire_state(bool refreshEdid = true);
 bool aml_tx_matches_timing(const AmlHdmiTxWireState& tx,
                            const std::string& expectedMode,
                            int expectedFracRate = -1);

@@ -59,6 +59,17 @@ typedef struct h264_sequence
   uint32_t  ratio_info;
 } h264_sequence;
 
+struct H26xVideoSignal
+{
+  int bitDepth{0};
+  int chromaFormat{1}; // 4:2:0
+  bool interlaced{false};
+  bool bt2020{false};
+  AVColorPrimaries primaries{AVCOL_PRI_UNSPECIFIED};
+  AVColorTransferCharacteristic transfer{AVCOL_TRC_UNSPECIFIED};
+  StreamHdrType hdr{StreamHdrType::HDR_TYPE_NONE};
+};
+
 typedef struct
 {
   int profile_idc;
@@ -242,9 +253,12 @@ public:
                                     mpeg2_sequence* sequence);
   static bool h264_sequence_header(const uint8_t *data,
                                    const uint32_t size,
-                                   h264_sequence *sequence);
+                                   h264_sequence *sequence,
+                                   H26xVideoSignal* signal = nullptr);
   static std::optional<uint8_t> hevc_extract_sps_vui_transfer(const uint8_t* extradata,
-                                                              size_t size);
+                                                              size_t size,
+                                                              H26xVideoSignal* signal = nullptr);
+  static H26xVideoSignal H26xAnnexBVideoSignal(AVCodecID codec, const uint8_t* data, size_t size);
 
 protected:
   void InvalidateDoViCache() {

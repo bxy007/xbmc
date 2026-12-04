@@ -28,6 +28,7 @@
 #include <deque>
 #include <list>
 #include <map>
+#include <mutex>
 #include <optional>
 
 #include "PlatformDefs.h"
@@ -84,6 +85,7 @@ public:
   void PreInit();
   void UnInit();
   bool Flush(bool wait, bool saveBuffers);
+  bool FlushForPvrSwitch();
   bool IsConfigured() const;
   void ToggleDebug();
   void ToggleDebugVideo();
@@ -256,6 +258,8 @@ protected:
   CCriticalSection m_resolutionlock;
   mutable CCriticalSection m_presentlock;
   CCriticalSection m_datalock;
+  std::mutex m_syncPresentLock;
+  uint64_t m_pvrPresentEpoch{0}; // Protected by m_presentlock.
   std::atomic_bool m_bTriggerUpdateResolution{false};
   std::atomic_bool m_bTriggerUpdateResolutionNoParams{false};
   std::atomic_bool m_triggerStereoNonEmpty{false};

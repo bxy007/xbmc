@@ -28,7 +28,7 @@ public:
   virtual void ReleaseBuffer(int idx) override;
   virtual bool Configure(const VideoPicture &picture, float fps, unsigned int orientation) override;
   virtual bool IsConfigured() override { return m_bConfigured; };
-  virtual bool ConfigChanged(const VideoPicture &picture) { return false; };
+  bool ConfigChanged(const VideoPicture& picture) override;
   virtual CRenderInfo GetRenderInfo() override;
   virtual void UnInit() override {};
   virtual void Update() override {};

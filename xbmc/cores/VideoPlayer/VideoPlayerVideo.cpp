@@ -30,6 +30,11 @@
 
 #include "platform/linux/SysfsPath.h"
 
+#ifdef HAS_LIBAMCODEC
+#include "DVDCodecs/Video/AMLCodec.h"
+#include "DVDCodecs/Video/DVDVideoCodecAmlogic.h"
+#endif
+
 #include <iomanip>
 #include <iterator>
 #include <memory>
@@ -67,13 +72,33 @@ bool aml_keep_prog_film_enabled()
 class CDVDMsgVideoCodecChange : public CDVDMsg
 {
 public:
-  CDVDMsgVideoCodecChange(const CDVDStreamInfo& hints, std::unique_ptr<CDVDVideoCodec> codec)
-    : CDVDMsg(GENERAL_STREAMCHANGE), m_codec(std::move(codec)), m_hints(hints)
+  CDVDMsgVideoCodecChange(const CDVDStreamInfo& hints,
+                         std::unique_ptr<CDVDVideoCodec> codec,
+                         uint64_t pvrSwitch,
+                         uint64_t epoch)
+    : CDVDMsg(GENERAL_STREAMCHANGE),
+      m_codec(std::move(codec)),
+      m_hints(hints),
+      m_pvrSwitch(pvrSwitch),
+      m_epoch(epoch)
   {}
   ~CDVDMsgVideoCodecChange() override = default;
 
   std::unique_ptr<CDVDVideoCodec> m_codec;
   CDVDStreamInfo  m_hints;
+  const uint64_t m_pvrSwitch;
+  const uint64_t m_epoch;
+};
+
+class CDVDMsgVideoFlush : public CDVDMsgBool
+{
+public:
+  CDVDMsgVideoFlush(bool sync, uint64_t pvrSwitch, uint64_t epoch)
+    : CDVDMsgBool(GENERAL_FLUSH, sync), m_pvrSwitch(pvrSwitch), m_epoch(epoch)
+  {
+  }
+  const uint64_t m_pvrSwitch;
+  const uint64_t m_epoch;
 };
 
 CVideoPlayerVideo::CVideoPlayerVideo(
@@ -88,6 +113,11 @@ CVideoPlayerVideo::CVideoPlayerVideo(
 , IDVDStreamPlayerVideo(processInfo)
 , m_messageQueue("video")
 , m_messageParent(parent)
+, m_pvrSwitchWatchdog([this] {
+#ifdef HAS_LIBAMCODEC
+    CAMLCodec::CheckPvrSwitch(m_latestPvrSwitch.load());
+#endif
+  })
 , m_renderManager(renderManager)
 {
   m_pClock = pClock;
@@ -123,8 +153,72 @@ CVideoPlayerVideo::CVideoPlayerVideo(
 
 CVideoPlayerVideo::~CVideoPlayerVideo()
 {
+  CancelPvrSwitch("video player destroyed", true);
+  m_pvrSwitchWatchdog.Stop(true);
   m_bAbortOutput = true;
   StopThread();
+}
+
+uint64_t CVideoPlayerVideo::BeginPvrSwitch()
+{
+#ifdef HAS_LIBAMCODEC
+  m_pvrSwitchWatchdog.Stop(true);
+  const uint64_t generation = CAMLCodec::BeginPvrSwitch();
+  m_latestPvrSwitch = generation;
+  if (!m_pvrSwitchWatchdog.Start(AML::VideoHandoff::TIMEOUT))
+  {
+    CAMLCodec::CancelPvrSwitch(generation, "watchdog could not start");
+    return 0;
+  }
+  return generation;
+#else
+  return 0;
+#endif
+}
+
+void CVideoPlayerVideo::CancelPvrSwitch(const char* reason, bool stopPresenting)
+{
+#ifdef HAS_LIBAMCODEC
+  CAMLCodec::CancelPvrSwitch(m_latestPvrSwitch.load(), reason, stopPresenting);
+#else
+  (void)reason;
+  (void)stopPresenting;
+#endif
+}
+
+void CVideoPlayerVideo::CancelDecoderPvrSwitch(const char* reason)
+{
+#ifdef HAS_LIBAMCODEC
+  CAMLCodec::CancelPvrSwitch(m_decoderPvrSwitch, reason);
+#else
+  (void)reason;
+#endif
+}
+
+void CVideoPlayerVideo::PvrDisplayLost()
+{
+#ifdef HAS_LIBAMCODEC
+  CAMLCodec::PvrDisplayLost(m_latestPvrSwitch.load());
+#endif
+}
+
+void CVideoPlayerVideo::PvrDisplayReset()
+{
+#ifdef HAS_LIBAMCODEC
+  CAMLCodec::PvrDisplayReset();
+#endif
+}
+
+bool CVideoPlayerVideo::SupportsExtention() const
+{
+  std::scoped_lock lock(m_codecMutex);
+  return m_pVideoCodec && m_pVideoCodec->SupportsExtention();
+}
+
+bool CVideoPlayerVideo::HonorsAccurateSeek() const
+{
+  std::scoped_lock lock(m_codecMutex);
+  return !m_pVideoCodec || m_pVideoCodec->HonorsAccurateSeek();
 }
 
 double CVideoPlayerVideo::GetOutputDelay()
@@ -143,6 +237,12 @@ double CVideoPlayerVideo::GetOutputDelay()
 
 bool CVideoPlayerVideo::OpenStream(CDVDStreamInfo hint)
 {
+  return OpenStream(std::move(hint), 0);
+}
+
+bool CVideoPlayerVideo::OpenStream(CDVDStreamInfo hint, uint64_t pvrSwitch)
+{
+  const uint64_t epoch = pvrSwitch ? pvrSwitch : m_latestPvrSwitch.load();
   if (hint.flags & AV_DISPOSITION_ATTACHED_PIC)
     return false;
   if (!hint.extradata)
@@ -169,19 +269,36 @@ bool CVideoPlayerVideo::OpenStream(CDVDStreamInfo hint)
 
   if (m_messageQueue.IsInited())
   {
-    if (m_pVideoCodec && !m_processInfo.IsVideoHwDecoder())
-      hint.codecOptions |= CODEC_ALLOW_FALLBACK;
+#ifdef HAS_LIBAMCODEC
+    if (pvrSwitch && !CAMLCodec::CanKeepPvrFrame(hint))
+      CAMLCodec::CancelPvrSwitch(pvrSwitch, "replacement stream is incompatible");
+#endif
+    {
+      std::scoped_lock lock(m_codecMutex);
+      if (m_pVideoCodec && !m_processInfo.IsVideoHwDecoder())
+        hint.codecOptions |= CODEC_ALLOW_FALLBACK;
+    }
 
     std::unique_ptr<CDVDVideoCodec> codec = CDVDFactoryCodec::CreateVideoCodec(hint, m_processInfo);
 
     if (!codec)
     {
       CLog::Log(LOGDEBUG, "CVideoPlayerVideo::OpenStream - could not open video codec");
+      std::scoped_lock lock(m_codecMutex);
       if (!m_pVideoCodec)
         m_processInfo.ResetVideoCodecInfo();
     }
 
-    SendMessage(std::make_shared<CDVDMsgVideoCodecChange>(hint, std::move(codec)), 0);
+#ifdef HAS_LIBAMCODEC
+    if (pvrSwitch)
+    {
+      const auto* aml = dynamic_cast<const CDVDVideoCodecAmlogic*>(codec.get());
+      if (!aml || !aml->CanKeepPvrFrame())
+        CAMLCodec::CancelPvrSwitch(pvrSwitch, "replacement codec is incompatible");
+    }
+#endif
+    SendMessage(std::make_shared<CDVDMsgVideoCodecChange>(hint, std::move(codec), pvrSwitch, epoch),
+                0);
   }
   else
   {
@@ -197,7 +314,7 @@ bool CVideoPlayerVideo::OpenStream(CDVDStreamInfo hint)
 
     if (!hint.stereo_mode.empty() && hint.stereo_mode != "mono")
       m_processInfo.SetVideoStereoMode(hint.stereo_mode);
-    OpenStream(hint, std::move(codec));
+    OpenStream(hint, std::move(codec), 0, epoch);
 
     CLog::Log(LOGDEBUG, "Creating video thread");
 
@@ -207,7 +324,10 @@ bool CVideoPlayerVideo::OpenStream(CDVDStreamInfo hint)
   return true;
 }
 
-void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVideoCodec> codec)
+void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint,
+                                  std::unique_ptr<CDVDVideoCodec> codec,
+                                  uint64_t pvrSwitch,
+                                  uint64_t epoch)
 {
   CLog::Log(LOGDEBUG, "CVideoPlayerVideo::OpenStream - open stream with codec id: {:d} fps:{:d}/{:d} options:{:02x}",
     hint.codec, hint.fpsrate, hint.fpsscale, hint.codecOptions);
@@ -282,13 +402,29 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
   else
     m_fForcedAspectRatio = 0.0f;
 
-  if (m_pVideoCodec && m_pVideoCodec->Reconfigure(hint))
+  std::unique_ptr<CDVDVideoCodec> previous;
   {
-    // reuse old decoder
-    codec = std::move(m_pVideoCodec);
+    std::scoped_lock lock(m_codecMutex);
+    previous = std::move(m_pVideoCodec);
   }
 
-  m_pVideoCodec.reset();
+#ifdef HAS_LIBAMCODEC
+  if (pvrSwitch)
+  {
+    auto* aml = dynamic_cast<CDVDVideoCodecAmlogic*>(codec.get());
+    if (aml && aml->CanKeepPvrFrame())
+      aml->SetPvrSwitch(pvrSwitch);
+    else
+      CAMLCodec::CancelPvrSwitch(pvrSwitch, "replacement codec is incompatible");
+  }
+  else
+    CAMLCodec::CancelPvrSwitch(epoch, "video stream changed");
+#else
+  (void)epoch;
+#endif
+  if (!pvrSwitch && previous && previous->Reconfigure(hint))
+    codec = std::move(previous);
+  previous.reset();
 
   if (!codec)
   {
@@ -311,7 +447,11 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
     m_fFrameRate /= 2.0;
     m_processInfo.SetVideoFps(static_cast<float>(m_fFrameRate));
   }
-  m_pVideoCodec = std::move(codec);
+  {
+    std::scoped_lock lock(m_codecMutex);
+    m_pVideoCodec = std::move(codec);
+  }
+  m_decoderPvrSwitch = pvrSwitch;
   m_hints = hint;
   m_telecineProbe = 0;
   m_telecine = false;
@@ -337,6 +477,8 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
 
 void CVideoPlayerVideo::CloseStream(bool bWaitForBuffers)
 {
+  CancelPvrSwitch("video stream closed", true);
+  m_pvrSwitchWatchdog.Stop(true);
   m_renderManager.SetDeinterlaceDelay(0);
 
   // wait until buffers are empty
@@ -357,7 +499,14 @@ void CVideoPlayerVideo::CloseStream(bool bWaitForBuffers)
   m_messageQueue.End();
 
   CLog::Log(LOGDEBUG, "deleting video codec");
-  m_pVideoCodec.reset();
+  std::unique_ptr<CDVDVideoCodec> codec;
+  {
+    std::scoped_lock lock(m_codecMutex);
+    codec = std::move(m_pVideoCodec);
+  }
+  codec.reset();
+  m_flushedPvrSwitch = 0;
+  m_decoderPvrSwitch = 0;
 
   if (m_picture.videoBuffer)
   {
@@ -442,6 +591,10 @@ void CVideoPlayerVideo::Process()
 
   while (!m_bStop)
   {
+#ifdef HAS_LIBAMCODEC
+    if (m_decoderPvrSwitch)
+      CAMLCodec::CheckPvrSwitch(m_decoderPvrSwitch);
+#endif
     auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::duration<double, std::micro>(m_stalled ? frametime : frametime * 10));
     int iPriority = 0;
@@ -638,10 +791,36 @@ void CVideoPlayerVideo::Process()
     else if (pMsg->IsType(CDVDMsg::GENERAL_FLUSH)) // private message sent by (CVideoPlayerVideo::Flush())
     {
       m_swBlockResetPending = true;
-      bool sync = std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value;
+      const auto msg = std::static_pointer_cast<CDVDMsgVideoFlush>(pMsg);
+      const bool sync = msg->m_value;
+      const uint64_t pvrSwitch = msg->m_pvrSwitch;
+      if (msg->m_epoch != m_latestPvrSwitch.load())
+        continue;
+      m_flushedPvrSwitch = pvrSwitch;
       m_renderManager.PauseAsyncVideoLayerPoll();
-      if(m_pVideoCodec)
+#ifdef HAS_LIBAMCODEC
+      if (pvrSwitch)
+      {
+        auto* aml = dynamic_cast<CDVDVideoCodecAmlogic*>(m_pVideoCodec.get());
+        if (!aml || !m_renderManager.FlushForPvrSwitch())
+        {
+          CAMLCodec::CancelPvrSwitch(pvrSwitch, "renderer could not fence the outgoing stream");
+          m_renderManager.Flush(false, false);
+        }
+        if (aml)
+          aml->ResetForPvrSwitch(pvrSwitch);
+        else if (m_pVideoCodec)
+          m_pVideoCodec->Reset();
+      }
+      else if (m_pVideoCodec)
+      {
+        CAMLCodec::CancelPvrSwitch(msg->m_epoch, "video flushed");
         m_pVideoCodec->Reset();
+      }
+#else
+      if (m_pVideoCodec)
+        m_pVideoCodec->Reset();
+#endif
 
       if (m_picture.videoBuffer)
       {
@@ -682,13 +861,16 @@ void CVideoPlayerVideo::Process()
     else if (pMsg->IsType(CDVDMsg::GENERAL_STREAMCHANGE))
     {
       auto msg = std::static_pointer_cast<CDVDMsgVideoCodecChange>(pMsg);
+      if (msg->m_epoch != m_latestPvrSwitch.load())
+        continue;
+      const bool alreadyFlushed = msg->m_pvrSwitch && msg->m_pvrSwitch == m_flushedPvrSwitch;
 
       m_isEOS = false;
       if (m_telecineProbe > 0 && m_processInfo.IsVideoHwDecoder())
         ResolveTelecineProbe(frametime, true);
-      if (m_pVideoCodec)
+      if (!alreadyFlushed && m_pVideoCodec)
         m_pVideoCodec->SetEof();
-      while (!m_bStop && m_pVideoCodec)
+      while (!alreadyFlushed && !m_bStop && m_pVideoCodec)
       {
         m_pVideoCodec->SetCodecControl(DVD_CODEC_CTRL_DRAIN);
         bool cont = ProcessDecoderOutput(frametime, pts, false);
@@ -697,7 +879,9 @@ void CVideoPlayerVideo::Process()
           break;
       }
 
-      OpenStream(msg->m_hints, std::move(msg->m_codec));
+      if (msg->m_epoch != m_latestPvrSwitch.load())
+        continue;
+      OpenStream(msg->m_hints, std::move(msg->m_codec), msg->m_pvrSwitch, msg->m_epoch);
       msg->m_codec = nullptr;
       if (m_picture.videoBuffer)
       {
@@ -932,6 +1116,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime,
   // if decoder was flushed, we need to seek back again to resume rendering
   if (decoderState == CDVDVideoCodec::VC_FLUSHED)
   {
+    CancelDecoderPvrSwitch("decoder flushed");
     logComponentM(LOGDEBUG, LOGVIDEO, "CVideoPlayerVideo - video decoder was flushed");
 
     while (!m_packets.empty())
@@ -951,6 +1136,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime,
 
   if (decoderState == CDVDVideoCodec::VC_REOPEN)
   {
+    CancelDecoderPvrSwitch("decoder reopened");
     while (!m_packets.empty())
     {
       auto msg = std::static_pointer_cast<CDVDMsgDemuxerPacket>(m_packets.front().message);
@@ -967,6 +1153,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime,
 
   if (decoderState == CDVDVideoCodec::VC_SOFTWARE_FALLBACK)
   {
+    CancelDecoderPvrSwitch("software decoder fallback");
     if (!allowSoftwareFallback)
       return false;
 
@@ -978,9 +1165,18 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime,
     m_renderManager.DiscardBuffer();
     m_renderManager.SetDeinterlaceDelay(0);
     m_picture.Reset();
-    m_pVideoCodec.reset();
+    std::unique_ptr<CDVDVideoCodec> previous;
+    {
+      std::scoped_lock lock(m_codecMutex);
+      previous = std::move(m_pVideoCodec);
+    }
+    previous.reset();
     m_processInfo.GetVideoBufferManager().ReleasePools();
-    m_pVideoCodec = CDVDFactoryCodec::CreateVideoCodec(hints, m_processInfo);
+    auto codec = CDVDFactoryCodec::CreateVideoCodec(hints, m_processInfo);
+    {
+      std::scoped_lock lock(m_codecMutex);
+      m_pVideoCodec = std::move(codec);
+    }
     if (!m_pVideoCodec)
     {
       CLog::Log(LOGERROR, "CVideoPlayerVideo: could not open software fallback");
@@ -1019,8 +1215,11 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime,
   }
 
   // if decoder had an error, tell it to reset to avoid more problems
-  if (decoderState == CDVDVideoCodec::VC_ERROR)
+  if (decoderState == CDVDVideoCodec::VC_FATAL || decoderState == CDVDVideoCodec::VC_ERROR)
   {
+    CancelDecoderPvrSwitch("decoder error");
+    if (decoderState == CDVDVideoCodec::VC_FATAL)
+      m_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_ABORT));
     logComponentM(LOGDEBUG, LOGVIDEO, "CVideoPlayerVideo - video decoder returned error");
     m_isEOS = true;
     return false;
@@ -1028,6 +1227,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime,
 
   if (decoderState == CDVDVideoCodec::VC_EOF)
   {
+    CancelDecoderPvrSwitch("decoder reached EOF before presentation");
     m_isEOS = true;
     if (m_syncState == IDVDStreamPlayer::SYNC_STARTING)
     {
@@ -1144,6 +1344,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime,
     }
     else if (m_outputSate == OUTPUT_ABORT)
     {
+      CancelDecoderPvrSwitch("picture output aborted");
       m_isEOS = true;
       return false;
     }
@@ -1208,6 +1409,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime,
 
 void CVideoPlayerVideo::OnExit()
 {
+  CancelPvrSwitch("video thread exited", true);
   CLog::Log(LOGDEBUG, "thread end: video_thread");
 }
 
@@ -1221,12 +1423,21 @@ void CVideoPlayerVideo::SetSpeed(int speed)
 
 void CVideoPlayerVideo::Flush(bool sync)
 {
+  Flush(sync, 0);
+}
+
+void CVideoPlayerVideo::Flush(bool sync, uint64_t pvrSwitch)
+{
   /* flush using message as this get's called from VideoPlayer thread */
   /* and any demux packet that has been taken out of queue need to */
   /* be disposed of before we flush */
-  if (m_pVideoCodec)
-    m_pVideoCodec->Abort();
-  SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_FLUSH, sync), 1);
+  const uint64_t epoch = pvrSwitch ? pvrSwitch : m_latestPvrSwitch.load();
+  {
+    std::scoped_lock lock(m_codecMutex);
+    if (m_pVideoCodec)
+      m_pVideoCodec->Abort();
+  }
+  SendMessage(std::make_shared<CDVDMsgVideoFlush>(sync, pvrSwitch, epoch), 1);
   m_bAbortOutput = true;
 }
 

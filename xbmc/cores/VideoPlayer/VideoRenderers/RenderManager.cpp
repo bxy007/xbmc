@@ -1106,6 +1106,48 @@ void CRenderManager::UnInit()
   m_initEvent.Set();
 }
 
+bool CRenderManager::FlushForPvrSwitch()
+{
+  ShowVideo(false);
+  if (!ParkVideoWorker(800ms))
+  {
+    ResumeVideoWorker();
+    return false;
+  }
+
+  bool flushed = false;
+  {
+    std::unique_lock submission(m_syncPresentLock);
+    std::unique_lock state(m_statelock);
+    std::unique_lock present(m_presentlock);
+    std::unique_lock data(m_datalock);
+    // AML flush only releases buffer references. Leave the GUI-thread flush path
+    // in place for renderers with graphics resources.
+    if (m_pRenderer && m_pRenderer->SupportsAsyncVideoLayerRender() && !m_overlays.HasPip() &&
+        (!m_asyncVideoWorkerActive || m_asyncWorkerParked))
+    {
+      m_pRenderer->Flush(false);
+      ResetAsyncPresentMirror();
+      m_queued.clear();
+      m_discard.clear();
+      m_free.clear();
+      m_presentstarted = false;
+      m_presentsource = 0;
+      m_presentsourcePast = -1;
+      m_displayedPts = DVD_NOPTS_VALUE;
+      m_presentstep = PRESENT_IDLE;
+      m_syncSecondFieldPending = false;
+      ++m_pvrPresentEpoch;
+      for (int i = 0; i < m_QueueSize; ++i)
+        m_free.push_back(i);
+      NotifyPresentWaiters();
+      flushed = true;
+    }
+  }
+  ResumeVideoWorker();
+  return flushed;
+}
+
 bool CRenderManager::Flush(bool wait, bool saveBuffers)
 {
   if (!m_pRenderer)
@@ -1577,18 +1619,22 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
   auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
   CSingleExit exitLock(gfx);
 
+  std::unique_lock submission(m_syncPresentLock);
   bool async;
+  uint64_t presentEpoch;
   SPresent present{};
   {
     std::unique_lock lock(m_statelock);
     std::unique_lock presentLock(m_presentlock);
     async = m_asyncVideoWorkerActive.load(std::memory_order_relaxed);
+    presentEpoch = m_pvrPresentEpoch;
 
     if (m_renderState != STATE_CONFIGURED ||
         (!m_presentstarted && (!async || !m_overlays.HasPip())))
     {
       presentLock.unlock();
       lock.unlock();
+      submission.unlock();
       if (gui)
       {
         const bool hasMenu = m_overlays.HasMenu();
@@ -1615,6 +1661,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     else
       PresentSingle(clear, flags, alpha);
   }
+  submission.unlock();
 
   if (gui)
   {
@@ -1895,6 +1942,8 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
   if (!async)
   {
     std::unique_lock<CCriticalSection> lock(m_presentlock);
+    if (presentEpoch != m_pvrPresentEpoch)
+      return;
 
     if (m_presentstep == PRESENT_FRAME)
     {

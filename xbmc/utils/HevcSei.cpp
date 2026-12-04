@@ -296,14 +296,15 @@ std::vector<CHevcSei> CHevcSei::ParseSeiRbspInternal(
 void CHevcSei::ParseSeiRbspInternalInto(
   const uint8_t* buf,
   const size_t len,
-  std::vector<CHevcSei>& messages)
+  std::vector<CHevcSei>& messages,
+  size_t nalHeaderSize)
 {
   messages.clear();
 
-  if (len < 4)
+  if (len < nalHeaderSize + 2)
     return;
 
-  const uint8_t* next = buf + 2; // NAL header
+  const uint8_t* next = buf + nalHeaderSize;
   const uint8_t* const end = buf + len;
   while (next < end && !IsRbspTrailingBits(next, end))
   {
@@ -328,10 +329,14 @@ std::vector<CHevcSei> CHevcSei::ParseSeiRbspUnclearedEmulation(
   return ParseSeiRbsp(buf.data(), buf.size());
 }
 
-CHevcSei::Metadata CHevcSei::ExtractMetadata(const uint8_t* inData, const size_t inDataLen)
+CHevcSei::Metadata CHevcSei::ExtractMetadata(const uint8_t* inData,
+                                             const size_t inDataLen,
+                                             size_t nalHeaderSize)
 {
   std::vector<uint8_t> buf;
-  const auto messages = ParseSeiRbspUnclearedEmulation(inData, inDataLen, buf);
+  std::vector<CHevcSei> messages;
+  HevcClearStartCodeEmulationPrevention3Byte(inData, inDataLen, buf);
+  ParseSeiRbspInternalInto(buf.data(), buf.size(), messages, nalHeaderSize);
   return ::ExtractMetadata(messages, buf);
 }
 
