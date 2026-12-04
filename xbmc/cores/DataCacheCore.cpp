@@ -24,6 +24,7 @@
 
 namespace
 {
+constexpr std::chrono::seconds AV_CHANGE_EXTENDED_DELAY{2};
 constexpr uint64_t SPEED_TEMPO_SEQ_ODD_BIT{1ULL};
 constexpr unsigned int SPEED_TEMPO_READ_YIELD_FREQUENCY{64};
 
@@ -104,7 +105,8 @@ CDataCacheCore::CDataCacheCore() :
   m_playerAudioInfo {},
   m_contentInfo {},
   m_renderInfo {},
-  m_stateInfo {}
+  m_stateInfo {},
+  m_avChangeTimer([this] { OnAVChangeTimeout(); })
 {
 }
 
@@ -117,6 +119,8 @@ CDataCacheCore& CDataCacheCore::GetInstance()
 
 void CDataCacheCore::Reset()
 {
+  ResetAVChange();
+
   {
     std::unique_lock lock(m_stateSection);
     m_stateInfo.m_stateSeeking.store(false, std::memory_order_relaxed);
@@ -212,34 +216,58 @@ void CDataCacheCore::SignalSubtitleInfoChange()
   m_hasAVInfoChanges = true;
 }
 
-void CDataCacheCore::SetAVChange(bool value)
+void CDataCacheCore::StartAVChange(std::chrono::seconds timeout, std::string source)
 {
-  m_AVChange = value;
+  std::lock_guard lock(m_avChangeTimerMutex);
+  if (m_avChange)
+    return;
+
+  // Join any previous timer before replacing the callback data.
+  m_avChangeTimer.Stop(true);
+  m_avChangeSource = std::move(source);
+  m_avChangeTimeout = timeout;
+  const bool showLogos = timeout > std::chrono::seconds::zero();
+  m_avChangeExtended = true;
+  m_avChange = showLogos;
+  CLog::Log(LOGDEBUG, "VideoPlayer::SetAVChange {} [{}]", showLogos, m_avChangeSource);
+
+  if (!m_avChangeTimer.Start(showLogos ? timeout : AV_CHANGE_EXTENDED_DELAY))
+  {
+    m_avChange = false;
+    m_avChangeExtended = false;
+  }
+}
+
+void CDataCacheCore::ResetAVChange()
+{
+  std::lock_guard lock(m_avChangeTimerMutex);
+  m_avChangeTimer.Stop(true);
+  m_avChange = false;
+  m_avChangeExtended = false;
+}
+
+void CDataCacheCore::OnAVChangeTimeout()
+{
+  if (m_avChange.exchange(false))
+  {
+    CLog::Log(LOGDEBUG, "VideoPlayer::SetAVChange false [{}] after [{}] seconds", m_avChangeSource,
+              m_avChangeTimeout.count());
+    m_avChangeTimer.RestartAsync(AV_CHANGE_EXTENDED_DELAY);
+  }
+  else
+  {
+    m_avChangeExtended = false;
+  }
 }
 
 bool CDataCacheCore::GetAVChange()
 {
-  return m_AVChange;
-}
-
-void CDataCacheCore::SetAVChangeExtended(bool value)
-{
-  m_AVChangeExtended = value;
+  return m_avChange;
 }
 
 bool CDataCacheCore::GetAVChangeExtended()
 {
-  return m_AVChangeExtended;
-}
-
-uint64_t CDataCacheCore::NextAVChangeGeneration()
-{
-  return m_avChangeGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
-}
-
-bool CDataCacheCore::IsAVChangeGeneration(uint64_t generation) const
-{
-  return m_avChangeGeneration.load(std::memory_order_acquire) == generation;
+  return m_avChangeExtended;
 }
 
 void CDataCacheCore::SetVideoDecoderName(std::string name, bool isHw)

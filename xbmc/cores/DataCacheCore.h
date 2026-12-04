@@ -12,6 +12,7 @@
 #include "EdlEdit.h"
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
 #include "threads/CriticalSection.h"
+#include "threads/Timer.h"
 #include "utils/AgedMap.h"
 #include "utils/BitstreamConverter.h"
 
@@ -35,12 +36,10 @@ public:
   void SignalAudioInfoChange();
   void SignalSubtitleInfoChange();
 
-  void SetAVChange(bool value);
+  void StartAVChange(std::chrono::seconds timeout, std::string source);
+  void ResetAVChange();
   bool GetAVChange();
-  void SetAVChangeExtended(bool value);
   bool GetAVChangeExtended();
-  uint64_t NextAVChangeGeneration();
-  bool IsAVChangeGeneration(uint64_t generation) const;
 
   // player video info
   void SetVideoDecoderName(std::string name, bool isHw);
@@ -295,9 +294,6 @@ public:
 protected:
   const DOVIFrameMetadata* GetCachedDoViFrameLocked();
 
-  std::atomic_bool m_AVChange = false;
-  std::atomic_bool m_AVChangeExtended = false;
-  std::atomic<uint64_t> m_avChangeGeneration{0};
   std::atomic_bool m_hasAVInfoChanges = false;
 
   CCriticalSection m_videoPlayerSection;
@@ -511,4 +507,15 @@ protected:
     int64_t m_timeMax;
     int64_t m_timeMin;
   } m_timeInfo = {};
+
+private:
+  void OnAVChangeTimeout();
+
+  // Serialize starts and resets. The timer callback runs without this lock so it can be joined.
+  std::mutex m_avChangeTimerMutex;
+  std::atomic_bool m_avChange{false};
+  std::atomic_bool m_avChangeExtended{false};
+  std::string m_avChangeSource;
+  std::chrono::seconds m_avChangeTimeout{0};
+  CTimer m_avChangeTimer;
 };

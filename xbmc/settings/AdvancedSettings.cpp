@@ -462,7 +462,7 @@ void CAdvancedSettings::Initialize()
   m_guiOsdTrace = 0;
   m_guiMipMapping = false;
   m_guiMipMappingSharpen = 0.5f;
-  m_guiAVChangeFlagTimeout = 15;
+  m_guiAVChangeFlagTimeout = 6;
   m_airTunesPort = 36666;
   m_airPlayPort = 36667;
 

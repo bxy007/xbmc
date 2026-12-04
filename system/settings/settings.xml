@@ -134,7 +134,7 @@
         <setting id="coreelec.codeclogotimeout" type="integer" label="60610" help="60611">
           <requirement>HAVE_AMCODEC</requirement>
           <level>2</level>
-          <default>15</default>
+          <default>6</default>
           <constraints>
             <minimum>0</minimum>
             <step>1</step>

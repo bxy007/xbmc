@@ -756,14 +756,6 @@ void CVideoPlayer::SetAVChange(std::string from) const
   }
 #endif
 
-  if (CServiceBroker::GetDataCacheCore().GetAVChange())
-    return; // already set, do not allow set again until done.
-
-  const uint64_t generation = CServiceBroker::GetDataCacheCore().NextAVChangeGeneration();
-  CServiceBroker::GetDataCacheCore().SetAVChange(true);
-  CServiceBroker::GetDataCacheCore().SetAVChangeExtended(true);
-  CLog::Log(LOGDEBUG, "VideoPlayer::SetAVChange true [{}]", from);
-
   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
   const int codecLogoTimeout = settings->GetSetting(CSettings::SETTING_COREELEC_CODECLOGO_TIMEOUT)
                                    ? settings->GetInt(CSettings::SETTING_COREELEC_CODECLOGO_TIMEOUT)
@@ -774,18 +766,7 @@ void CVideoPlayer::SetAVChange(std::string from) const
                                        ->GetAdvancedSettings()
                                        ->m_guiAVChangeFlagTimeout};
 
-  // Schedule set to false after the configured timeout in advanced settings - user can dial-in as preferred.
-  CServiceBroker::GetJobManager()->Submit([from = std::move(from), timeout, generation]() {
-    std::this_thread::sleep_for(std::chrono::seconds(timeout));
-    if (!CServiceBroker::GetDataCacheCore().IsAVChangeGeneration(generation))
-      return;
-    CServiceBroker::GetDataCacheCore().SetAVChange(false);
-    CLog::Log(LOGDEBUG, "VideoPlayer::SetAVChange false [{}] after [{}] seconds", from, timeout);
-    std::this_thread::sleep_for(2s);
-    if (!CServiceBroker::GetDataCacheCore().IsAVChangeGeneration(generation))
-      return;
-    CServiceBroker::GetDataCacheCore().SetAVChangeExtended(false);
-  });
+  CServiceBroker::GetDataCacheCore().StartAVChange(std::chrono::seconds(timeout), std::move(from));
 }
 
 void CVideoPlayer::CreatePlayers()
@@ -945,8 +926,7 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
                                       ->m_videoAsyncVideoLayerRender,
                                   std::memory_order_relaxed);
 
-  CServiceBroker::GetDataCacheCore().SetAVChange(false);
-  CServiceBroker::GetDataCacheCore().SetAVChangeExtended(false);
+  CServiceBroker::GetDataCacheCore().ResetAVChange();
 
   if (IsRunning())
   {
@@ -4765,6 +4745,7 @@ void CVideoPlayer::OnExit()
 
   m_messenger.End();
 
+  CServiceBroker::GetDataCacheCore().ResetAVChange();
   CFFmpegLog::ClearLogLevel();
   m_bStop = true;
 
@@ -7851,9 +7832,7 @@ void CVideoPlayer::UpdatePlayState(double timeout)
       m_bdFeatureActiveSince = 0.0;
       if (m_bdFeatureTagsFired)
       {
-        CServiceBroker::GetDataCacheCore().NextAVChangeGeneration();
-        CServiceBroker::GetDataCacheCore().SetAVChange(false);
-        CServiceBroker::GetDataCacheCore().SetAVChangeExtended(false);
+        CServiceBroker::GetDataCacheCore().ResetAVChange();
         logM(LOGDEBUG, "VideoPlayer::SetAVChange cancelled - bluray left the feature playlist");
       }
       m_bdFeatureTagsFired = false;
