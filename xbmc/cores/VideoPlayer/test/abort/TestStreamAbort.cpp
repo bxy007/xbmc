@@ -34,6 +34,7 @@
 #include "ServiceBroker.h"
 #include "Util.h"
 #include "cores/VideoPlayer/DVDDemuxers/DVDFactoryDemuxer.h"
+#include "cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.h"
 #include "cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.h"
 #include "cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.h"
 #include "cores/VideoPlayer/IVideoPlayer.h"
@@ -56,6 +57,18 @@
 #include "utils/log.h"
 
 #include <cstdio>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <netinet/in.h>
+#include <string_view>
+#include <sys/socket.h>
+#include <unistd.h>
+
+extern "C"
+{
+#include <libavutil/dict.h>
+}
 #endif
 
 using namespace std::chrono_literals;
@@ -322,6 +335,267 @@ public:
 };
 
 #ifdef KODI_STREAM_ABORT_STANDALONE
+class HttpServer
+{
+public:
+  struct Response
+  {
+    std::string body;
+    bool failFirstRequest{false};
+    Gate* gate{nullptr};
+  };
+  using Routes = std::map<std::string, Response>;
+
+  struct Request
+  {
+    std::string path;
+    std::string headers;
+  };
+
+  explicit HttpServer(Routes routes) : m_routes(std::move(routes))
+  {
+    m_socket = socket(AF_INET, SOCK_STREAM, 0);
+    if (m_socket < 0)
+      throw std::runtime_error("Failed to create loopback HTTP socket");
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t addressSize = sizeof(address);
+    if (bind(m_socket, reinterpret_cast<sockaddr*>(&address), addressSize) < 0 ||
+        getsockname(m_socket, reinterpret_cast<sockaddr*>(&address), &addressSize) < 0 ||
+        listen(m_socket, 8) < 0)
+    {
+      close(m_socket);
+      throw std::runtime_error("Failed to listen on loopback HTTP socket");
+    }
+    m_baseUrl = "http://127.0.0.1:" + std::to_string(ntohs(address.sin_port));
+    m_server = std::thread([this] { Serve(); });
+  }
+
+  ~HttpServer()
+  {
+    shutdown(m_socket, SHUT_RDWR);
+    m_server.join();
+    close(m_socket);
+  }
+
+  std::string Url(std::string_view path) const { return m_baseUrl + std::string(path); }
+
+  std::vector<Request> Requests() const
+  {
+    std::lock_guard lock(m_mutex);
+    return m_requests;
+  }
+
+  size_t Count(std::string_view path) const
+  {
+    std::lock_guard lock(m_mutex);
+    return std::count_if(m_requests.begin(), m_requests.end(),
+                         [path](const Request& request) { return request.path == path; });
+  }
+
+private:
+  static bool SendAll(int client, std::string_view data)
+  {
+    while (!data.empty())
+    {
+      const auto sent = send(client, data.data(), data.size(), MSG_NOSIGNAL);
+      if (sent <= 0)
+        return false;
+      data.remove_prefix(sent);
+    }
+    return true;
+  }
+
+  void Serve()
+  {
+    for (int client; (client = accept(m_socket, nullptr, nullptr)) >= 0; close(client))
+    {
+      const timeval timeout{5, 0};
+      setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+      setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+      Respond(client);
+    }
+  }
+
+  void Respond(int client)
+  {
+    std::string request;
+    char buffer[2048];
+    while (request.size() < 8192 && request.find("\r\n\r\n") == std::string::npos)
+    {
+      const auto received = recv(client, buffer, sizeof(buffer), 0);
+      if (received <= 0)
+        return;
+      request.append(buffer, received);
+    }
+    const auto pathStart = request.find(' ');
+    const auto pathEnd = request.find(' ', pathStart + 1);
+    if (pathStart == std::string::npos || pathEnd == std::string::npos)
+      return;
+
+    const auto path = request.substr(pathStart + 1, pathEnd - pathStart - 1);
+    const bool first = Count(path) == 0;
+    {
+      std::lock_guard lock(m_mutex);
+      m_requests.push_back({path, std::move(request)});
+    }
+    const auto route = m_routes.find(path);
+    if (route == m_routes.end() || (first && route->second.failFirstRequest))
+    {
+      SendAll(client, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      return;
+    }
+
+    const auto& response = route->second;
+    if (response.gate && !response.gate->Enter())
+      return;
+    const std::string headers = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " +
+                                std::to_string(response.body.size()) + "\r\n\r\n";
+    if (SendAll(client, headers))
+      SendAll(client, response.body);
+  }
+
+  const Routes m_routes;
+  int m_socket;
+  std::string m_baseUrl;
+  mutable std::mutex m_mutex;
+  std::vector<Request> m_requests;
+  std::thread m_server;
+};
+
+constexpr std::array<std::string_view, 3> HLS_VARIANTS{"high", "low", "mid"};
+constexpr std::array<int, 3> HLS_BANDWIDTHS{1800000, 400000, 900000};
+constexpr std::array<std::string_view, 3> HLS_RESOLUTIONS{"320x180", "160x90", "240x136"};
+
+std::string MediaPlaylist(std::string_view segment)
+{
+  return "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-PLAYLIST-TYPE:VOD\n"
+         "#EXTINF:4.000,\n" +
+         std::string(segment) + "\n#EXT-X-ENDLIST\n";
+}
+
+std::string ReadHLSSegment(std::string_view fileName)
+{
+  const std::string path = std::string(KODI_HLS_TEST_FIXTURES) + '/' + std::string(fileName);
+  std::ifstream file(path, std::ios::binary);
+  EXPECT_TRUE(file) << path;
+  return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+
+HttpServer::Routes HLSRoutes(std::array<std::string_view, 3> resolutions = HLS_RESOLUTIONS,
+                            size_t variants = HLS_VARIANTS.size())
+{
+  HttpServer::Routes routes;
+  std::string master = "#EXTM3U\n";
+  static const auto audio = ReadHLSSegment("audio.ts");
+  static const std::array video{ReadHLSSegment("high.ts"), ReadHLSSegment("low.ts"),
+                               ReadHLSSegment("mid.ts")};
+  const auto addAudio = [&](const std::string& group, const std::string& name) {
+    const std::string prefix = "/audio-" + name;
+    master += "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"" + group + "\",NAME=\"" + name +
+              "\",URI=\"" + prefix + ".m3u8\"\n";
+    routes.emplace(prefix + ".m3u8", HttpServer::Response{MediaPlaylist(prefix + ".ts")});
+    routes.emplace(prefix + ".ts", HttpServer::Response{audio});
+  };
+
+  for (size_t i = 0; i < HLS_VARIANTS.size(); ++i)
+  {
+    const std::string variant(HLS_VARIANTS[i]);
+    const std::string prefix = "/video-" + variant;
+    addAudio(variant, variant);
+    if (i >= variants)
+      continue;
+    master += "#EXT-X-STREAM-INF:BANDWIDTH=" + std::to_string(HLS_BANDWIDTHS[i]);
+    if (!resolutions[i].empty())
+      master += ",RESOLUTION=" + std::string(resolutions[i]);
+    master += ",AUDIO=\"" + variant + "\"\n" + prefix + ".m3u8\n";
+    routes.emplace(prefix + ".m3u8", HttpServer::Response{MediaPlaylist(prefix + ".ts")});
+    routes.emplace(prefix + ".ts", HttpServer::Response{video[i]});
+  }
+  addAudio("high", "high-alt");
+  routes.emplace("/master.m3u8", HttpServer::Response{std::move(master)});
+  return routes;
+}
+
+CFileItem HttpInputItem(const std::string& url)
+{
+  auto item = Input::Item(url + "|X-Request-ID=r10-open&Cookie=session%3Dr10&User-Agent=R10-test");
+  item.SetProperty("mkv_edition", 2);
+  return item;
+}
+
+void ExpectHttpOptions(const HttpServer& server, std::string_view path)
+{
+  for (const auto& request : server.Requests())
+  {
+    if (request.path != path)
+      continue;
+    EXPECT_NE(request.headers.find("\r\nX-Request-ID: r10-open\r\n"), std::string::npos);
+    EXPECT_NE(request.headers.find("\r\nCookie: session=r10\r\n"), std::string::npos);
+    EXPECT_NE(request.headers.find("\r\nUser-Agent: R10-test\r\n"), std::string::npos);
+  }
+}
+
+void ExpectHLSSegmentRequests(const HttpServer& server, size_t selected)
+{
+  EXPECT_EQ(server.Count("/master.m3u8"), 1U);
+  for (size_t i = 0; i < HLS_VARIANTS.size(); ++i)
+  {
+    const std::string variant(HLS_VARIANTS[i]);
+    for (const auto* prefix : {"/video-", "/audio-"})
+    {
+      for (const auto* extension : {".m3u8", ".ts"})
+      {
+        const std::string path = prefix + variant + extension;
+        if (i == selected)
+          EXPECT_GT(server.Count(path), 0U) << path;
+        else
+          EXPECT_EQ(server.Count(path), 0U) << path;
+      }
+    }
+  }
+  EXPECT_EQ(server.Count("/audio-high-alt.m3u8") > 0, selected == 0);
+  EXPECT_EQ(server.Count("/audio-high-alt.ts") > 0, selected == 0);
+}
+
+void ExpectProgramBandwidth(const AVProgram& program, int bandwidth)
+{
+  const auto* tag = av_dict_get(program.metadata, "variant_bitrate", nullptr, 0);
+  ASSERT_NE(tag, nullptr);
+  EXPECT_EQ(tag->value, std::to_string(bandwidth));
+}
+
+void ExpectAudioVideoPackets(CDVDDemuxFFmpeg& demuxer)
+{
+  bool audio = false;
+  bool video = false;
+  for (int i = 0; i < 128 && !(audio && video); ++i)
+  {
+    const std::unique_ptr<DemuxPacket, decltype(&CDVDDemuxUtils::FreeDemuxPacket)> packet(
+        demuxer.Read(), CDVDDemuxUtils::FreeDemuxPacket);
+    if (!packet)
+      break;
+    if (packet->iSize <= 0)
+      continue;
+    const auto* stream = demuxer.GetStream(packet->iStreamId);
+    ASSERT_NE(stream, nullptr);
+    audio |= stream->type == STREAM_AUDIO;
+    video |= stream->type == STREAM_VIDEO;
+  }
+  EXPECT_TRUE(audio);
+  EXPECT_TRUE(video);
+}
+
+struct FFmpegOpenCall
+{
+  std::string url;
+  std::map<std::string, std::string> options;
+  AVIOInterruptCB interrupt{};
+  int result{0};
+};
+
 struct FFmpegCalls
 {
   FFmpegCalls() { current = this; }
@@ -330,11 +604,15 @@ struct FFmpegCalls
   static thread_local FFmpegCalls* current;
   int probeResult{0};
   int streamInfoResult{-1};
-  int openCount{0};
+  std::string topLevelUrl;
+  std::vector<FFmpegOpenCall> opens;
   int contextFrees{0};
   int bufferFrees{0};
   bool expireAfterOpen{false};
+  bool clearOptionsOnFailure{false};
+  bool exitOnOpenFailure{false};
   std::chrono::seconds clockAdvance{};
+  CDVDInputStream* abortAfterOpen{nullptr};
   CDVDInputStream* abortAfterStreamInfo{nullptr};
   const L16Input* trackCustomIO{nullptr};
 };
@@ -409,12 +687,32 @@ extern "C" int __wrap_avformat_open_input(AVFormatContext** context,
                                           const AVInputFormat* format,
                                           AVDictionary** options)
 {
+  auto* calls = FFmpegCalls::current;
+  if (!calls || (!calls->topLevelUrl.empty() && (!url || calls->topLevelUrl != url)))
+    return __real_avformat_open_input(context, url, format, options);
+
+  FFmpegOpenCall open;
+  if (url)
+    open.url = url;
+  if (*context)
+    open.interrupt = (*context)->interrupt_callback;
+  if (options)
+    for (const AVDictionaryEntry* entry = nullptr; (entry = av_dict_iterate(*options, entry));)
+      open.options.emplace(entry->key, entry->value);
+
   const int result = __real_avformat_open_input(context, url, format, options);
-  if (auto* calls = FFmpegCalls::current)
+  open.result = result;
+  calls->opens.emplace_back(std::move(open));
+  if (calls->expireAfterOpen)
+    calls->clockAdvance = 31s;
+  if (calls->abortAfterOpen)
+    calls->abortAfterOpen->Abort();
+  if (result < 0)
   {
-    ++calls->openCount;
-    if (calls->expireAfterOpen)
-      calls->clockAdvance = 31s;
+    if (calls->clearOptionsOnFailure)
+      av_dict_free(options);
+    if (calls->exitOnOpenFailure)
+      return AVERROR_EXIT;
   }
   return result;
 }
@@ -818,7 +1116,7 @@ TEST(TestStreamAbort, FFmpegDisposesCustomIoAttachedBeforeOpen)
   EXPECT_EQ(demuxer.m_pFormatContext, nullptr);
   EXPECT_EQ(input.use_count(), 1);
 #ifdef KODI_STREAM_ABORT_STANDALONE
-  EXPECT_EQ(calls.openCount, 0);
+  EXPECT_TRUE(calls.opens.empty());
   EXPECT_EQ(calls.contextFrees, 1);
   EXPECT_EQ(calls.bufferFrees, 1);
 #endif
@@ -836,7 +1134,7 @@ TEST(TestStreamAbort, FFmpegCancelsBlockedProbe)
     const bool success = demuxer.Open(input);
 #ifdef KODI_STREAM_ABORT_STANDALONE
     EXPECT_EQ(calls.probeResult, AVERROR_EXIT);
-    EXPECT_EQ(calls.openCount, 0);
+    EXPECT_TRUE(calls.opens.empty());
 #endif
     return success;
   });
@@ -873,15 +1171,292 @@ TEST(TestStreamAbort, FFmpegTimeoutSkipsProtocolReopen)
   auto input = std::make_shared<CDVDInputStreamFFmpeg>(Input::Item(path));
   CDVDDemuxFFmpeg demuxer;
   FFmpegCalls calls;
+  calls.topLevelUrl = path;
   ASSERT_TRUE(demuxer.Open(input));
-  ASSERT_EQ(calls.openCount, 2);
+  ASSERT_EQ(calls.opens.size(), 1U);
+  EXPECT_EQ(calls.opens[0].options.at("load_all_variants"), "0");
+  EXPECT_EQ(calls.opens[0].options.at("max_bandwidth"), "0");
   demuxer.Dispose();
 
-  calls.openCount = 0;
+  calls.opens.clear();
   calls.expireAfterOpen = true;
   EXPECT_FALSE(demuxer.Open(input));
-  EXPECT_EQ(calls.openCount, 1);
+  ASSERT_EQ(calls.opens.size(), 1U);
+  EXPECT_EQ(calls.opens[0].result, 0);
   EXPECT_FALSE(input->Aborted());
+  EXPECT_EQ(demuxer.m_pFormatContext, nullptr);
+  EXPECT_EQ(input.use_count(), 1);
+}
+
+TEST(TestStreamAbort, FFmpegRebuildsInputOptionsForFallback)
+{
+  const auto wave = WaveBytes();
+  HttpServer server({{"/stream.wav", {std::string(wave.begin(), wave.end()), true}}});
+  const auto url = server.Url("/stream.wav");
+  auto input = std::make_shared<CDVDInputStreamFFmpeg>(HttpInputItem(url));
+  CDVDDemuxFFmpeg demuxer;
+  FFmpegCalls calls;
+  calls.topLevelUrl = url;
+  // Model an attempt that consumed the caller's options before failing.
+  calls.clearOptionsOnFailure = true;
+
+  ASSERT_TRUE(demuxer.Open(input));
+  ASSERT_EQ(calls.opens.size(), 2U);
+  EXPECT_EQ(calls.opens[0].result, AVERROR_HTTP_NOT_FOUND);
+  EXPECT_EQ(calls.opens[1].result, 0);
+
+  auto expected = calls.opens[0].options;
+  EXPECT_EQ(expected.at("load_all_variants"), "0");
+  EXPECT_EQ(expected.at("max_bandwidth"), "0");
+  EXPECT_EQ(expected.at("edition"), "2");
+  EXPECT_EQ(expected.at("user_agent"), "R10-test");
+  expected.erase("max_bandwidth");
+  expected["load_all_variants"] = "1";
+  EXPECT_EQ(calls.opens[1].options, expected);
+  ASSERT_NE(calls.opens[0].interrupt.callback, nullptr);
+  EXPECT_EQ(calls.opens[1].interrupt.callback, calls.opens[0].interrupt.callback);
+  EXPECT_EQ(calls.opens[1].interrupt.opaque, &demuxer);
+  EXPECT_EQ(server.Count("/stream.wav"), 2U);
+  ExpectHttpOptions(server, "/stream.wav");
+}
+
+TEST(TestStreamAbort, FFmpegFailedOpenSkipsFallbackOnTimeoutAbortOrExit)
+{
+  enum class Stop { Timeout, Abort, Exit };
+  for (const auto stop : {Stop::Timeout, Stop::Abort, Stop::Exit})
+  {
+    SCOPED_TRACE(static_cast<int>(stop));
+    HttpServer server({});
+    const auto url = server.Url("/missing.wav");
+    auto input = std::make_shared<CDVDInputStreamFFmpeg>(HttpInputItem(url));
+    CDVDDemuxFFmpeg demuxer;
+    FFmpegCalls calls;
+    calls.topLevelUrl = url;
+    calls.expireAfterOpen = stop == Stop::Timeout;
+    calls.abortAfterOpen = stop == Stop::Abort ? input.get() : nullptr;
+    calls.exitOnOpenFailure = stop == Stop::Exit;
+
+    EXPECT_FALSE(demuxer.Open(input));
+    ASSERT_EQ(calls.opens.size(), 1U);
+    EXPECT_EQ(calls.opens[0].options.at("load_all_variants"), "0");
+    EXPECT_EQ(calls.opens[0].result, AVERROR_HTTP_NOT_FOUND);
+    EXPECT_EQ(server.Count("/missing.wav"), 1U);
+    EXPECT_EQ(demuxer.m_pFormatContext, nullptr);
+    EXPECT_EQ(input.use_count(), 1);
+  }
+}
+
+TEST(TestStreamAbort, FFmpegMmsDoesNotRetryAfterMmst)
+{
+  auto input = std::make_shared<CDVDInputStreamFFmpeg>(Input::Item("mms://127.0.0.1:1/test"));
+  CDVDDemuxFFmpeg demuxer;
+  FFmpegCalls calls;
+
+  EXPECT_FALSE(demuxer.Open(input));
+  ASSERT_EQ(calls.opens.size(), 2U);
+  EXPECT_EQ(calls.opens[0].url, "mmsh://127.0.0.1:1/test");
+  EXPECT_EQ(calls.opens[1].url, "mmst://127.0.0.1:1/test");
+  EXPECT_EQ(calls.opens[1].options.at("load_all_variants"), "1");
+  EXPECT_EQ(demuxer.m_pFormatContext, nullptr);
+}
+
+TEST(TestStreamAbort, FFmpegHlsOpensOnlySelectedVariantAndItsAudio)
+{
+  HttpServer server(HLSRoutes());
+  const auto url = server.Url("/master.m3u8");
+  auto input = std::make_shared<CDVDInputStreamFFmpeg>(HttpInputItem(url));
+  CDVDDemuxFFmpeg demuxer;
+  FFmpegCalls calls;
+  calls.topLevelUrl = url;
+
+  ASSERT_TRUE(demuxer.Open(input));
+  ASSERT_EQ(calls.opens.size(), 1U);
+  EXPECT_EQ(calls.opens[0].options.at("load_all_variants"), "0");
+  EXPECT_EQ(calls.opens[0].options.at("max_bandwidth"), "0");
+  const auto* context = demuxer.m_pFormatContext;
+  ASSERT_EQ(context->nb_programs, 1U);
+  ExpectProgramBandwidth(*context->programs[0], HLS_BANDWIDTHS[0]);
+  EXPECT_EQ(context->programs[0]->nb_stream_indexes, 3U);
+  ExpectAudioVideoPackets(demuxer);
+  ExpectHLSSegmentRequests(server, 0);
+  ExpectHttpOptions(server, "/master.m3u8");
+}
+
+TEST(TestStreamAbort, FFmpegHlsExplicitProgramOpensAllVariantsOnce)
+{
+  HttpServer server(HLSRoutes());
+  const auto url = server.Url("/master.m3u8");
+  auto item = HttpInputItem(url);
+  item.SetProperty("program", 0);
+  auto input = std::make_shared<CDVDInputStreamFFmpeg>(item);
+  CDVDDemuxFFmpeg demuxer;
+  FFmpegCalls calls;
+  calls.topLevelUrl = url;
+
+  ASSERT_TRUE(demuxer.Open(input));
+  ASSERT_EQ(calls.opens.size(), 1U);
+  EXPECT_EQ(calls.opens[0].options.at("load_all_variants"), "1");
+  EXPECT_EQ(calls.opens[0].options.count("max_bandwidth"), 0U);
+  EXPECT_EQ(demuxer.m_pFormatContext->nb_programs, HLS_VARIANTS.size());
+  EXPECT_EQ(server.Count("/master.m3u8"), 1U);
+  for (const auto variant : HLS_VARIANTS)
+    EXPECT_GT(server.Count("/video-" + std::string(variant) + ".ts"), 0U);
+}
+
+TEST(TestStreamAbort, HlsBandwidthLimitAndResolutionSelectTheVariant)
+{
+  struct Selection
+  {
+    int64_t limit;
+    std::array<std::string_view, 3> resolutions;
+    size_t selected;
+    size_t variantCount{HLS_VARIANTS.size()};
+  };
+  const Selection cases[] = {{HLS_BANDWIDTHS[2], HLS_RESOLUTIONS, 2},
+                             {HLS_BANDWIDTHS[1] - 1, HLS_RESOLUTIONS, 1},
+                             {0, {"", "160x90", "240x136"}, 2},
+                             {0, {}, 0},
+                             {0, HLS_RESOLUTIONS, 0, 1}};
+  for (size_t i = 0; i < std::size(cases); ++i)
+  {
+    SCOPED_TRACE(i);
+    const auto& selection = cases[i];
+    HttpServer server(HLSRoutes(selection.resolutions, selection.variantCount));
+    const auto url = server.Url("/master.m3u8");
+    AVDictionary* options = nullptr;
+    av_dict_set_int(&options, "load_all_variants", 0, 0);
+    av_dict_set_int(&options, "max_bandwidth", selection.limit, 0);
+    AVFormatContext* context = nullptr;
+    const int result = avformat_open_input(&context, url.c_str(), nullptr, &options);
+    av_dict_free(&options);
+    const auto closeFormat = [](AVFormatContext* format) { avformat_close_input(&format); };
+    const std::unique_ptr<AVFormatContext, decltype(closeFormat)> format(context, closeFormat);
+
+    ASSERT_EQ(result, 0);
+    ASSERT_EQ(format->nb_programs, 1U);
+    ExpectProgramBandwidth(*format->programs[0], HLS_BANDWIDTHS[selection.selected]);
+    ExpectHLSSegmentRequests(server, selection.selected);
+  }
+}
+
+TEST(TestStreamAbort, FFmpegHlsOpensMediaPlaylistOnce)
+{
+  HttpServer server({{"/media.m3u8", {MediaPlaylist("/media.ts")}},
+                     {"/media.ts", {ReadHLSSegment("media.ts")}}});
+  const auto url = server.Url("/media.m3u8");
+  auto input = std::make_shared<CDVDInputStreamFFmpeg>(HttpInputItem(url));
+  CDVDDemuxFFmpeg demuxer;
+  FFmpegCalls calls;
+  calls.topLevelUrl = url;
+
+  ASSERT_TRUE(demuxer.Open(input));
+  ASSERT_EQ(calls.opens.size(), 1U);
+  EXPECT_EQ(demuxer.m_pFormatContext->nb_programs, 1U);
+  ExpectAudioVideoPackets(demuxer);
+  EXPECT_EQ(server.Count("/media.m3u8"), 1U);
+  EXPECT_GT(server.Count("/media.ts"), 0U);
+}
+
+TEST(TestStreamAbort, FFmpegHlsFallsBackFromBrokenVariantPlaylists)
+{
+  enum class Failure { NotFound, Empty, Partial };
+  for (const auto failure : {Failure::NotFound, Failure::Empty, Failure::Partial})
+  {
+    SCOPED_TRACE(static_cast<int>(failure));
+    auto routes = HLSRoutes();
+    if (failure == Failure::NotFound)
+      routes.erase("/video-high.m3u8");
+    else if (failure == Failure::Empty)
+      routes.at("/video-high.m3u8").body = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-ENDLIST\n";
+    else
+      // Parse one valid segment before the invalid byte range.
+      routes.at("/video-high.m3u8").body =
+          "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:1.0,\n/video-high.ts\n#EXT-X-BYTERANGE:-2\n";
+
+    HttpServer server(std::move(routes));
+    const auto url = server.Url("/master.m3u8");
+    auto input = std::make_shared<CDVDInputStreamFFmpeg>(HttpInputItem(url));
+    CDVDDemuxFFmpeg demuxer;
+    FFmpegCalls calls;
+    calls.topLevelUrl = url;
+
+    ASSERT_TRUE(demuxer.Open(input));
+    ASSERT_EQ(calls.opens.size(), 2U);
+    EXPECT_EQ(calls.opens[0].options.at("load_all_variants"), "0");
+    EXPECT_EQ(calls.opens[0].result,
+              failure == Failure::NotFound ? AVERROR_HTTP_NOT_FOUND : AVERROR_INVALIDDATA);
+    EXPECT_EQ(calls.opens[1].options.at("load_all_variants"), "1");
+    EXPECT_EQ(calls.opens[1].result, 0);
+
+    const auto* context = demuxer.m_pFormatContext;
+    ASSERT_EQ(context->nb_programs, 2U);
+    EXPECT_EQ(context->programs[0]->id, 1);
+    EXPECT_EQ(context->programs[1]->id, 2);
+    ExpectProgramBandwidth(*context->programs[0], HLS_BANDWIDTHS[1]);
+    ExpectProgramBandwidth(*context->programs[1], HLS_BANDWIDTHS[2]);
+    EXPECT_EQ(context->duration, 4 * AV_TIME_BASE);
+    EXPECT_EQ(context->ctx_flags & AVFMTCTX_UNSEEKABLE, 0);
+    ASSERT_EQ(av_seek_frame(demuxer.m_pFormatContext, -1, context->start_time, AVSEEK_FLAG_BACKWARD), 0);
+    ExpectAudioVideoPackets(demuxer);
+
+    EXPECT_EQ(server.Count("/master.m3u8"), 2U);
+    ExpectHttpOptions(server, "/master.m3u8");
+    for (const auto* path : {"/video-high.ts", "/audio-high.ts", "/audio-high-alt.ts"})
+      EXPECT_EQ(server.Count(path), 0U) << path;
+    EXPECT_GT(server.Count("/video-mid.ts"), 0U);
+    EXPECT_GT(server.Count("/audio-mid.ts"), 0U);
+  }
+}
+
+TEST(TestStreamAbort, FFmpegHlsRejectsAllBrokenVariantsAfterOneFallback)
+{
+  auto routes = HLSRoutes();
+  for (const auto variant : HLS_VARIANTS)
+    routes.erase("/video-" + std::string(variant) + ".m3u8");
+  HttpServer server(std::move(routes));
+  const auto url = server.Url("/master.m3u8");
+  auto input = std::make_shared<CDVDInputStreamFFmpeg>(HttpInputItem(url));
+  CDVDDemuxFFmpeg demuxer;
+  FFmpegCalls calls;
+  calls.topLevelUrl = url;
+
+  EXPECT_FALSE(demuxer.Open(input));
+  ASSERT_EQ(calls.opens.size(), 2U);
+  EXPECT_EQ(calls.opens[1].options.at("load_all_variants"), "1");
+  EXPECT_EQ(calls.opens[1].result, AVERROR_INVALIDDATA);
+  EXPECT_EQ(server.Count("/master.m3u8"), 2U);
+  EXPECT_EQ(server.Count("/audio-high.ts"), 0U);
+  EXPECT_EQ(demuxer.m_pFormatContext, nullptr);
+  EXPECT_EQ(input.use_count(), 1);
+}
+
+TEST(TestStreamAbort, FFmpegHlsSkipsFallbackWhenChildLoadIsAborted)
+{
+  Gate playlist;
+  auto routes = HLSRoutes();
+  routes.at("/video-high.m3u8").gate = &playlist;
+  HttpServer server(std::move(routes));
+  const auto url = server.Url("/master.m3u8");
+  auto input = std::make_shared<CDVDInputStreamFFmpeg>(HttpInputItem(url));
+  CDVDDemuxFFmpeg demuxer;
+
+  auto opened = std::async(std::launch::async, [&] {
+    FFmpegCalls calls;
+    calls.topLevelUrl = url;
+    const bool success = demuxer.Open(input);
+    EXPECT_EQ(calls.opens.size(), 1U);
+    if (!calls.opens.empty())
+    {
+      EXPECT_EQ(calls.opens[0].result, AVERROR_EXIT);
+    }
+    return success;
+  });
+  EXPECT_TRUE(playlist.WaitForEntry());
+  demuxer.Abort();
+  EXPECT_FALSE(opened.get());
+  playlist.Release();
+  EXPECT_EQ(server.Count("/master.m3u8"), 1U);
+  EXPECT_EQ(server.Count("/video-low.m3u8"), 0U);
   EXPECT_EQ(demuxer.m_pFormatContext, nullptr);
   EXPECT_EQ(input.use_count(), 1);
 }

@@ -111,6 +111,13 @@ static const struct StereoModeConversionMap WmvToInternalStereoModeMap[] =
 
 namespace
 {
+int GetNetworkBandwidthKbps()
+{
+  const auto component = CServiceBroker::GetSettingsComponent();
+  const auto settings = component ? component->GetSettings() : nullptr;
+  return settings ? settings->GetInt(CSettings::SETTING_NETWORK_BANDWIDTH) : 0;
+}
+
 const std::vector<std::string> font_mimetypes = {"application/x-truetype-font",
                                                  "application/vnd.ms-opentype",
                                                  "application/x-font-ttf",
@@ -1064,9 +1071,10 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
       av_dict_set_int(&options, "edition", m_editionIndex, 0);
 
     CURL url = m_pInput->GetURL();
+    const bool isMms = url.IsProtocol("mms");
 
     int result = -1;
-    if (url.IsProtocol("mms"))
+    if (isMms)
     {
       // try mmsh, then mmst
       url.SetProtocol("mmsh");
@@ -1119,28 +1127,27 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
     }
     if (result < 0)
     {
+      const bool loadAllVariants = isMms || !m_pInput->GetProperty("program").isNull();
+      av_dict_set_int(&options, "load_all_variants", loadAllVariants, 0);
+      if (!loadAllVariants)
+      {
+        const int64_t maxBandwidth = std::max(0, GetNetworkBandwidthKbps()) * 1000LL;
+        av_dict_set_int(&options, "max_bandwidth", maxBandwidth, 0);
+      }
+
       result = openInput(strFile);
-      if (result == AVERROR_EXIT)
-        return failOpen();
+      if (!loadAllVariants && result < 0 && result != AVERROR_EXIT && !Aborted())
+      {
+        av_dict_free(&options);
+        options = GetFFMpegOptionsFromInput();
+        if (m_editionIndex >= 0)
+          av_dict_set_int(&options, "edition", m_editionIndex, 0);
+        av_dict_set_int(&options, "load_all_variants", 1, 0);
+        result = openInput(strFile);
+      }
       if (result < 0)
       {
         CLog::Log(LOGDEBUG, "Error, could not open file {}", CURL::GetRedacted(strFile));
-        return failOpen();
-      }
-      av_dict_free(&options);
-      avformat_close_input(&m_pFormatContext);
-      if (Aborted())
-        return failOpen();
-      options = GetFFMpegOptionsFromInput();
-      av_dict_set_int(&options, "load_all_variants", 0, AV_OPT_SEARCH_CHILDREN);
-      if (m_editionIndex >= 0)
-        av_dict_set_int(&options, "edition", m_editionIndex, 0);
-      result = openInput(strFile);
-      if (result == AVERROR_EXIT)
-        return failOpen();
-      if (result < 0)
-      {
-        CLog::Log(LOGDEBUG, "Error, could not open file (2) {}", CURL::GetRedacted(strFile));
         return failOpen();
       }
     }
@@ -3640,9 +3647,8 @@ bool CDVDDemuxFFmpeg::IsProgramChange()
 unsigned int CDVDDemuxFFmpeg::HLSSelectProgram() const {
   unsigned int prog = UINT_MAX;
 
-  int bandwidth = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_NETWORK_BANDWIDTH) * 1000;
-  if (bandwidth <= 0)
-    bandwidth = INT_MAX;
+  const int64_t maxBandwidth = std::max(0, GetNetworkBandwidthKbps()) * 1000LL;
+  const int64_t bandwidth = maxBandwidth > 0 ? maxBandwidth : INT_MAX;
 
   int selectedBitrate = 0;
   int selectedRes = 0;
