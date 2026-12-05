@@ -10,6 +10,7 @@
 
 #include "DVDInputStream.h"
 
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -27,5 +28,6 @@ public:
   ~InputStreamMultiStreams() override = default;
 
 protected:
+  mutable std::mutex m_streamsMutex;
   std::vector<InputStreamPtr> m_InputStreams;    // input streams for current playing file
 };

@@ -71,12 +71,20 @@ bool CDVDDemuxClient::Open(std::shared_ptr<CDVDInputStream> pInput)
 {
   Abort();
 
-  m_pInput = std::move(pInput);
-  m_IDemux = std::dynamic_pointer_cast<CDVDInputStream::IDemux>(m_pInput);
-  if (!m_IDemux)
-    return false;
+  const auto input = std::move(pInput);
+  const auto idemux = std::dynamic_pointer_cast<CDVDInputStream::IDemux>(input);
+  {
+    std::lock_guard lock(m_demuxMutex);
+    m_pInput = input;
+    m_IDemux = idemux;
+  }
+  return OpenDemux(input, idemux);
+}
 
-  if (!m_IDemux->OpenDemux())
+bool CDVDDemuxClient::OpenDemux(const std::shared_ptr<CDVDInputStream>& input,
+                              const std::shared_ptr<CDVDInputStream::IDemux>& idemux)
+{
+  if (!input || !idemux || input->Aborted() || !idemux->OpenDemux() || input->Aborted())
     return false;
 
   RequestStreams();
@@ -90,8 +98,13 @@ void CDVDDemuxClient::Dispose()
 {
   DisposeStreams();
 
-  m_pInput = nullptr;
-  m_IDemux = nullptr;
+  std::shared_ptr<CDVDInputStream> input;
+  std::shared_ptr<CDVDInputStream::IDemux> idemux;
+  {
+    std::lock_guard lock(m_demuxMutex);
+    input = std::move(m_pInput);
+    idemux = std::move(m_IDemux);
+  }
 }
 
 void CDVDDemuxClient::DisposeStreams()
@@ -102,21 +115,38 @@ void CDVDDemuxClient::DisposeStreams()
 
 bool CDVDDemuxClient::Reset()
 {
-  std::shared_ptr<CDVDInputStream> pInputStream = m_pInput;
-  Dispose();
-  return Open(pInputStream);
+  // Keep the interface published while reopening it so Abort() can interrupt OpenDemux().
+  std::shared_ptr<CDVDInputStream> input;
+  std::shared_ptr<CDVDInputStream::IDemux> idemux;
+  {
+    std::lock_guard lock(m_demuxMutex);
+    input = m_pInput;
+    idemux = m_IDemux;
+  }
+  DisposeStreams();
+  return OpenDemux(input, idemux);
 }
 
 void CDVDDemuxClient::Abort()
 {
-  if (m_IDemux)
-    m_IDemux->AbortDemux();
+  std::shared_ptr<CDVDInputStream::IDemux> idemux;
+  {
+    std::lock_guard lock(m_demuxMutex);
+    idemux = m_IDemux;
+  }
+  if (idemux)
+    idemux->AbortDemux();
 }
 
 void CDVDDemuxClient::Flush()
 {
-  if (m_IDemux)
-    m_IDemux->FlushDemux();
+  std::shared_ptr<CDVDInputStream::IDemux> idemux;
+  {
+    std::lock_guard lock(m_demuxMutex);
+    idemux = m_IDemux;
+  }
+  if (idemux)
+    idemux->FlushDemux();
 
   m_displayTime = 0;
   m_dtsAtDisplayTime = DVD_NOPTS_VALUE;

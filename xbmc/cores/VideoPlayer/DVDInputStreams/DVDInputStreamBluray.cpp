@@ -546,7 +546,7 @@ CDVDInputStreamBluray::~CDVDInputStreamBluray()
 void CDVDInputStreamBluray::Abort()
 {
   m_hold = HOLD_EXIT;
-  m_extAbortRequested.store(true, std::memory_order_relaxed);
+  CDVDInputStream::Abort();
 }
 
 bool CDVDInputStreamBluray::IsEOF()

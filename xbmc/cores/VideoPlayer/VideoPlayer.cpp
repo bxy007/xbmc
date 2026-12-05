@@ -38,6 +38,7 @@
 #include "Util.h"
 #include "VideoPlayerAudio.h"
 #include "VideoPlayerRadioRDS.h"
+#include "VideoPlayerTiming.h"
 #include "VideoPlayerVideo.h"
 #include "application/Application.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
@@ -68,6 +69,7 @@
 #include "utils/JobManager.h"
 #include "utils/LangCodeExpander.h"
 #include "utils/MathUtils.h"
+#include "utils/ScopeGuard.h"
 #include "utils/StereoAspect.h"
 #include "utils/StreamDetails.h"
 #include "utils/StreamUtils.h"
@@ -809,9 +811,6 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
     m_CurrentAudioID3(STREAM_AUDIO_ID3, VideoPlayer_ID3),
     m_messenger("player"),
     m_outboundEvents(std::make_unique<CJobQueue>(false, 1, CJob::PRIORITY_NORMAL)),
-    m_pInputStream(nullptr),
-    m_pDemuxer(nullptr),
-    m_pSubtitleDemuxer(nullptr),
     m_pCCDemuxer(nullptr),
     m_renderManager(m_clock, this)
 {
@@ -979,15 +978,7 @@ bool CVideoPlayer::CloseFile(bool reopen)
   m_bAbortRequest = true;
   m_videoSettingsEvent.Set();
 
-  // tell demuxer to abort
-  if(m_pDemuxer)
-    m_pDemuxer->Abort();
-
-  if(m_pSubtitleDemuxer)
-    m_pSubtitleDemuxer->Abort();
-
-  if(m_pInputStream)
-    m_pInputStream->Abort();
+  AbortActiveStreams();
 
   StopHwVideoRenderThread(true);
 
@@ -1033,30 +1024,33 @@ void CVideoPlayer::OnStartup()
 
 bool CVideoPlayer::OpenInputStream()
 {
+  RetireAllStreams(true);
+  m_blurayMenu = false;
+  if (IsOpenCancelled())
+    return false;
+
   m_pgsAutoSwitchDone = false;
   m_pgsAutoSwitchRejectedGen.reset();
   m_subtitleSwitchCache.Clear();
   m_pgsProbe.Reset(CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_SUBTITLES_IDENTIFYPGS),
                    CSpecialProtocol::TranslatePath("special://xbmc/system/ocr"));
-  m_menus.reset();
-  if (m_pInputStream.use_count() > 1)
-    throw std::runtime_error("m_pInputStream reference count is greater than 1");
-  m_pInputStream.reset();
-  m_blurayMenu = false;
-
   m_subtitleSeekRecallFromFile = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
       CSettings::SETTING_COREELEC_SUBTITLES_RECALL_FROM_FILE);
 
   CLog::Log(LOGDEBUG, "Creating InputStream");
 
-  m_pInputStream = CDVDFactoryInputStream::CreateInputStream(this, m_item, true);
-  if (m_pInputStream == nullptr)
+  auto input = CDVDFactoryInputStream::CreateInputStream(this, m_item, true);
+  if (IsOpenCancelled())
+    return false;
+
+  if (!input)
   {
     CLog::Log(LOGERROR, "CVideoPlayer::OpenInputStream - unable to create input stream for [{}]",
               CURL::GetRedacted(m_item.GetPath()));
     return false;
   }
-  m_menus = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream);
+  if (!PublishInputStream(std::move(input)))
+    return false;
 
   const bool hasResumePos =
       m_playerOptions.starttime > 0.0 || m_playerOptions.startpercent > 0.0;
@@ -1073,7 +1067,14 @@ bool CVideoPlayer::OpenInputStream()
       multi->SetResumeOptions(hasResumePos, m_playerOptions.state);
   }
 
-  if (!m_pInputStream->Open())
+  if (IsOpenCancelled())
+    return false;
+
+  const bool opened = m_pInputStream->Open();
+  if (IsOpenCancelled())
+    return false;
+
+  if (!opened)
   {
     CLog::Log(LOGERROR, "CVideoPlayer::OpenInputStream - error opening [{}]",
               CURL::GetRedacted(m_item.GetPath()));
@@ -1100,17 +1101,29 @@ bool CVideoPlayer::OpenInputStream()
     const bool isStrm = URIUtils::HasExtension(m_item.GetPath(), ".strm") ||
                         URIUtils::HasExtension(m_item.GetDynPath(), ".strm");
     const std::string& scanPath = isStrm ? m_item.GetPath() : m_item.GetDynPath();
+    if (IsOpenCancelled())
+      return false;
+
     if (!URIUtils::IsUPnP(scanPath) &&
         !m_item.GetProperty("no-ext-subs-scan").asBoolean(false))
       CUtil::ScanForExternalSubtitles(scanPath, filenames);
+    if (IsOpenCancelled())
+      return false;
 
     // load any subtitles from file item
     std::string key("subtitle:1");
     for (unsigned s = 1; m_item.HasProperty(key); key = StringUtils::Format("subtitle:{}", ++s))
+    {
+      if (IsOpenCancelled())
+        return false;
       filenames.push_back(m_item.GetProperty(key).asString());
+    }
 
     for (unsigned int i=0;i<filenames.size();i++)
     {
+      if (IsOpenCancelled())
+        return false;
+
       // if vobsub subtitle:
       if (URIUtils::HasExtension(filenames[i], ".idx"))
       {
@@ -1128,6 +1141,9 @@ bool CVideoPlayer::OpenInputStream()
     } // end loop over all subtitle files
   }
 
+  if (IsOpenCancelled())
+    return false;
+
   m_clock.Reset();
   m_avClockInitialized = false;
   m_dvd.Clear();
@@ -1137,6 +1153,9 @@ bool CVideoPlayer::OpenInputStream()
 
 CVideoPlayer::DemuxOpenResult CVideoPlayer::OpenDemuxStream()
 {
+  if (IsOpenCancelled())
+    return DemuxOpenResult::CANCELLED;
+
   CloseDemuxer();
 
   CLog::Log(LOGDEBUG, "Creating Demuxer");
@@ -1145,13 +1164,29 @@ CVideoPlayer::DemuxOpenResult CVideoPlayer::OpenDemuxStream()
   int attempts = 10;
   while (!m_bStop && attempts-- > 0)
   {
-    m_pDemuxer.reset(CDVDFactoryDemuxer::CreateDemuxer(m_pInputStream));
-    if (m_pDemuxer)
+    if (IsOpenCancelled())
+      return DemuxOpenResult::CANCELLED;
+
+    std::unique_ptr<CDVDDemux> demuxer(CDVDFactoryDemuxer::CreateDemuxer(m_pInputStream));
+    if (IsOpenCancelled())
+      return DemuxOpenResult::CANCELLED;
+
+    if (demuxer)
+    {
+      if (!PublishDemuxer(std::move(demuxer)))
+        return DemuxOpenResult::CANCELLED;
       break;
+    }
     if (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_PVRMANAGER))
       continue;
 
+    if (IsOpenCancelled())
+      return DemuxOpenResult::CANCELLED;
+
     const auto next = m_pInputStream->NextStream();
+    if (IsOpenCancelled())
+      return DemuxOpenResult::CANCELLED;
+
     if (next == CDVDInputStream::NEXTSTREAM_NONE)
       break;
     if (bluray && next == CDVDInputStream::NEXTSTREAM_RETRY)
@@ -1161,6 +1196,9 @@ CVideoPlayer::DemuxOpenResult CVideoPlayer::OpenDemuxStream()
     }
     CLog::Log(LOGDEBUG, "{} - New stream available from input, retry open", __FUNCTION__);
   }
+
+  if (IsOpenCancelled())
+    return DemuxOpenResult::CANCELLED;
 
   if (!m_pDemuxer)
   {
@@ -1190,10 +1228,18 @@ CVideoPlayer::DemuxOpenResult CVideoPlayer::OpenDemuxStream()
   }
 #endif
 
+  if (IsOpenCancelled())
+    return DemuxOpenResult::CANCELLED;
+
   int64_t len = m_pInputStream->GetLength();
+  if (IsOpenCancelled())
+    return DemuxOpenResult::CANCELLED;
+
   int64_t tim = m_pDemuxer->GetStreamLength();
   if (len > 0 && tim > 0)
     m_pInputStream->SetReadRate(static_cast<uint32_t>(len * 1000 / tim));
+  if (IsOpenCancelled())
+    return DemuxOpenResult::CANCELLED;
 
   m_offset_pts = 0;
   ++m_continuityEpoch;
@@ -1211,7 +1257,7 @@ void CVideoPlayer::CloseDemuxer()
   m_renderManager.GetBlurayPip().Flush();
   m_subtitleSwitchCache.Clear();
   m_VideoPlayerSubtitle->SetMVCSubtitleOffsets(nullptr);
-  m_pDemuxer.reset();
+  RetireDemuxer();
   m_SelectionStreams.Clear(STREAM_NONE, STREAM_SOURCE_DEMUX);
 
   CServiceBroker::GetDataCacheCore().SignalAudioInfoChange();
@@ -1219,8 +1265,22 @@ void CVideoPlayer::CloseDemuxer()
   CServiceBroker::GetDataCacheCore().SignalSubtitleInfoChange();
 }
 
+bool CVideoPlayer::CheckOpenCancellation(uint64_t pvrSwitch)
+{
+  if (!IsOpenCancelled())
+    return false;
+
+  if (pvrSwitch)
+    m_VideoPlayerVideo->CancelPvrSwitch(pvrSwitch, "channel open cancelled", true);
+  m_bAbortRequest = true;
+  return true;
+}
+
 void CVideoPlayer::OpenDefaultStreams(bool reset, uint64_t pvrSwitch)
 {
+  if (CheckOpenCancellation(pvrSwitch))
+    return;
+
   // if input stream dictate, we will open later
   // unless we are loading a bluray playlist directly in which case set now
   const bool noBlurayMenu{m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY) && m_menus &&
@@ -1242,6 +1302,8 @@ void CVideoPlayer::OpenDefaultStreams(bool reset, uint64_t pvrSwitch)
   {
     for (const auto& s : m_SelectionStreams.Get(STREAM_VIDEO))
     {
+      if (CheckOpenCancellation(pvrSwitch))
+        return;
       if (s.id == preferredVideoId)
       {
         videoStreamPref = s.type_index;
@@ -1252,12 +1314,16 @@ void CVideoPlayer::OpenDefaultStreams(bool reset, uint64_t pvrSwitch)
   PredicateVideoFilter vf(videoStreamPref);
   for (const auto &stream : m_SelectionStreams.Get(STREAM_VIDEO, vf))
   {
+    if (CheckOpenCancellation(pvrSwitch))
+      return;
     if (OpenStream(m_CurrentVideo, stream.demuxerId, stream.id, stream.source, reset, pvrSwitch))
     {
       valid = true;
       break;
     }
   }
+  if (CheckOpenCancellation(pvrSwitch))
+    return;
   if (!valid)
   {
     if (pvrSwitch)
@@ -1273,7 +1339,9 @@ void CVideoPlayer::OpenDefaultStreams(bool reset, uint64_t pvrSwitch)
     PredicateAudioFilter af(m_processInfo->GetVideoSettings().m_AudioStream, m_playerOptions.preferStereo);
     for (const auto &stream : m_SelectionStreams.Get(STREAM_AUDIO, af))
     {
-      if(OpenStream(m_CurrentAudio, stream.demuxerId, stream.id, stream.source, reset))
+      if (CheckOpenCancellation(pvrSwitch))
+        return;
+      if (OpenStream(m_CurrentAudio, stream.demuxerId, stream.id, stream.source, reset, pvrSwitch))
       {
         valid = true;
         break;
@@ -1281,6 +1349,8 @@ void CVideoPlayer::OpenDefaultStreams(bool reset, uint64_t pvrSwitch)
     }
   }
 
+  if (CheckOpenCancellation(pvrSwitch))
+    return;
   if(!valid)
   {
     CloseStream(m_CurrentAudio, true);
@@ -1296,12 +1366,16 @@ void CVideoPlayer::OpenDefaultStreams(bool reset, uint64_t pvrSwitch)
   PredicateSubtitlePriority psp(as.language, initialSubSettings.m_SubtitleStream);
   valid = false;
   // We need to close CC subtitles to avoid conflicts with external sub stream
+  if (CheckOpenCancellation(pvrSwitch))
+    return;
   if (m_CurrentSubtitle.source == STREAM_SOURCE_VIDEOMUX)
     CloseStream(m_CurrentSubtitle, false);
 
   for (const auto &stream : m_SelectionStreams.Get(STREAM_SUBTITLE, psp))
   {
-    if (OpenStream(m_CurrentSubtitle, stream.demuxerId, stream.id, stream.source))
+    if (CheckOpenCancellation(pvrSwitch))
+      return;
+    if (OpenStream(m_CurrentSubtitle, stream.demuxerId, stream.id, stream.source, true, pvrSwitch))
     {
       valid = true;
       if(!psp.relevant(stream))
@@ -1309,6 +1383,8 @@ void CVideoPlayer::OpenDefaultStreams(bool reset, uint64_t pvrSwitch)
       break;
     }
   }
+  if (CheckOpenCancellation(pvrSwitch))
+    return;
   if(!valid)
     CloseStream(m_CurrentSubtitle, false);
 
@@ -1337,6 +1413,8 @@ void CVideoPlayer::OpenDefaultStreams(bool reset, uint64_t pvrSwitch)
   }
 
   // only set subtitle visibility if state not stored by dvd navigator, because navigator will restore it (if visible)
+  if (CheckOpenCancellation(pvrSwitch))
+    return;
   if (!std::dynamic_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream) ||
       m_playerOptions.state.empty())
   {
@@ -1351,12 +1429,16 @@ void CVideoPlayer::OpenDefaultStreams(bool reset, uint64_t pvrSwitch)
   valid   = false;
   for (const auto &stream : m_SelectionStreams.Get(STREAM_TELETEXT))
   {
-    if (OpenStream(m_CurrentTeletext, stream.demuxerId, stream.id, stream.source))
+    if (CheckOpenCancellation(pvrSwitch))
+      return;
+    if (OpenStream(m_CurrentTeletext, stream.demuxerId, stream.id, stream.source, true, pvrSwitch))
     {
       valid = true;
       break;
     }
   }
+  if (CheckOpenCancellation(pvrSwitch))
+    return;
   if(!valid)
     CloseStream(m_CurrentTeletext, false);
 
@@ -1364,12 +1446,16 @@ void CVideoPlayer::OpenDefaultStreams(bool reset, uint64_t pvrSwitch)
   valid   = false;
   for (const auto &stream : m_SelectionStreams.Get(STREAM_RADIO_RDS))
   {
-    if (OpenStream(m_CurrentRadioRDS, stream.demuxerId, stream.id, stream.source))
+    if (CheckOpenCancellation(pvrSwitch))
+      return;
+    if (OpenStream(m_CurrentRadioRDS, stream.demuxerId, stream.id, stream.source, true, pvrSwitch))
     {
       valid = true;
       break;
     }
   }
+  if (CheckOpenCancellation(pvrSwitch))
+    return;
   if(!valid)
     CloseStream(m_CurrentRadioRDS, false);
 
@@ -1377,12 +1463,16 @@ void CVideoPlayer::OpenDefaultStreams(bool reset, uint64_t pvrSwitch)
   valid = false;
   for (const auto& stream : m_SelectionStreams.Get(STREAM_AUDIO_ID3))
   {
-    if (OpenStream(m_CurrentAudioID3, stream.demuxerId, stream.id, stream.source))
+    if (CheckOpenCancellation(pvrSwitch))
+      return;
+    if (OpenStream(m_CurrentAudioID3, stream.demuxerId, stream.id, stream.source, true, pvrSwitch))
     {
       valid = true;
       break;
     }
   }
+  if (CheckOpenCancellation(pvrSwitch))
+    return;
   if (!valid)
     CloseStream(m_CurrentAudioID3, false);
 
@@ -1391,6 +1481,8 @@ void CVideoPlayer::OpenDefaultStreams(bool reset, uint64_t pvrSwitch)
   {
     for (auto &stream : m_SelectionStreams.m_Streams)
     {
+      if (CheckOpenCancellation(pvrSwitch))
+        return;
       if (STREAM_SOURCE_MASK(stream.source) == STREAM_SOURCE_DEMUX)
       {
         if (stream.id != m_CurrentVideo.id && stream.id != m_CurrentAudio.id &&
@@ -1403,7 +1495,7 @@ void CVideoPlayer::OpenDefaultStreams(bool reset, uint64_t pvrSwitch)
     }
   }
 
-  if (noBlurayMenu)
+  if (!CheckOpenCancellation(pvrSwitch) && noBlurayMenu)
     SynchronizeDemuxer();
 }
 
@@ -1414,6 +1506,8 @@ bool CVideoPlayer::ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream)
   if (m_pSubtitleDemuxer && !m_subtitleDemuxerEof && m_VideoPlayerSubtitle->AcceptsData())
   {
     packet = m_pSubtitleDemuxer->Read();
+    if (IsOpenCancelled())
+      return false;
 
     if (!packet)
       m_subtitleDemuxerEof = true;
@@ -1452,6 +1546,8 @@ bool CVideoPlayer::ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream)
   // read a data frame from stream.
   if (m_pDemuxer)
     packet = m_pDemuxer->Read();
+  if (IsOpenCancelled())
+    return false;
 
   if (packet)
   {
@@ -1836,6 +1932,9 @@ void CVideoPlayer::UpdateBluraySubtitleStream()
 
 void CVideoPlayer::Prepare(uint64_t pvrSwitch)
 {
+  if (CheckOpenCancellation(pvrSwitch))
+    return;
+
   m_menuDomainSegment = false;
   m_menuDomainClampPending = false;
   m_menuDomainFillPending = false;
@@ -1928,12 +2027,23 @@ void CVideoPlayer::Prepare(uint64_t pvrSwitch)
     }
   });
 
-  if (!OpenInputStream())
+  if (CheckOpenCancellation(pvrSwitch))
+    return;
+
+  const bool inputOpened = OpenInputStream();
+  if (CheckOpenCancellation(pvrSwitch))
+    return;
+
+  if (!inputOpened)
   {
-    if (pvrSwitch)
-      m_VideoPlayerVideo->CancelPvrSwitch(pvrSwitch, "channel input open failed");
-    m_bAbortRequest = true;
-    m_error = true;
+    if (RecordOpenFailure())
+    {
+      if (pvrSwitch)
+        m_VideoPlayerVideo->CancelPvrSwitch(pvrSwitch, "channel input open failed");
+      m_bAbortRequest = true;
+    }
+    else
+      CheckOpenCancellation(pvrSwitch);
     return;
   }
 
@@ -1966,30 +2076,45 @@ void CVideoPlayer::Prepare(uint64_t pvrSwitch)
   }
 
   // a disc program may start with no playlist, which the main loop waits for
-  if (OpenDemuxStream() == DemuxOpenResult::FAILED)
+  const auto demuxOpened = OpenDemuxStream();
+  if (CheckOpenCancellation(pvrSwitch) || demuxOpened == DemuxOpenResult::CANCELLED)
+    return;
+
+  if (demuxOpened == DemuxOpenResult::FAILED)
   {
-    if (pvrSwitch)
-      m_VideoPlayerVideo->CancelPvrSwitch(pvrSwitch, "channel demux open failed");
-    m_bAbortRequest = true;
-    m_error = true;
+    if (RecordOpenFailure())
+    {
+      if (pvrSwitch)
+        m_VideoPlayerVideo->CancelPvrSwitch(pvrSwitch, "channel demux open failed");
+      m_bAbortRequest = true;
+    }
+    else
+      CheckOpenCancellation(pvrSwitch);
     return;
   }
   // give players a chance to reconsider now codecs are known
+  if (CheckOpenCancellation(pvrSwitch))
+    return;
   CreatePlayers();
+  if (CheckOpenCancellation(pvrSwitch))
+    return;
 
   // Wait briefly for the async RequestVideoSettings() DB read (which normally finishes in parallel
   // with OpenInputStream/OpenDemuxStream) so OpenDefaultStreams() sees saved subtitle/audio tracks.
-  if (!m_bAbortRequest &&
-      m_videoSettingsLoadedGen.load(std::memory_order_acquire) != settingsGen)
+  if (m_videoSettingsLoadedGen.load(std::memory_order_acquire) != settingsGen)
   {
     m_videoSettingsEvent.Wait(500ms);
   }
+  if (CheckOpenCancellation(pvrSwitch))
+    return;
 
   const bool settingsReadyBeforeDefaultStreams =
       m_videoSettingsLoadedGen.load(std::memory_order_acquire) == settingsGen;
   if (!discStateRestored)
   {
     OpenDefaultStreams(true, pvrSwitch);
+    if (CheckOpenCancellation(pvrSwitch))
+      return;
     if (m_blurayMenu.load(std::memory_order_acquire))
     {
       // Fresh Blu-ray main-menu launch: keep the disc's subtitle state, never stale DB rows.
@@ -2079,6 +2204,9 @@ void CVideoPlayer::Prepare(uint64_t pvrSwitch)
     }
   }
 
+  if (CheckOpenCancellation(pvrSwitch))
+    return;
+
   if (starttime > 0)
   {
     double startpts = DVD_NOPTS_VALUE;
@@ -2086,6 +2214,8 @@ void CVideoPlayer::Prepare(uint64_t pvrSwitch)
     if (m_pDemuxer)
     {
       demuxSeekSucceeded = m_pDemuxer->SeekTime(starttime, true, &startpts);
+      if (CheckOpenCancellation(pvrSwitch))
+        return;
       if (demuxSeekSucceeded)
         CLog::Log(LOGDEBUG, "{} - starting demuxer from: {}", __FUNCTION__, starttime);
       else
@@ -2094,6 +2224,9 @@ void CVideoPlayer::Prepare(uint64_t pvrSwitch)
 
     if (demuxSeekSucceeded)
     {
+      if (CheckOpenCancellation(pvrSwitch))
+        return;
+
       if (m_pSubtitleDemuxer)
       {
         m_subtitleDemuxerEof = false;
@@ -2107,6 +2240,9 @@ void CVideoPlayer::Prepare(uint64_t pvrSwitch)
       m_clock.Discontinuity(DVD_MSEC_TO_TIME(starttime));
     }
   }
+
+  if (CheckOpenCancellation(pvrSwitch))
+    return;
 
   UpdatePlayState(0);
 
@@ -2144,7 +2280,7 @@ void CVideoPlayer::Process()
 
   Prepare();
 
-  while (!m_bAbortRequest)
+  while (!IsOpenCancelled())
   {
     // check display lost
     if (m_displayLost)
@@ -2159,7 +2295,7 @@ void CVideoPlayer::Process()
     // handle messages send to this thread, like seek or demuxer reset requests
     HandleMessages();
 
-    if (m_bAbortRequest)
+    if (IsOpenCancelled())
       break;
 
     // the read may not reach the picked stream before the item ends
@@ -2184,7 +2320,8 @@ void CVideoPlayer::Process()
     // should we open a new input stream?
     if (!m_pInputStream)
     {
-      if (OpenInputStream() == false)
+      const bool opened = OpenInputStream();
+      if (IsOpenCancelled() || !opened)
       {
         m_bAbortRequest = true;
         break;
@@ -2194,7 +2331,11 @@ void CVideoPlayer::Process()
     // should we open a new demuxer?
     if (!m_pDemuxer)
     {
+      if (IsOpenCancelled())
+        break;
       const CDVDInputStream::ENextStream next = m_pInputStream->NextStream();
+      if (IsOpenCancelled())
+        break;
       if (next == CDVDInputStream::NEXTSTREAM_NONE)
         break;
       // Stills and released title ends can wait for a disc event with no demuxer open.
@@ -2218,19 +2359,22 @@ void CVideoPlayer::Process()
         break;
 
       const auto opened = OpenDemuxStream();
-      if (opened == DemuxOpenResult::WAITING)
-        continue;
-      if (opened == DemuxOpenResult::FAILED)
+      if (opened == DemuxOpenResult::CANCELLED || IsOpenCancelled() ||
+          opened == DemuxOpenResult::FAILED)
       {
         m_bAbortRequest = true;
         break;
       }
+      if (opened == DemuxOpenResult::WAITING)
+        continue;
 
       // on channel switch we don't want to close stream players at this
       // time. we'll get the stream change event later
       if (!m_pInputStream->IsStreamType(DVDSTREAM_TYPE_PVRMANAGER) ||
           !m_SelectionStreams.m_Streams.empty())
         OpenDefaultStreams();
+      if (IsOpenCancelled())
+        break;
 
 #if defined(HAVE_LIBBLURAY)
       if (auto bluray = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInputStream))
@@ -2336,6 +2480,12 @@ void CVideoPlayer::Process()
     DemuxPacket* pPacket = nullptr;
     CDemuxStream *pStream = nullptr;
     ReadPacket(pPacket, pStream);
+    if (IsOpenCancelled())
+    {
+      CDVDDemuxUtils::FreeDemuxPacket(pPacket);
+      m_bAbortRequest = true;
+      break;
+    }
 
     // after a playlist stop the demuxer still hands back the packets it had open at the end of
     // the input, of the item that was flushed
@@ -2389,7 +2539,11 @@ void CVideoPlayer::Process()
       ReportBlurayReadPresented();
 
       // if there is another stream available, reopen demuxer
+      if (IsOpenCancelled())
+        break;
       CDVDInputStream::ENextStream next = m_pInputStream->NextStream();
+      if (IsOpenCancelled())
+        break;
       if(next == CDVDInputStream::NEXTSTREAM_OPEN)
       {
         SetCaching(CACHESTATE_DONE);
@@ -2411,6 +2565,8 @@ void CVideoPlayer::Process()
                                 ->GetAdvancedSettings()
                                 ->m_videoBdBoundaryDrain)
           DrainStreamsAtBoundary();
+        if (IsOpenCancelled())
+          break;
         if (m_blurayMenu)
         {
           // A new playlist can start at a different PTS even when the decoder is reusable.
@@ -2519,7 +2675,7 @@ void CVideoPlayer::Process()
       if (m_pCCDemuxer)
       {
         bool first = true;
-        while (!m_bAbortRequest)
+        while (!IsOpenCancelled())
         {
           DemuxPacket *pkt = m_pCCDemuxer->Read(first ? pPacket : nullptr);
           if (!pkt)
@@ -3033,8 +3189,7 @@ void CVideoPlayer::ClearSubtitleSeekCache()
   m_subtitleSeekCacheStreamId = -1;
   m_subtitleSeekCacheDemuxerId = -1;
   m_subtitleSeekCacheBytes = 0;
-  m_pSubtitleCatchupDemuxer.reset();
-  m_pSubtitleCatchupInput.reset();
+  RetireSubtitleCatchupStreams();
 }
 
 void CVideoPlayer::CacheSubtitlePacket(DemuxPacket* pPacket)
@@ -3129,28 +3284,37 @@ void CVideoPlayer::ReinjectSubtitlePackets(const std::vector<DemuxPacket*>& pack
 
 void CVideoPlayer::FetchActiveSubtitleFromFile(double seekTimeMs, double targetPts, int streamId)
 {
+  if (IsOpenCancelled())
+    return;
+
   if (!m_pSubtitleCatchupDemuxer)
   {
+    KODI::UTILS::CScopeGuard<int, 0, void(int)> retire(
+        [this](int) { RetireSubtitleCatchupStreams(); }, 1);
     auto input = CDVDFactoryInputStream::CreateInputStream(nullptr, m_item);
-    if (!input || !input->Open())
+    if (!input || !PublishSubtitleCatchupInput(std::move(input)) || IsOpenCancelled() ||
+        !m_pSubtitleCatchupInput->Open() || IsOpenCancelled())
       return;
+
     auto demux = std::make_shared<CDVDDemuxFFmpeg>();
-    if (!demux->Open(input, false))
+    auto* ffmpeg = demux.get();
+    if (!PublishSubtitleCatchupDemuxer(std::move(demux)) || IsOpenCancelled() ||
+        !ffmpeg->Open(m_pSubtitleCatchupInput, false) || IsOpenCancelled())
       return;
-    m_pSubtitleCatchupInput = input;
-    m_pSubtitleCatchupDemuxer = demux;
+
+    retire.release();
   }
 
   constexpr double CATCHUP_WINDOW_MS = 10000.0;
   double from = seekTimeMs - CATCHUP_WINDOW_MS;
   if (from < 0)
     from = 0;
-  if (!m_pSubtitleCatchupDemuxer->SeekTime(from, true))
+  if (IsOpenCancelled() || !m_pSubtitleCatchupDemuxer->SeekTime(from, true))
     return;
 
   constexpr int MAX_PACKETS = 20000;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(700);
-  for (int i = 0; i < MAX_PACKETS; ++i)
+  for (int i = 0; i < MAX_PACKETS && !IsOpenCancelled(); ++i)
   {
     if (std::chrono::steady_clock::now() >= deadline)
     {
@@ -3159,6 +3323,11 @@ void CVideoPlayer::FetchActiveSubtitleFromFile(double seekTimeMs, double targetP
     }
 
     DemuxPacket* pkt = m_pSubtitleCatchupDemuxer->Read();
+    if (IsOpenCancelled())
+    {
+      CDVDDemuxUtils::FreeDemuxPacket(pkt);
+      return;
+    }
     if (!pkt)
       break;
 
@@ -3175,14 +3344,15 @@ void CVideoPlayer::FetchActiveSubtitleFromFile(double seekTimeMs, double targetP
       break;
   }
 
-  ReinjectSubtitlePackets(FindActiveSubtitlePackets(targetPts));
+  if (!IsOpenCancelled())
+    ReinjectSubtitlePackets(FindActiveSubtitlePackets(targetPts));
 }
 
 void CVideoPlayer::RecallSubtitlesAfterSeek(double startPts, double seekTimeMs)
 {
   m_subtitleReinjectedPts.clear();
 
-  if (m_CurrentSubtitle.id < 0 || startPts == DVD_NOPTS_VALUE ||
+  if (IsOpenCancelled() || m_CurrentSubtitle.id < 0 || startPts == DVD_NOPTS_VALUE ||
       m_subtitleSeekCacheStreamId != m_CurrentSubtitle.id)
     return;
 
@@ -3272,6 +3442,9 @@ std::shared_ptr<CDVDInputStreamBluray> CVideoPlayer::GetBlurayInputStream() cons
 // playlist and closes when the next item starts another
 void CVideoPlayer::CloseSubtitleForNextStream()
 {
+  if (IsOpenCancelled())
+    return;
+
 #if defined(HAVE_LIBBLURAY)
   const auto bluray = GetBlurayInputStream();
   if (bluray && (STREAM_SOURCE_MASK(m_CurrentSubtitle.source) == STREAM_SOURCE_DEMUX_SUB ||
@@ -3303,7 +3476,7 @@ void CVideoPlayer::CloseSubtitleForNextStream()
   }
 #endif
   m_CurrentSubtitle.Clear();
-  m_pSubtitleDemuxer.reset();
+  RetireSubtitleDemuxer();
 }
 
 bool CVideoPlayer::IsBlurayTitleEnded() const
@@ -3726,11 +3899,14 @@ void CVideoPlayer::HandlePlaySpeed()
         SetCaching(CACHESTATE_INIT);
     }
 
-    // if audio stream stalled, wait until demux queue filled 10%
-    if (m_pInputStream->IsRealtime() &&
-        (m_CurrentAudio.id < 0 || m_VideoPlayerAudio->GetLevel() > 10))
+    if (m_caching == CACHESTATE_FULL && m_pInputStream->IsRealtime())
     {
-      SetCaching(CACHESTATE_INIT);
+      if (VideoPlayerTiming::ShouldExitRealtimeCachingFull(
+              m_CurrentAudio.id, m_VideoPlayerAudio->GetLevel(), m_CurrentVideo.id,
+              m_VideoPlayerVideo->GetLevel(), m_cachingTimer.IsTimePast()))
+      {
+        SetCaching(CACHESTATE_INIT);
+      }
     }
   }
 
@@ -3828,39 +4004,33 @@ void CVideoPlayer::HandlePlaySpeed()
       // care for live streams
       else if (m_pInputStream->IsRealtime())
       {
-        if (m_CurrentAudio.id >= 0 && m_clock.GetClock() > DVD_MSEC_TO_TIME(1000) && !IsPassthrough())
+        const bool passthrough = IsPassthrough();
+        const bool hasAudio = m_CurrentAudio.id >= 0;
+        const double clockPts = hasAudio ? m_clock.GetClock() : DVD_NOPTS_VALUE;
+        const int aq = m_VideoPlayerAudio->GetLevel();
+        const double currentAdjust = m_clock.GetSpeedAdjust();
+        const auto [action, adjust] = VideoPlayerTiming::EvaluateRealtimeSpeedAdjust(
+            hasAudio, clockPts, passthrough, aq, currentAdjust);
+
+        using VideoPlayerTiming::SpeedAdjustAction;
+        switch (action)
         {
-          // Proportional speed adjustment for live streams instead of binary toggle.
-          // Old logic toggled between -0.05 and 0.0 causing oscillation.
-          // New logic: ramp linearly between the thresholds for smoother playback.
-          int aq = m_VideoPlayerAudio->GetLevel();
-          double currentAdjust = m_clock.GetSpeedAdjust();
-          double adjust = -1.0; // sentinel: no change
-          if (aq < 1 && currentAdjust >= 0)
-          {
-            adjust = -0.05;
-            logComponentM(LOGDEBUG, LOGAVTIMING, "VideoPlayer:Speed adjust:{:.3f} aq:{:d}", adjust, aq);
-          }
-          else if (aq >= 1 && aq <= 4 && currentAdjust <= 0)
-          {
-            // Proportional ramp: at aq=1 use -0.0375, aq=2 use -0.025,
-            // aq=3 use -0.0125, aq=4 use 0.0
-            adjust = -0.05 * (1.0 - static_cast<double>(aq) / 4.0);
-            // Clamp to avoid tiny negative values from float imprecision
-            if (adjust > -0.001)
-              adjust = 0.0;
-            LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGAVTIMING, 1000, "VideoPlayer:Speed adjust:{:.3f} aq:{:d} (ramping)", adjust, aq);
-          }
-          else if (aq > 4 && currentAdjust < 0)
-          {
-            adjust = 0.0;
-            logComponentM(LOGDEBUG, LOGAVTIMING, "VideoPlayer:Speed adjust:{:.3f} aq:{:d}", adjust, aq);
-          }
-          if (adjust != -1.0)
-          {
-            m_clock.SetSpeedAdjust(adjust);
-          }
+          case SpeedAdjustAction::Adjust:
+            logComponentM(LOGDEBUG, LOGAVTIMING, "VideoPlayer:Speed adjust:{:.3f} aq:{:d}", adjust,
+                          aq);
+            break;
+          case SpeedAdjustAction::Ramp:
+            LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGAVTIMING, 1000,
+                                  "VideoPlayer:Speed adjust:{:.3f} aq:{:d} (ramping)", adjust, aq);
+            break;
+          case SpeedAdjustAction::ClearPassthrough:
+            logComponentM(LOGDEBUG, LOGAVTIMING, "VideoPlayer:Speed adjust:0.000 (passthrough)");
+            break;
+          case SpeedAdjustAction::None:
+            break;
         }
+        if (action != SpeedAdjustAction::None)
+          m_clock.SetSpeedAdjust(adjust);
       }
     }
   }
@@ -3917,9 +4087,8 @@ void CVideoPlayer::HandlePlaySpeed()
   if ((m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_WAITSYNC) ||
       (m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_WAITSYNC))
   {
-    unsigned int threshold = 20;
-    if (m_pInputStream->IsRealtime())
-      threshold = 40;
+    const bool realtime = m_pInputStream->IsRealtime();
+    const unsigned int threshold = realtime ? 40 : 20;
 
     AUDIODELAY_LOG("VP.Sync.enter",
                    "audioState={} videoState={} audioPackets={} videoPackets={} "
@@ -3934,9 +4103,10 @@ void CVideoPlayer::HandlePlaySpeed()
                    m_VideoPlayerAudio->GetLevel(),
                    m_VideoPlayerVideo->GetLevel());
 
-    bool video = (m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_WAITSYNC) ||
-                 (m_CurrentVideo.packets == 0 && m_CurrentAudio.packets > threshold) ||
-                 (!m_VideoPlayerAudio->AcceptsData() && (m_VideoPlayerVideo->GetLevel() < 10));
+    const bool video = VideoPlayerTiming::ShouldSyncVideo(
+        realtime, m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_WAITSYNC, m_CurrentVideo.id,
+        m_CurrentVideo.packets, m_CurrentAudio.packets, threshold, m_VideoPlayerAudio->AcceptsData(),
+        m_VideoPlayerVideo->GetLevel());
     bool audio = m_CurrentAudio.id < 0 || (m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_WAITSYNC) ||
                  (m_CurrentAudio.packets == 0 && m_CurrentVideo.packets > threshold) ||
                  (!m_VideoPlayerVideo->AcceptsData() && (m_VideoPlayerAudio->GetLevel() < 10));
@@ -3976,8 +4146,6 @@ void CVideoPlayer::HandlePlaySpeed()
     }
     else if (video && audio)
     {
-      double clock = DVD_NOPTS_VALUE;
-      const char* branchPicked = "None";
       const bool audioTimingValid = (m_CurrentAudio.id >= 0 && m_VideoPlayerAudio);
       const double freshAudioDelay = audioTimingValid ? m_VideoPlayerAudio->GetCurrentSinkDelay() : -1.0;
       const double audioClockNow = audioTimingValid ? m_VideoPlayerAudio->GetAudioClock() : 0.0;
@@ -3994,7 +4162,7 @@ void CVideoPlayer::HandlePlaySpeed()
       const bool audioReady = m_CurrentAudio.id < 0 ||
                               (m_CurrentAudio.starttime != DVD_NOPTS_VALUE && m_CurrentAudio.packets > 0);
       const bool videoReady = m_CurrentVideo.starttime != DVD_NOPTS_VALUE && m_CurrentVideo.packets > 0;
-      if (!(audioReady && videoReady) && !m_pInputStream->IsRealtime())
+      if (!(audioReady && videoReady) && !realtime)
       {
         const auto now = std::chrono::steady_clock::now();
         if (m_avResyncDeferStart == std::chrono::steady_clock::time_point{})
@@ -4025,72 +4193,11 @@ void CVideoPlayer::HandlePlaySpeed()
       const bool enableLavStyle = ((algoValue == 3) || (algoValue == 5));
       const bool waitingForVideoPts = enableLavStyle && (m_CurrentVideo.id >= 0) && (m_CurrentVideo.starttime == DVD_NOPTS_VALUE);
 
-      if (m_CurrentVideo.starttime != DVD_NOPTS_VALUE && m_CurrentVideo.packets > 0 &&
-          m_playSpeed == DVD_PLAYSPEED_PAUSE)
-      {
-        clock = m_CurrentVideo.starttime;
-        branchPicked = "Pause";
-      }
-      else if (m_CurrentAudio.starttime != DVD_NOPTS_VALUE && m_CurrentAudio.packets > 0)
-      {
-        if (m_pInputStream->IsRealtime())
-        {
-          clock = m_CurrentAudio.starttime - m_CurrentAudio.cachetime - DVD_MSEC_TO_TIME(1000);
-          branchPicked = "DefaultRealtime";
-        }
-        else
-        {
-          clock = m_CurrentAudio.starttime - m_CurrentAudio.cachetime;
-          branchPicked = "DefaultAudio";
-        }
-
-        if (m_CurrentVideo.starttime != DVD_NOPTS_VALUE && (m_CurrentVideo.packets > 0))
-        {
-          if (m_CurrentVideo.starttime > clock &&
-              m_CurrentVideo.starttime <= m_CurrentAudio.starttime &&
-              !m_pInputStream->IsRealtime())
-          {
-            const double videoAhead = m_CurrentVideo.starttime - clock;
-            if (willFlushAudio || videoAhead <= m_CurrentAudio.cachetime * 0.7)
-            {
-              clock = m_CurrentVideo.starttime;
-              branchPicked = "Override2a";
-            }
-          }
-          else if (m_CurrentVideo.starttime - m_CurrentVideo.cachetotal < clock)
-          {
-            clock = m_CurrentVideo.starttime;
-            branchPicked = "Override2b";
-          }
-          else if (m_CurrentVideo.starttime > m_CurrentAudio.starttime &&
-                   !m_pInputStream->IsRealtime())
-          {
-            const int audioLevel = m_VideoPlayerAudio->GetLevel();
-            const double audioTimeMs = m_messageQueueTimeSize * 1000.0 * audioLevel / 100.0;
-            const double maxAudioTime = clock + DVD_MSEC_TO_TIME(audioTimeMs);
-            if ((m_CurrentVideo.starttime - m_CurrentVideo.cachetotal) > maxAudioTime)
-            {
-              clock = maxAudioTime;
-              branchPicked = "Override2cMaxAudio";
-            }
-            else
-            {
-              clock = m_CurrentVideo.starttime - m_CurrentVideo.cachetotal;
-              branchPicked = "Override2cCacheTotal";
-            }
-          }
-        }
-      }
-      else if (m_CurrentVideo.starttime != DVD_NOPTS_VALUE)
-      {
-        clock = m_CurrentVideo.starttime;
-        branchPicked = "VideoOnly";
-      }
-      else if (m_State.dts != DVD_NOPTS_VALUE)
-      {
-        clock = m_State.dts;
-        branchPicked = "FallbackDts";
-      }
+      auto [clock, branchPicked] = VideoPlayerTiming::ResolveFullResyncClock(
+          realtime, m_playSpeed == DVD_PLAYSPEED_PAUSE, m_CurrentAudio.starttime,
+          m_CurrentAudio.packets, m_CurrentAudio.cachetime, m_CurrentVideo.starttime,
+          m_CurrentVideo.packets, m_CurrentVideo.cachetotal, willFlushAudio,
+          m_VideoPlayerAudio->GetLevel(), m_messageQueueTimeSize, m_State.dts);
 
       m_avClockInitialized = clock != DVD_NOPTS_VALUE;
       if (!m_avClockInitialized)
@@ -4683,18 +4790,19 @@ void CVideoPlayer::OnExit()
   SetCaching(CACHESTATE_DONE);
 
   // close each stream
-  if (!m_bAbortRequest)
+  const bool drainStreams = !IsOpenCancelled();
+  if (drainStreams)
     CLog::Log(LOGDEBUG, "VideoPlayer: eof, waiting for queues to empty");
 
   CFileItem fileItem(m_item);
   UpdateFileItemStreamDetails(fileItem);
 
   CServiceBroker::GetActiveAE()->HoldConfiguration(false);
-  CloseStream(m_CurrentAudio, !m_bAbortRequest);
-  CloseStream(m_CurrentVideo, !m_bAbortRequest);
-  CloseStream(m_CurrentTeletext,!m_bAbortRequest);
-  CloseStream(m_CurrentRadioRDS, !m_bAbortRequest);
-  CloseStream(m_CurrentAudioID3, !m_bAbortRequest);
+  CloseStream(m_CurrentAudio, drainStreams);
+  CloseStream(m_CurrentVideo, drainStreams);
+  CloseStream(m_CurrentTeletext, drainStreams);
+  CloseStream(m_CurrentRadioRDS, drainStreams);
+  CloseStream(m_CurrentAudioID3, drainStreams);
   // the generalization principle was abused for subtitle player. actually it is not a stream player like
   // video and audio. subtitle player does not run on its own thread, hence waitForBuffers makes
   // no sense here. waitForBuffers is abused to clear overlay container (false clears container)
@@ -4731,15 +4839,9 @@ void CVideoPlayer::OnExit()
 
   // destroy objects
   m_renderManager.Flush(false, false);
-  m_pDemuxer.reset();
-  m_pSubtitleDemuxer.reset();
-  m_subtitleDemuxerMap.clear();
-  ClearSubtitleSeekCache();
   m_pCCDemuxer.reset();
-  m_menus.reset();
-  if (m_pInputStream.use_count() > 1)
-    throw std::runtime_error("m_pInputStream reference count is greater than 1");
-  m_pInputStream.reset();
+  RetireAllStreams(true);
+  ClearSubtitleSeekCache();
   m_menuPlane->Clear();
   m_blurayMenu = false;
 
@@ -4776,6 +4878,9 @@ void CVideoPlayer::HandleMessages()
     if (pMsg->IsType(CDVDMsg::PLAYER_OPENFILE) &&
         m_messenger.GetPacketCount(CDVDMsg::PLAYER_OPENFILE) == 0)
     {
+      if (IsOpenCancelled())
+        continue;
+
       CDVDMsgOpenFile& msg(*std::static_pointer_cast<CDVDMsgOpenFile>(pMsg));
 
       IPlayerCallback *cb = &m_callback;
@@ -4842,15 +4947,9 @@ void CVideoPlayer::HandleMessages()
       FlushBuffers(DVD_NOPTS_VALUE, true, true, false, pvrSwitch);
       if (!pvrSwitch)
         m_renderManager.Flush(false, false);
-      m_pDemuxer.reset();
-      m_pSubtitleDemuxer.reset();
-      m_subtitleDemuxerMap.clear();
-      ClearSubtitleSeekCache();
       m_pCCDemuxer.reset();
-      m_menus.reset();
-      if (m_pInputStream.use_count() > 1)
-        throw std::runtime_error("m_pInputStream reference count is greater than 1");
-      m_pInputStream.reset();
+      RetireAllStreams(true);
+      ClearSubtitleSeekCache();
       m_menuPlane->Clear();
       m_blurayMenu = false;
 
@@ -5055,6 +5154,9 @@ void CVideoPlayer::HandleMessages()
     }
     else if (pMsg->IsType(CDVDMsg::DEMUXER_RESET))
     {
+      if (IsOpenCancelled())
+        continue;
+
       m_CurrentAudio.stream = nullptr;
       m_CurrentVideo.stream = nullptr;
       m_CurrentSubtitle.stream = nullptr;
@@ -5062,7 +5164,7 @@ void CVideoPlayer::HandleMessages()
       // we need to reset the demuxer, probably because the streams have changed
       if(m_pDemuxer)
         m_pDemuxer->Reset();
-      if(m_pSubtitleDemuxer &&
+      if (!IsOpenCancelled() && m_pSubtitleDemuxer &&
          (!m_pInputStream || !m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY)))
       {
         m_pSubtitleDemuxer->Reset();
@@ -6031,6 +6133,9 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current,
                              bool reset,
                              uint64_t pvrSwitch)
 {
+  if (CheckOpenCancellation(pvrSwitch))
+    return false;
+
   CDemuxStream* stream = nullptr;
   CDVDStreamInfo hint;
 
@@ -6045,15 +6150,14 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current,
     const SelectionStream& st = m_SelectionStreams.Get(current.type, index);
 
     CLog::Log(LOGDEBUG, "Opening Subtitle file: {}", CURL::GetRedacted(st.filename));
-    m_pSubtitleDemuxer.reset();
-    const auto demux = m_subtitleDemuxerMap.find(demuxerId);
-    if (demux == m_subtitleDemuxerMap.end())
+    if (!PublishSubtitleDemuxer(demuxerId))
     {
+      if (CheckOpenCancellation(pvrSwitch))
+        return false;
       CLog::Log(LOGDEBUG, "No demuxer found for file {}", CURL::GetRedacted(st.filename));
       return false;
     }
 
-    m_pSubtitleDemuxer = demux->second;
     m_subtitleDemuxerEof = false;
 
     double pts = m_VideoPlayerVideo->GetCurrentPts();
@@ -6069,8 +6173,12 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current,
                   "backfillPts={:.6f} seek_ms={}",
                   CURL::GetRedacted(st.filename), demuxerId, iStream,
                   backfillPts / DVD_TIME_BASE, seek_ms);
+    if (CheckOpenCancellation(pvrSwitch))
+      return false;
     if (!m_pSubtitleDemuxer->SeekTime(seek_ms))
       logM(LOGDEBUG, "failed to start subtitle demuxing from: {:f}", backfillPts);
+    if (CheckOpenCancellation(pvrSwitch))
+      return false;
     stream = m_pSubtitleDemuxer->GetStream(demuxerId, iStream);
     if(!stream || stream->disabled)
       return false;
@@ -6096,6 +6204,8 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current,
       return false;
 
     m_pDemuxer->OpenStream(demuxerId, iStream);
+    if (CheckOpenCancellation(pvrSwitch))
+      return false;
 
     stream = m_pDemuxer->GetStream(demuxerId, iStream);
     if (!stream || stream->disabled)
@@ -6122,6 +6232,9 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current,
     hint.Assign(*stream, false);
   }
 
+  if (CheckOpenCancellation(pvrSwitch))
+    return false;
+
   bool res;
   switch(current.type)
   {
@@ -6130,8 +6243,6 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current,
       break;
     case STREAM_VIDEO:
       res = OpenVideoStream(hint, reset, pvrSwitch);
-      if (res)
-        UpdateMenuDomainQueueDepth(true);
       break;
     case STREAM_SUBTITLE:
       hint.hdrType = m_CurrentVideo.hint.hdrType; // Set by Video Stream which is opened first
@@ -6153,6 +6264,9 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current,
 
   if (res)
   {
+    if (current.type == STREAM_VIDEO && !IsOpenCancelled())
+      UpdateMenuDomainQueueDepth(true);
+
     if (current.type == STREAM_SUBTITLE)
       m_subtitleDemuxDisabled = false;
     int oldId = current.id;
@@ -6167,6 +6281,10 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current,
     if(stream)
       current.changes = stream->changes;
 
+    // Keep track of an opened player so OnExit can close it if the open was cancelled.
+    if (CheckOpenCancellation(pvrSwitch))
+      return false;
+
     if (current.type == STREAM_VIDEO && m_CurrentSubtitle.id >= 0 &&
         m_CurrentSubtitle.hint.hdrType != hint.hdrType)
     {
@@ -6177,11 +6295,14 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current,
       const int subId = m_CurrentSubtitle.id;
       const int subSource = m_CurrentSubtitle.source;
       CloseStream(m_CurrentSubtitle, false);
-      OpenStream(m_CurrentSubtitle, subDemuxerId, subId, subSource);
+      OpenStream(m_CurrentSubtitle, subDemuxerId, subId, subSource, true, pvrSwitch);
     }
   }
   else
   {
+    if (CheckOpenCancellation(pvrSwitch))
+      return false;
+
     if(stream)
     {
       /* mark stream as disabled, to disallow further attempts*/
@@ -6196,6 +6317,9 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current,
       SetEnableStream(failedStream, false);
     }
   }
+
+  if (CheckOpenCancellation(pvrSwitch))
+    return false;
 
   UpdateContentState();
   CServiceBroker::GetDataCacheCore().SignalAudioInfoChange();
@@ -6533,6 +6657,7 @@ bool CVideoPlayer::CloseStream(CCurrentStream& current, bool bWaitForBuffers)
   CLog::Log(LOGDEBUG, "Closing stream player {}", current.player);
   m_playersFlushed = false;
 
+  bWaitForBuffers = bWaitForBuffers && !IsOpenCancelled();
   if(bWaitForBuffers)
     SetCaching(CACHESTATE_DONE);
 
@@ -6543,7 +6668,7 @@ bool CVideoPlayer::CloseStream(CCurrentStream& current, bool bWaitForBuffers)
   {
     if ((current.type == STREAM_AUDIO && current.syncState != IDVDStreamPlayer::SYNC_INSYNC) ||
         (current.type == STREAM_VIDEO && current.syncState != IDVDStreamPlayer::SYNC_INSYNC) ||
-        m_bAbortRequest)
+        IsOpenCancelled())
       bWaitForBuffers = false;
     player->CloseStream(bWaitForBuffers);
   }
@@ -6703,10 +6828,10 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync, bool nav, 
 
 void CVideoPlayer::DrainStreamsAtBoundary()
 {
-  if (m_bAbortRequest || m_playSpeed != DVD_PLAYSPEED_NORMAL)
+  if (IsOpenCancelled() || m_playSpeed != DVD_PLAYSPEED_NORMAL)
   {
     logComponentM(LOGDEBUG, LOGAVTIMING, "bddrain: skip reason={}",
-                  m_bAbortRequest ? "abort" : "speed");
+                  IsOpenCancelled() ? "abort" : "speed");
     return;
   }
 
@@ -6749,7 +6874,7 @@ void CVideoPlayer::DrainStreamsAtBoundary()
   const char* reason = "drained";
   while (true)
   {
-    if (m_bAbortRequest)
+    if (IsOpenCancelled())
     {
       reason = "abort";
       break;
@@ -7712,13 +7837,19 @@ double CVideoPlayer::GetQueueTime() const {
 
 int CVideoPlayer::AddSubtitleFile(const std::string& filename, const std::string& subfilename)
 {
+  if (IsOpenCancelled())
+    return -1;
+
   std::string ext = URIUtils::GetExtension(filename);
   std::string vobsubfile = subfilename;
   if (ext == ".idx" || ext == ".sup")
   {
-    std::shared_ptr<CDVDDemux> pDemux;
+    KODI::UTILS::CScopeGuard<int, 0, void(int)> retire([this](int) { RetireProbeStreams(); }, 1);
     if (ext == ".idx")
     {
+      if (IsOpenCancelled())
+        return -1;
+
       if (vobsubfile.empty())
       {
         // find corresponding .sub (e.g. in case of manually selected .idx sub)
@@ -7728,33 +7859,44 @@ int CVideoPlayer::AddSubtitleFile(const std::string& filename, const std::string
       }
 
       auto pDemuxVobsub = std::make_shared<CDVDDemuxVobsub>();
-      if (!pDemuxVobsub->Open(filename, STREAM_SOURCE_NONE, vobsubfile))
+      if (IsOpenCancelled() ||
+          !pDemuxVobsub->Open(filename, STREAM_SOURCE_NONE, vobsubfile) ||
+          !PublishProbeDemuxer(std::move(pDemuxVobsub)))
         return -1;
-
-      m_SelectionStreams.Update(nullptr, pDemuxVobsub.get(), vobsubfile);
-      pDemux = pDemuxVobsub;
     }
     else // .sup file
     {
+      if (IsOpenCancelled())
+        return -1;
+
       CFileItem item(filename, false);
-      std::shared_ptr<CDVDInputStream> pInput;
-      pInput = CDVDFactoryInputStream::CreateInputStream(nullptr, item);
-      if (!pInput || !pInput->Open())
+      auto input = CDVDFactoryInputStream::CreateInputStream(nullptr, item);
+      if (!input || !PublishProbeInputStream(std::move(input)) || IsOpenCancelled() ||
+          !m_pProbeInputStream->Open() || IsOpenCancelled())
         return -1;
 
-      auto pDemuxFFmpeg = std::make_shared<CDVDDemuxFFmpeg>();
-      if (!pDemuxFFmpeg->Open(pInput, false))
+      auto demux = std::make_shared<CDVDDemuxFFmpeg>();
+      auto* ffmpeg = demux.get();
+      if (!PublishProbeDemuxer(std::move(demux)) || IsOpenCancelled() ||
+          !ffmpeg->Open(m_pProbeInputStream, false))
         return -1;
-
-      m_SelectionStreams.Update(nullptr, pDemuxFFmpeg.get(), filename);
-      pDemux = pDemuxFFmpeg;
     }
 
+    auto* demux = m_pProbeDemuxer.get();
+    if (!RetireProbeStreams(true))
+      return -1;
+    retire.release();
+    if (IsOpenCancelled())
+      return -1;
+
+    m_SelectionStreams.Update(nullptr, demux, ext == ".idx" ? vobsubfile : filename);
     ExternalStreamInfo info =
         CUtil::GetExternalStreamDetailsFromFilename(m_item.GetDynPath(), filename);
 
-    for (auto sub : pDemux->GetStreams())
+    for (auto sub : demux->GetStreams())
     {
+      if (IsOpenCancelled())
+        return -1;
       if (sub->type != STREAM_SUBTITLE)
         continue;
 
@@ -7773,12 +7915,12 @@ int CVideoPlayer::AddSubtitleFile(const std::string& filename, const std::string
         stream.flags = static_cast<StreamFlags>(info.flag);
     }
 
+    if (IsOpenCancelled())
+      return -1;
     UpdateContent();
-    // the demuxer id is unique
-    m_subtitleDemuxerMap[pDemux->GetDemuxerId()] = pDemux;
     return m_SelectionStreams.TypeIndexOf(
         STREAM_SUBTITLE, m_SelectionStreams.Source(STREAM_SOURCE_DEMUX_SUB, filename),
-        pDemux->GetDemuxerId(), 0);
+        demux->GetDemuxerId(), 0);
   }
 
   if(ext == ".sub")
@@ -7800,6 +7942,8 @@ int CVideoPlayer::AddSubtitleFile(const std::string& filename, const std::string
   if (static_cast<StreamFlags>(info.flag) != StreamFlags::FLAG_NONE)
     s.flags = static_cast<StreamFlags>(info.flag);
 
+  if (IsOpenCancelled())
+    return -1;
   m_SelectionStreams.Update(s);
   UpdateContent();
   return m_SelectionStreams.TypeIndexOf(STREAM_SUBTITLE, s.source, s.demuxerId, s.id);

@@ -12,6 +12,7 @@
 #include "DVDInputStreams/DVDInputStream.h"
 
 #include <map>
+#include <mutex>
 #include <vector>
 
 extern "C" {
@@ -52,6 +53,10 @@ protected:
   std::shared_ptr<CDemuxStream> GetStreamInternal(int iStreamId);
   bool IsVideoReady() const;
 
+  bool OpenDemux(const std::shared_ptr<CDVDInputStream>& input,
+                 const std::shared_ptr<CDVDInputStream::IDemux>& idemux);
+
+  mutable std::mutex m_demuxMutex;
   std::shared_ptr<CDVDInputStream> m_pInput;
   std::shared_ptr<CDVDInputStream::IDemux> m_IDemux;
   std::map<int, std::shared_ptr<CDemuxStream>> m_streams;

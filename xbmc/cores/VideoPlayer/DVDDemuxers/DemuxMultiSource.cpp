@@ -15,6 +15,7 @@
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "utils/log.h"
 
+#include <algorithm>
 
 CDemuxMultiSource::CDemuxMultiSource() = default;
 
@@ -25,21 +26,32 @@ CDemuxMultiSource::~CDemuxMultiSource()
 
 void CDemuxMultiSource::Abort()
 {
-  for (auto& iter : m_demuxerMap)
-    iter.second->Abort();
+  m_aborted.store(true, std::memory_order_relaxed);
+
+  std::vector<DemuxPtr> demuxers;
+  {
+    std::lock_guard lock(m_demuxerMutex);
+    demuxers.reserve(m_demuxerMap.size());
+    for (const auto& entry : m_demuxerMap)
+      demuxers.push_back(entry.second);
+  }
+  for (const auto& demuxer : demuxers)
+    demuxer->Abort();
 }
 
 void CDemuxMultiSource::Dispose()
 {
-  while (!m_demuxerQueue.empty())
+  std::shared_ptr<InputStreamMultiStreams> input;
+  decltype(m_DemuxerToInputStreamMap) demuxerInputs;
+  decltype(m_demuxerMap) demuxers;
+  DemuxQueue queue;
   {
-    m_demuxerQueue.pop();
+    std::lock_guard lock(m_demuxerMutex);
+    input = std::move(m_pInput);
+    demuxerInputs.swap(m_DemuxerToInputStreamMap);
+    demuxers.swap(m_demuxerMap);
+    queue.swap(m_demuxerQueue);
   }
-
-  m_demuxerMap.clear();
-  m_DemuxerToInputStreamMap.clear();
-  m_pInput = nullptr;
-
 }
 
 void CDemuxMultiSource::EnableStream(int64_t demuxerId, int id, bool enable)
@@ -116,36 +128,59 @@ int CDemuxMultiSource::GetStreamLength()
 
 bool CDemuxMultiSource::Open(const std::shared_ptr<CDVDInputStream>& pInput)
 {
-  if (!pInput)
-    return false;
-
   m_pInput = std::dynamic_pointer_cast<InputStreamMultiStreams>(pInput);
-
   if (!m_pInput)
     return false;
 
-  auto iter = m_pInput->m_InputStreams.begin();
-  while (iter != m_pInput->m_InputStreams.end())
+  std::vector<InputStreamPtr> inputStreams;
   {
-    auto demuxer = DemuxPtr(CDVDFactoryDemuxer::CreateDemuxer((*iter)));
+    std::lock_guard lock(m_pInput->m_streamsMutex);
+    inputStreams = m_pInput->m_InputStreams;
+  }
+
+  const auto cancelled = [this] {
+    return m_aborted.load(std::memory_order_relaxed) || m_pInput->Aborted();
+  };
+
+  for (size_t i = 0; i < inputStreams.size() && !cancelled(); ++i)
+  {
+    const auto& input = inputStreams[i];
+    auto demuxer = DemuxPtr(CDVDFactoryDemuxer::CreateDemuxer(input));
+    if (cancelled())
+      break;
+
     if (!demuxer)
     {
       // The player can retry opening the primary input after a disc navigation event.
-      if (iter == m_pInput->m_InputStreams.begin())
-        return false;
-      iter = m_pInput->m_InputStreams.erase(iter);
+      if (i == 0)
+        break;
+
+      std::lock_guard lock(m_pInput->m_streamsMutex);
+      if (cancelled())
+        break;
+      auto& streams = m_pInput->m_InputStreams;
+      const auto failed = std::find(streams.begin(), streams.end(), input);
+      if (failed != streams.end())
+        streams.erase(failed);
     }
     else
     {
       SetMissingStreamDetails(demuxer);
 
+      std::lock_guard lock(m_demuxerMutex);
+      if (cancelled())
+        break;
       m_demuxerMap[demuxer->GetDemuxerId()] = demuxer;
-      m_DemuxerToInputStreamMap[demuxer] = *iter;
+      m_DemuxerToInputStreamMap[demuxer] = input;
       m_demuxerQueue.emplace(-1.0, demuxer);
-      ++iter;
     }
   }
-  return !m_demuxerMap.empty();
+
+  if (!cancelled() && !m_demuxerMap.empty())
+    return true;
+
+  Dispose();
+  return false;
 }
 
 bool CDemuxMultiSource::Reset()
@@ -161,11 +196,15 @@ bool CDemuxMultiSource::Reset()
 
 DemuxPacket* CDemuxMultiSource::Read()
 {
-  if (m_demuxerQueue.empty())
-    return nullptr;
+  DemuxPtr currentDemuxer;
+  {
+    std::lock_guard lock(m_demuxerMutex);
+    if (m_demuxerQueue.empty())
+      return nullptr;
 
-  DemuxPtr currentDemuxer = m_demuxerQueue.top().second;
-  m_demuxerQueue.pop();
+    currentDemuxer = m_demuxerQueue.top().second;
+    m_demuxerQueue.pop();
+  }
 
   if (!currentDemuxer)
     return nullptr;
@@ -178,6 +217,7 @@ DemuxPacket* CDemuxMultiSource::Read()
       readTime = packet->dts;
     else
       readTime = packet->pts;
+    std::lock_guard lock(m_demuxerMutex);
     m_demuxerQueue.emplace(readTime, currentDemuxer);
   }
   else
@@ -190,8 +230,11 @@ DemuxPacket* CDemuxMultiSource::Read()
         CLog::Log(LOGDEBUG, "{} - Demuxer for file {} is at eof, removed it from the queue",
                   __FUNCTION__, CURL::GetRedacted(currentDemuxer->GetFileName()));
       }
-      else    //maybe add an error counter?
+      else
+      {
+        std::lock_guard lock(m_demuxerMutex);
         m_demuxerQueue.emplace(-1.0, currentDemuxer);
+      }
     }
   }
 
@@ -202,8 +245,13 @@ bool CDemuxMultiSource::SeekTime(double time, bool backwards, double* startpts)
 {
   auto demuxerQueue = DemuxQueue();
   bool ret = false;
-  const auto primaryInput =
-      (m_pInput && !m_pInput->m_InputStreams.empty()) ? m_pInput->m_InputStreams.front() : nullptr;
+  InputStreamPtr primaryInput;
+  if (m_pInput)
+  {
+    std::lock_guard lock(m_pInput->m_streamsMutex);
+    if (!m_pInput->m_InputStreams.empty())
+      primaryInput = m_pInput->m_InputStreams.front();
+  }
 
   DemuxPtr primaryDemuxer;
   if (primaryInput)
@@ -252,7 +300,10 @@ bool CDemuxMultiSource::SeekTime(double time, bool backwards, double* startpts)
       CLog::Log(LOGDEBUG, "{} - failed to start demuxing from: {:f}", __FUNCTION__, time);
     }
   }
-  m_demuxerQueue = demuxerQueue;
+  {
+    std::lock_guard lock(m_demuxerMutex);
+    m_demuxerQueue.swap(demuxerQueue);
+  }
   return ret;
 }
 

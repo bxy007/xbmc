@@ -15,7 +15,7 @@
 #include "DVDInputStreamNavigator.h"
 #include "utils/log.h"
 
-#include <map>
+#include <algorithm>
 #include <utility>
 
 using namespace XFILE;
@@ -33,13 +33,32 @@ CInputStreamMultiSource::~CInputStreamMultiSource()
 
 void CInputStreamMultiSource::Abort()
 {
-  for (const auto& iter : m_InputStreams)
-    iter->Abort();
+  CDVDInputStream::Abort();
+
+  std::vector<InputStreamPtr> inputs;
+  InputStreamPtr opening;
+  {
+    std::lock_guard lock(m_streamsMutex);
+    inputs = m_InputStreams;
+    opening = m_openingInput;
+  }
+  if (opening)
+    opening->Abort();
+  for (const auto& input : inputs)
+    input->Abort();
 }
 
 void CInputStreamMultiSource::Close()
 {
-  m_InputStreams.clear();
+  {
+    std::vector<InputStreamPtr> inputs;
+    InputStreamPtr opening;
+    {
+      std::lock_guard lock(m_streamsMutex);
+      inputs.swap(m_InputStreams);
+      opening = std::move(m_openingInput);
+    }
+  }
   m_resumeOptionsSet = false;
   m_hasResumeStartPosition = false;
   m_resumeState.clear();
@@ -53,29 +72,34 @@ void CInputStreamMultiSource::SetResumeOptions(bool hasStartPosition, std::strin
   m_resumeState = std::move(state);
 }
 
+std::vector<InputStreamPtr> CInputStreamMultiSource::GetInputStreams() const
+{
+  std::lock_guard lock(m_streamsMutex);
+  return m_InputStreams;
+}
+
+InputStreamPtr CInputStreamMultiSource::GetPrimaryInput() const
+{
+  std::lock_guard lock(m_streamsMutex);
+  return m_InputStreams.empty() ? nullptr : m_InputStreams.front();
+}
+
 CDVDInputStream::IDisplayTime* CInputStreamMultiSource::GetIDisplayTime()
 {
-  if (!m_InputStreams.empty() && m_InputStreams.front())
-    return m_InputStreams.front()->GetIDisplayTime();
-  return nullptr;
+  const auto input = GetPrimaryInput();
+  return input ? input->GetIDisplayTime() : nullptr;
 }
 
 CDVDInputStream::IPosTime* CInputStreamMultiSource::GetIPosTime()
 {
-  if (!m_InputStreams.empty())
-    return m_InputStreams.front()->GetIPosTime();
-  return nullptr;
+  const auto input = GetPrimaryInput();
+  return input ? input->GetIPosTime() : nullptr;
 }
 
 bool CInputStreamMultiSource::GetPrimaryState(std::string& xmlstate)
 {
-  if (!m_InputStreams.empty() && m_InputStreams.front())
-  {
-    if (const auto menus =
-            std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_InputStreams.front()))
-      return menus->GetState(xmlstate);
-  }
-  return false;
+  const auto menus = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(GetPrimaryInput());
+  return menus && menus->GetState(xmlstate);
 }
 
 BitstreamStats CInputStreamMultiSource::GetBitstreamStats() const
@@ -96,9 +120,9 @@ bool CInputStreamMultiSource::GetCacheStatus(XFILE::SCacheStatus *status)
 int64_t CInputStreamMultiSource::GetLength()
 {
   int64_t length = 0;
-  for (const auto& iter : m_InputStreams)
+  for (const auto& input : GetInputStreams())
   {
-    length = std::max(length, iter->GetLength());
+    length = std::max(length, input->GetLength());
   }
 
   return length;
@@ -106,29 +130,22 @@ int64_t CInputStreamMultiSource::GetLength()
 
 bool CInputStreamMultiSource::IsEOF()
 {
-  if (m_InputStreams.empty())
-    return true;
-
-  for (const auto& iter : m_InputStreams)
-  {
-    if (!(iter->IsEOF()))
-      return false;
-  }
-
-  return true;
+  const auto inputs = GetInputStreams();
+  return std::all_of(inputs.begin(), inputs.end(), [](const auto& input) { return input->IsEOF(); });
 }
 
 CDVDInputStream::ENextStream CInputStreamMultiSource::NextStream()
 {
-  bool eOF = IsEOF();
-  if (m_InputStreams.empty() || eOF)
+  const auto inputs = GetInputStreams();
+  if (Aborted() ||
+      std::all_of(inputs.begin(), inputs.end(), [](const auto& input) { return input->IsEOF(); }))
     return NEXTSTREAM_NONE;
 
-
-  CDVDInputStream::ENextStream next;
-  for (const auto& iter : m_InputStreams)
+  for (const auto& input : inputs)
   {
-    next = iter->NextStream();
+    const auto next = input->NextStream();
+    if (Aborted())
+      return NEXTSTREAM_NONE;
     if (next != NEXTSTREAM_NONE)
       return next;
   }
@@ -138,16 +155,22 @@ CDVDInputStream::ENextStream CInputStreamMultiSource::NextStream()
 
 bool CInputStreamMultiSource::Open()
 {
-  if (!m_pPlayer || m_filenames.empty())
+  if (Aborted() || !m_pPlayer || m_filenames.empty())
     return false;
 
   for (unsigned int i = 0; i < m_filenames.size(); i++)
   {
+    if (Aborted())
+      return false;
+
     const bool isPrimary = i == 0;
     CFileItem fileitem = isPrimary ? m_item : CFileItem(m_filenames[i], false);
     if (!isPrimary)
       fileitem.SetMimeTypeForInternetFile();
     InputStreamPtr inputstream(CDVDFactoryInputStream::CreateInputStream(m_pPlayer, fileitem));
+    if (Aborted())
+      return false;
+
     if (!inputstream)
     {
       CLog::Log(LOGERROR,
@@ -166,7 +189,22 @@ bool CInputStreamMultiSource::Open()
     }
 #endif
 
-    if (!inputstream->Open())
+    {
+      std::lock_guard lock(m_streamsMutex);
+      if (Aborted())
+        return false;
+      m_openingInput = inputstream;
+    }
+
+    const bool opened = inputstream->Open();
+    {
+      std::lock_guard lock(m_streamsMutex);
+      m_openingInput.reset();
+      if (Aborted())
+        return false;
+    }
+
+    if (!opened)
     {
       CLog::Log(LOGERROR, "CDVDPlayer::OpenInputStream - error opening file [{}]", m_filenames[i]);
       if (isPrimary)
@@ -182,9 +220,14 @@ bool CInputStreamMultiSource::Open()
         nav->SelectMainTitle();
     }
 
-    m_InputStreams.push_back(inputstream);
+    std::lock_guard lock(m_streamsMutex);
+    if (Aborted())
+      return false;
+    m_InputStreams.push_back(std::move(inputstream));
   }
-  return !m_InputStreams.empty();
+
+  std::lock_guard lock(m_streamsMutex);
+  return !Aborted() && !m_InputStreams.empty();
 }
 
 int CInputStreamMultiSource::Read(uint8_t* buf, int buf_size)
@@ -199,6 +242,6 @@ int64_t CInputStreamMultiSource::Seek(int64_t offset, int whence)
 
 void CInputStreamMultiSource::SetReadRate(uint32_t rate)
 {
-  for (const auto& iter : m_InputStreams)
-    iter->SetReadRate(rate);
+  for (const auto& input : GetInputStreams())
+    input->SetReadRate(rate);
 }

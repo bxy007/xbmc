@@ -46,4 +46,10 @@ protected:
   bool m_resumeOptionsSet{false};
   bool m_hasResumeStartPosition{false};
   std::string m_resumeState;
+
+private:
+  std::vector<InputStreamPtr> GetInputStreams() const;
+  InputStreamPtr GetPrimaryInput() const;
+
+  InputStreamPtr m_openingInput;
 };

@@ -15,6 +15,7 @@
 #include "utils/BitstreamStats.h"
 #include "utils/Geometry.h"
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -200,7 +201,8 @@ public:
   virtual std::string GetFileName();
   virtual CURL GetURL();
   virtual ENextStream NextStream() { return NEXTSTREAM_NONE; }
-  virtual void Abort() {}
+  virtual void Abort() { m_aborted.store(true, std::memory_order_relaxed); }
+  virtual bool Aborted() const { return m_aborted.load(std::memory_order_relaxed); }
   virtual int GetBlockSize() { return 0; }
   virtual bool CanSeek() { return true; } //! @todo drop this
   virtual bool CanPause() { return false; }
@@ -242,4 +244,5 @@ protected:
   CFileItem m_item;
   bool m_contentLookup;
   bool m_realtime;
+  std::atomic<bool> m_aborted{false};
 };

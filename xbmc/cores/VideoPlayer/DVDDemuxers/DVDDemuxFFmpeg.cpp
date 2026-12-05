@@ -870,6 +870,9 @@ static int dvd_file_read(void* h, uint8_t* buf, int size)
     return AVERROR_EOF;
 
   const int len = demuxer->ReadInput(buf, size);
+  if (interrupt_cb(h))
+    return AVERROR_EXIT;
+
   return len == 0 ? AVERROR_EOF : len;
 }
 
@@ -957,17 +960,14 @@ CDVDDemuxFFmpeg::~CDVDDemuxFFmpeg()
   ff_flush_avutil_log_buffers();
 }
 
-bool CDVDDemuxFFmpeg::Aborted() const {
-  if (m_aborted.load(std::memory_order_relaxed))
-    return true;
+bool CDVDDemuxFFmpeg::IsAbortRequested() const
+{
+  return m_aborted.load(std::memory_order_relaxed) || (m_pInput && m_pInput->Aborted());
+}
 
-  if (m_timeout.IsTimePast())
-    return true;
-
-  if (m_ffmpegInput && m_ffmpegInput->Aborted())
-    return true;
-
-  return false;
+bool CDVDDemuxFFmpeg::Aborted() const
+{
+  return IsAbortRequested() || m_timeout.IsTimePast();
 }
 
 bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool streaminfo, bool fileinfo)
@@ -988,9 +988,12 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
     return false;
 
   m_pInput = pInput;
-  m_aborted.store(false, std::memory_order_relaxed);
+  if (IsAbortRequested())
+  {
+    Dispose();
+    return false;
+  }
   m_menuInterface = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInput);
-  m_ffmpegInput = std::dynamic_pointer_cast<CDVDInputStreamFFmpeg>(m_pInput);
   strFile = m_pInput->GetFileName();
 
   m_editionIndex = -1;
@@ -1018,18 +1021,45 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
       iformat = av_find_input_format("mjpeg");
   }
 
-  // open the demuxer
-  m_pFormatContext  = avformat_alloc_context();
+  m_pFormatContext = avformat_alloc_context();
+  if (!m_pFormatContext)
+  {
+    Dispose();
+    return false;
+  }
   m_pFormatContext->interrupt_callback = int_cb;
 
   // try to abort after 30 seconds
   m_timeout.Set(30s);
 
+  AVDictionary* options = nullptr;
+  const auto failOpen = [&] {
+    av_dict_free(&options);
+    Dispose();
+    return false;
+  };
+  const auto openInput = [&](const std::string& path) {
+    if (Aborted())
+      return AVERROR_EXIT;
+
+    // FFmpeg frees the format context after a failed open, including a failed mmsh attempt.
+    if (!m_pFormatContext)
+    {
+      m_pFormatContext = avformat_alloc_context();
+      if (!m_pFormatContext)
+        return AVERROR(ENOMEM);
+      m_pFormatContext->interrupt_callback = int_cb;
+    }
+
+    const int result = avformat_open_input(&m_pFormatContext, path.c_str(), iformat, &options);
+    return Aborted() ? AVERROR_EXIT : result;
+  };
+
   if (m_pInput->IsStreamType(DVDSTREAM_TYPE_FFMPEG))
   {
     // special stream type that makes avformat handle file opening
     // allows internal ffmpeg protocols to be used
-    AVDictionary* options = GetFFMpegOptionsFromInput();
+    options = GetFFMpegOptionsFromInput();
     if (m_editionIndex >= 0)
       av_dict_set_int(&options, "edition", m_editionIndex, 0);
 
@@ -1041,7 +1071,9 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
       // try mmsh, then mmst
       url.SetProtocol("mmsh");
       url.SetProtocolOptions("");
-      result = avformat_open_input(&m_pFormatContext, url.Get().c_str(), iformat, &options);
+      result = openInput(url.Get());
+      if (result == AVERROR_EXIT)
+        return failOpen();
       if (result < 0)
       {
         url.SetProtocol("mmst");
@@ -1050,13 +1082,13 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
     }
     else if (url.IsProtocol("tcp"))
     {
-      result = avformat_open_input(&m_pFormatContext, url.Get().c_str(), iformat, &options);
+      result = openInput(url.Get());
+      if (result == AVERROR_EXIT)
+        return failOpen();
       if (result < 0)
       {
         CLog::Log(LOGDEBUG, "Error, could not open file {}", CURL::GetRedacted(url.Get()));
-        Dispose();
-        av_dict_free(&options);
-        return false;
+        return failOpen();
       }
       strFile = url.Get();
     }
@@ -1087,30 +1119,31 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
     }
     if (result < 0)
     {
-      if (avformat_open_input(&m_pFormatContext, strFile.c_str(), iformat, &options) < 0)
+      result = openInput(strFile);
+      if (result == AVERROR_EXIT)
+        return failOpen();
+      if (result < 0)
       {
         CLog::Log(LOGDEBUG, "Error, could not open file {}", CURL::GetRedacted(strFile));
-        Dispose();
-        av_dict_free(&options);
-        return false;
+        return failOpen();
       }
       av_dict_free(&options);
       avformat_close_input(&m_pFormatContext);
-      m_pFormatContext = avformat_alloc_context();
-      m_pFormatContext->interrupt_callback = int_cb;
-      AVDictionary* options = GetFFMpegOptionsFromInput();
+      if (Aborted())
+        return failOpen();
+      options = GetFFMpegOptionsFromInput();
       av_dict_set_int(&options, "load_all_variants", 0, AV_OPT_SEARCH_CHILDREN);
       if (m_editionIndex >= 0)
         av_dict_set_int(&options, "edition", m_editionIndex, 0);
-      if (avformat_open_input(&m_pFormatContext, strFile.c_str(), iformat, &options) < 0)
+      result = openInput(strFile);
+      if (result == AVERROR_EXIT)
+        return failOpen();
+      if (result < 0)
       {
         CLog::Log(LOGDEBUG, "Error, could not open file (2) {}", CURL::GetRedacted(strFile));
-        Dispose();
-        av_dict_free(&options);
-        return false;
+        return failOpen();
       }
     }
-    av_dict_free(&options);
   }
   else
   {
@@ -1126,7 +1159,15 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
       bufferSize = blockSize;
 
     auto buffer = (unsigned char*)av_malloc(bufferSize);
+    if (!buffer)
+      return failOpen();
+
     m_ioContext = avio_alloc_context(buffer, bufferSize, 0, this, dvd_file_read, nullptr, dvd_file_seek);
+    if (!m_ioContext)
+    {
+      av_free(buffer);
+      return failOpen();
+    }
 
     if (blockSize > 1 && seekable)
       m_ioContext->max_packet_size = bufferSize;
@@ -1142,7 +1183,12 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
     if (iformat == nullptr)
     {
       // let ffmpeg decide which demuxer we have to open
+      if (IsAbortRequested())
+        return failOpen();
+
       av_probe_input_buffer(m_ioContext, &iformat, strFile.c_str(), NULL, 0, 0);
+      if (IsAbortRequested())
+        return failOpen();
 
       if (!iformat)
       {
@@ -1163,7 +1209,7 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
       {
         CLog::Log(LOGERROR, "{} - error probing input format, {}", __FUNCTION__,
                   CURL::GetRedacted(strFile));
-        return false;
+        return failOpen();
       }
       else
       {
@@ -1175,9 +1221,11 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
     }
 
 
-    m_pFormatContext->pb = m_ioContext;
+    if (IsAbortRequested())
+      return failOpen();
 
-    AVDictionary* options = nullptr;
+    m_pFormatContext->pb = m_ioContext;
+    m_pFormatContext->flags |= AVFMT_FLAG_CUSTOM_IO;
     if (iformat->name && (strcmp(iformat->name, "mp3") == 0 || strcmp(iformat->name, "mp2") == 0))
     {
       CLog::Log(LOGDEBUG, "{} - setting usetoc to 0 for accurate VBR MP3 seek", __FUNCTION__);
@@ -1196,16 +1244,17 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
     if (m_editionIndex >= 0)
       av_dict_set_int(&options, "edition", m_editionIndex, 0);
 
-    if (avformat_open_input(&m_pFormatContext, strFile.c_str(), iformat, &options) < 0)
+    const int result = openInput(strFile);
+    if (result == AVERROR_EXIT)
+      return failOpen();
+    if (result < 0)
     {
       CLog::Log(LOGERROR, "{} - Error, could not open file {}", __FUNCTION__,
                 CURL::GetRedacted(strFile));
-      Dispose();
-      av_dict_free(&options);
-      return false;
+      return failOpen();
     }
-    av_dict_free(&options);
   }
+  av_dict_free(&options);
 
   // Avoid detecting framerate if advancedsettings.xml says so
   if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoFpsDetect == 0)
@@ -1300,7 +1349,13 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
 #endif
 
     CLog::Log(LOGDEBUG, "{} - avformat_find_stream_info starting", __FUNCTION__);
-    int iErr = avformat_find_stream_info(m_pFormatContext, nullptr);
+    if (IsAbortRequested())
+      return failOpen();
+
+    const int iErr = avformat_find_stream_info(m_pFormatContext, nullptr);
+    if (IsAbortRequested())
+      return failOpen();
+
     if (iErr < 0)
     {
       CLog::Log(LOGWARNING, "could not find codec parameters for {}", CURL::GetRedacted(strFile));
@@ -1395,6 +1450,8 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
     }
     CreateStreams(nProgram, !fileinfo && m_streaminfo && !m_pInput->IsRealtime());
   }
+  if (IsAbortRequested())
+    return failOpen();
 
   m_newProgram = m_program;
 
@@ -1443,11 +1500,15 @@ void CDVDDemuxFFmpeg::Dispose()
   m_pipInputSpans.clear();
   m_blurayClipSpans.clear();
 
+  m_menuInterface.reset();
   m_pInput = nullptr;
 }
 
 bool CDVDDemuxFFmpeg::Reset()
 {
+  if (IsAbortRequested())
+    return false;
+
   std::shared_ptr<CDVDInputStream> pInputStream = m_pInput;
   Dispose();
   return Open(pInputStream, m_streaminfo);
@@ -1482,7 +1543,6 @@ void CDVDDemuxFFmpeg::Flush()
 void CDVDDemuxFFmpeg::Abort()
 {
   m_aborted.store(true, std::memory_order_relaxed);
-  m_timeout.SetExpired();
 }
 
 void CDVDDemuxFFmpeg::SetSpeed(int iSpeed)
@@ -3065,9 +3125,13 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
 
             if (pExt && pExt->HasExtention())
             {
+#ifdef HAVE_LIBBLURAY
               const auto pBluray = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInput);
               m_pSSIF = std::make_unique<CDemuxStreamSSIF>(
                   pBluray ? pBluray->GetMVCSubtitleOffsets() : nullptr);
+#else
+              m_pSSIF = std::make_unique<CDemuxStreamSSIF>();
+#endif
               m_pSSIF->SetH264StreamId(streamIdx);
               m_pSSIF->SetBluRay(pExt);
 
@@ -3173,9 +3237,12 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
             st->m_3dSubtitlePlane = std::atoi(tag->value);
           }
 
-          if (m_pInput->IsStreamType(DVDSTREAM_TYPE_BLURAY)) {
-            st->m_3dSubtitlePlane = std::static_pointer_cast<CDVDInputStreamBluray>(m_pInput)->Get3dSubtitlePlane(pStream->id);
-          }
+#ifdef HAVE_LIBBLURAY
+          if (m_pInput->IsStreamType(DVDSTREAM_TYPE_BLURAY))
+            st->m_3dSubtitlePlane =
+                std::static_pointer_cast<CDVDInputStreamBluray>(m_pInput)->Get3dSubtitlePlane(
+                    pStream->id);
+#endif
 
           CLog::Log(LOGDEBUG, "{} - 3d subtitle plane = #{}", __FUNCTION__, st->m_3dSubtitlePlane);
           break;
@@ -4111,7 +4178,7 @@ void CDVDDemuxFFmpeg::ProbeInitialHdrMetadata()
 {
   std::lock_guard lock(m_critSection);
 
-  if (m_aborted.load(std::memory_order_relaxed))
+  if (IsAbortRequested())
     return;
 
   struct ProbeCandidate

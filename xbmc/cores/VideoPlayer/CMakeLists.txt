@@ -13,6 +13,7 @@ set(SOURCES AudioSinkAE.cpp
             VideoPlayerAudio.cpp
             VideoPlayerAudioID3.cpp
             VideoPlayerRadioRDS.cpp
+            VideoPlayerStreamLifecycle.cpp
             VideoPlayerSubtitle.cpp
             VideoPlayerTeletext.cpp
             VideoPlayerVideo.cpp
@@ -35,8 +36,10 @@ set(HEADERS AudioSinkAE.h
             VideoPlayerAudio.h
             VideoPlayerAudioID3.h
             VideoPlayerRadioRDS.h
+            VideoPlayerStreamLifecycle.h
             VideoPlayerSubtitle.h
             VideoPlayerTeletext.h
+            VideoPlayerTiming.h
             VideoPlayerVideo.h
             VideoReferenceClock.h
             Interface/StreamInfo.h

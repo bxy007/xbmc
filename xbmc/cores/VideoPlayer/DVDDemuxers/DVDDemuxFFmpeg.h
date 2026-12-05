@@ -25,7 +25,6 @@ extern "C" {
 }
 
 class CDVDDemuxFFmpeg;
-class CDVDInputStreamFFmpeg;
 class CURL;
 struct BlurayPipClip;
 
@@ -140,6 +139,7 @@ protected:
   void AddStream(int streamIdx, CDemuxStream* stream);
   void CreateStreams(unsigned int program = UINT_MAX, bool probeDynamicHdr = false);
   void DisposeStreams();
+  bool IsAbortRequested() const;
   void ParsePacket(AVPacket* pkt);
   TRANSPORT_STREAM_STATE TransportStreamAudioState();
   TRANSPORT_STREAM_STATE TransportStreamVideoState();
@@ -207,7 +207,6 @@ protected:
   XbmcThreads::EndTime<> m_timeout;
   std::atomic<bool> m_aborted{false};
   std::shared_ptr<CDVDInputStream::IMenus> m_menuInterface;
-  std::shared_ptr<CDVDInputStreamFFmpeg> m_ffmpegInput;
 
   // Due to limitations of ffmpeg, we only can detect a program change
   // with a packet. This struct saves the packet for the next read and

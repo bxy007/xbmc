@@ -18,6 +18,7 @@
 #include "IVideoPlayer.h"
 #include "VideoPlayerAudioID3.h"
 #include "VideoPlayerRadioRDS.h"
+#include "VideoPlayerStreamLifecycle.h"
 #include "VideoPlayerSubtitle.h"
 #include "VideoPlayerTeletext.h"
 #include "cores/IPlayer.h"
@@ -266,7 +267,8 @@ class CJobQueue;
 class CVideoPlayerHwRenderThread;
 
 class CVideoPlayer : public IPlayer, public CThread, public IVideoPlayer,
-                     public IDispResource, public IRenderLoop, public IRenderMsg
+                     public IDispResource, public IRenderLoop, public IRenderMsg,
+                     private CVideoPlayerStreamLifecycle
 {
 private:
   void SetAVChange(std::string from) const;
@@ -535,11 +537,13 @@ protected:
   void CheckStreamChanges(CCurrentStream& current, CDemuxStream* stream);
 
   bool OpenInputStream();
+  bool CheckOpenCancellation(uint64_t pvrSwitch);
   enum class DemuxOpenResult
   {
     OPENED,
     WAITING,
-    FAILED
+    FAILED,
+    CANCELLED
   };
   DemuxOpenResult OpenDemuxStream();
   bool SkipExpiredStill();
@@ -570,12 +574,8 @@ protected:
 
   CFileItem m_item;
   CPlayerOptions m_playerOptions;
-  std::atomic<bool> m_bAbortRequest;
   bool m_parseCaptions{false};
   bool m_subtitleDemuxerEof{false};
-  std::shared_ptr<CDVDInputStream::IMenus> m_menus;
-  bool m_error;
-  std::atomic_bool m_bCloseRequest;
 
   bool m_brokenFileNotified = false;
   bool m_brokenFileStallStarveLogged = false;
@@ -682,7 +682,6 @@ protected:
   CDVDOverlayContainer m_overlayContainer;
   std::shared_ptr<CDVDMenuPlane> m_menuPlane;
 
-  std::shared_ptr<CDVDInputStream> m_pInputStream;
   //! written on the player thread, read by SetVideoSettings from any thread
   std::atomic<bool> m_blurayMenu{false};
   bool m_navTail{false};
@@ -693,9 +692,6 @@ protected:
   bool m_navStopped{false};
   bool m_discAudioPick{false};
   bool m_discSubtitlePending{false};
-  std::unique_ptr<CDVDDemux> m_pDemuxer;
-  std::shared_ptr<CDVDDemux> m_pSubtitleDemuxer;
-  std::unordered_map<int64_t, std::shared_ptr<CDVDDemux>> m_subtitleDemuxerMap;
   std::unique_ptr<CDVDDemuxCC> m_pCCDemuxer;
 
   std::multimap<double, DemuxPacket*> m_subtitleSeekCache;
@@ -707,8 +703,6 @@ protected:
   int64_t m_subtitleSeekCacheDemuxerId{-1};
   size_t m_subtitleSeekCacheBytes{0};
   bool m_subtitleSeekRecallFromFile{false};
-  std::shared_ptr<CDVDInputStream> m_pSubtitleCatchupInput;
-  std::shared_ptr<CDVDDemux> m_pSubtitleCatchupDemuxer;
 
   CRenderManager m_renderManager;
 

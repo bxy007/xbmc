@@ -206,16 +206,22 @@ bool CInputStreamAddon::Open()
 
 void CInputStreamAddon::Close()
 {
-  if (m_ifc.inputstream->toAddon->close)
+  if (!m_ifc.inputstream)
+    return;
+
+  if (m_ifc.inputstream->toAddon && m_ifc.inputstream->toAddon->close)
     m_ifc.inputstream->toAddon->close(m_ifc.inputstream);
   DestroyInstance();
 
-  // Delete "C" interface structures
-  delete m_ifc.inputstream->toAddon;
-  delete m_ifc.inputstream->toKodi;
-  delete m_ifc.inputstream->props;
-  delete m_ifc.inputstream;
-  m_ifc.inputstream = nullptr;
+  if (m_ifc.inputstream)
+  {
+    // Delete "C" interface structures. The individual tables can be null.
+    delete m_ifc.inputstream->toAddon;
+    delete m_ifc.inputstream->toKodi;
+    delete m_ifc.inputstream->props;
+    delete m_ifc.inputstream;
+    m_ifc.inputstream = nullptr;
+  }
 }
 
 bool CInputStreamAddon::IsEOF()
@@ -615,12 +621,18 @@ bool CInputStreamAddon::SeekTime(double time, bool backward, double* startpts)
 
 void CInputStreamAddon::AbortDemux()
 {
+  if (!m_ifc.inputstream || !m_ifc.inputstream->toAddon)
+    return;
+
   if (m_ifc.inputstream->toAddon->demux_abort)
     m_ifc.inputstream->toAddon->demux_abort(m_ifc.inputstream);
 }
 
 void CInputStreamAddon::FlushDemux()
 {
+  if (!m_ifc.inputstream || !m_ifc.inputstream->toAddon)
+    return;
+
   if (m_ifc.inputstream->toAddon->demux_flush)
     m_ifc.inputstream->toAddon->demux_flush(m_ifc.inputstream);
 }

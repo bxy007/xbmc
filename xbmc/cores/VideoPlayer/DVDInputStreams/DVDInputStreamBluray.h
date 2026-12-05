@@ -271,7 +271,7 @@ public:
   }
   bool ExtentionAbortRequested() override
   {
-    return m_extAbortRequested.load(std::memory_order_relaxed);
+    return Aborted();
   }
 
 protected:
@@ -438,7 +438,6 @@ protected:
   bool                m_bMVCPlayback = false;
   std::atomic<bool>   m_stereoUnrecoverable{false};
   std::atomic<bool>   m_stereoResyncRequested{false};
-  std::atomic<bool>   m_extAbortRequested{false};
   int                 m_nMVCSubPathIndex = 0;
   BLURAY_CLIP_INFO*   m_nMVCClip = nullptr;
   bool                m_bFlipEyes = false;

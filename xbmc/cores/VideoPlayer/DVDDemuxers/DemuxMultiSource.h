@@ -11,7 +11,9 @@
 #include "DVDDemux.h"
 #include "DVDInputStreams/InputStreamMultiSource.h"
 
+#include <atomic>
 #include <map>
+#include <mutex>
 #include <queue>
 #include <string>
 #include <utility>
@@ -57,6 +59,8 @@ private:
   void Dispose();
   void SetMissingStreamDetails(const DemuxPtr& demuxer) const;
 
+  mutable std::mutex m_demuxerMutex;
+  std::atomic<bool> m_aborted{false};
   std::shared_ptr<InputStreamMultiStreams> m_pInput = nullptr;
   std::map<DemuxPtr, InputStreamPtr> m_DemuxerToInputStreamMap;
   DemuxQueue m_demuxerQueue;

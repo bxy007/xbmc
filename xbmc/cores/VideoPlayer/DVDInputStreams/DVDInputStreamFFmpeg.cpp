@@ -27,18 +27,13 @@ CDVDInputStreamFFmpeg::~CDVDInputStreamFFmpeg()
 
 bool CDVDInputStreamFFmpeg::IsEOF()
 {
-  if(m_aborted)
-    return true;
-  else
-    return false;
+  return Aborted();
 }
 
 bool CDVDInputStreamFFmpeg::Open()
 {
-  if (!CDVDInputStream::Open())
+  if (Aborted() || !CDVDInputStream::Open())
     return false;
-
-  m_aborted = false;
 
   if (StringUtils::CompareNoCase(m_item.GetDynPath(), "udp://", 6) == 0 ||
       StringUtils::CompareNoCase(m_item.GetDynPath(), "rtp://", 6) == 0)
