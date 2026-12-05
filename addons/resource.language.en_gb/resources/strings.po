@@ -24873,7 +24873,7 @@ msgstr ""
 #. "Dolby Vision VS10"
 #: system/settings/settings.xml
 msgctxt "#60052"
-msgid "Convert non-10-bit SDR video using VS10 to the selected output format. SDR BT.2020 content always bypasses VS10 to preserve the original colour gamut."
+msgid "Choose how non-10-bit (typically 8-bit) SDR video is output: pass through in original format or map via VS10. SDR BT.2020 bypasses VS10 when set to Map to SDR to preserve its colour gamut."
 msgstr ""
 
 #. "Dolby Vision VS10"
@@ -24885,7 +24885,7 @@ msgstr ""
 #. "Dolby Vision VS10"
 #: system/settings/settings.xml
 msgctxt "#60054"
-msgid "Convert 10-bit SDR video using VS10 to the selected output format. SDR BT.2020 content always bypasses VS10 to preserve the original colour gamut."
+msgid "Choose how 10-bit SDR video is output: pass through in original format or map via VS10. SDR BT.2020 bypasses VS10 when set to Map to SDR to preserve its colour gamut."
 msgstr ""
 
 #. "Dolby Vision VS10"
@@ -24897,7 +24897,7 @@ msgstr ""
 #. "Dolby Vision VS10"
 #: system/settings/settings.xml
 msgctxt "#60056"
-msgid "Convert HDR10 video using VS10 to the selected output format (also applies to PQ HDR Vivid when not converted to Dolby Vision and no native output is used)."
+msgid "Choose how HDR10 video is output: pass through in original format or map via VS10. Also used by HDR10+ and PQ HDR Vivid when discarding dynamic metadata or falling back to the base layer."
 msgstr ""
 
 #. "Dolby Vision VS10"
@@ -24909,7 +24909,7 @@ msgstr ""
 #. "Dolby Vision VS10"
 #: system/settings/settings.xml
 msgctxt "#60058"
-msgid "Convert HDR10+ video using VS10 to the selected output format (uses static HDR10 base layer only, without HDR10+ dynamic metadata)."
+msgid "Choose how HDR10+ video is output: pass through in original format or map via VS10 (legacy kernel mode uses the static HDR10 base layer without HDR10+ dynamic metadata)."
 msgstr ""
 
 #. "Dolby Vision VS10"
@@ -24921,7 +24921,7 @@ msgstr ""
 #. "Dolby Vision VS10"
 #: system/settings/settings.xml
 msgctxt "#60060"
-msgid "Convert HLG video using VS10 to the selected output format (processed by VS10 as SDR; also applies to HLG HDR Vivid when not converted to Dolby Vision and no native output is used)."
+msgid "Choose how HLG video is output: pass through in original format or map via VS10. Also used by HLG HDR Vivid when discarding dynamic metadata or falling back to the base layer."
 msgstr ""
 
 #. "Dolby Vision VS10"
@@ -24933,7 +24933,7 @@ msgstr ""
 #. "Dolby Vision VS10"
 #: system/settings/settings.xml
 msgctxt "#60062"
-msgid "Convert Dolby Vision video using VS10 to the selected output format."
+msgid "Choose how Dolby Vision video is output: keep original Dolby Vision output or map via VS10 to HDR10 or SDR."
 msgstr ""
 
 #. "Dolby Vision VS10"
@@ -26224,7 +26224,7 @@ msgstr ""
 #. "Dolby Vision VS10 SDR Target Peak Brightness"
 #: system/settings/settings.xml
 msgctxt "#60633"
-msgid "Ceiling for the assumed source peak of the SDR brightness boost. Titles whose actual content peak (MaxCLL) is below it get the full no-clipping Auto boost; brighter titles are treated as peaking here, so their content above it clips. Lower is brighter. Also used directly for titles without peak metadata."
+msgid "Maximum assumed source peak for Manual SDR brightness boost. Titles with MaxCLL below this ceiling get full boost without highlight clipping; brighter titles are capped here and highlights above it clip. Also used directly when peak metadata is absent. Lower values are brighter."
 msgstr ""
 
 #. Audio channel layout name shown in the "Number of channels" setting
@@ -26260,7 +26260,7 @@ msgstr ""
 #. Dolby Vision VS10 SDR brightness boost
 #: system/settings/settings.xml
 msgctxt "#60639"
-msgid "Brighten Dolby Vision and HDR10 mapped to SDR. Auto uses MaxCLL if present. Off keeps the original mapping.[CR]Manual sets a source peak cap even without metadata. Highlights above it clip. HLG is unaffected."
+msgid "Brighten PQ HDR (Dolby Vision, HDR10, HDR10+, PQ HDR Vivid) mapped to SDR via VS10. Off keeps the original mapping; Auto boosts using MaxCLL when present.[CR]Manual caps the assumed source peak even without metadata; highlights above it clip. HLG is unaffected."
 msgstr ""
 
 #. Spinner option for the VS10 SDR brightness boost: disabled
@@ -27080,7 +27080,7 @@ msgid "Configure VS10 conversion engine"
 msgstr ""
 
 msgctxt "#69412"
-msgid "Configure VS10 output target format for each source video type (SDR, HDR10, HDR10+, HLG, Dolby Vision) and SDR conversion brightness boost."
+msgid "Configure output modes (original pass-through or VS10 mapping) for each source format (SDR, HDR10, HLG, Dolby Vision, HDR10+, HDR Vivid), plus SDR conversion brightness boost."
 msgstr ""
 
 msgctxt "#69415"
@@ -27232,7 +27232,7 @@ msgid "BT.2020 (WCG SDR)"
 msgstr ""
 
 msgctxt "#69455"
-msgid "Output target by source format"
+msgid "Output mode by source format"
 msgstr ""
 
 msgctxt "#69456"
@@ -27308,7 +27308,7 @@ msgid "Generate dynamic RPU before VS10 for HDR10 (L1/L5)"
 msgstr ""
 
 msgctxt "#69477"
-msgid "Generate per-frame L1/L5 for HEVC/AV1 HDR10 mapped to Dolby Vision, HDR10 or SDR.[CR]Reopen the video after enabling. With it enabled at startup, switching works live. L5 follows Display-Led settings."
+msgid "Analyze HEVC/AV1 HDR10 frames to generate dynamic L1/L5 for VS10 mapping to Dolby Vision, HDR10, or SDR.[CR]Reopen the video if enabled mid-playback; when enabled before playback starts, switching works live. L5 passthrough and auto-zeroing follow Display-Led Level 5 settings."
 msgstr ""
 
 msgctxt "#69478"
@@ -27512,7 +27512,7 @@ msgid "Requested output unavailable"
 msgstr ""
 
 msgctxt "#69528"
-msgid "Choose how VS10 estimates peak brightness from HDR10+ metadata during conversion."
+msgid "Choose the algorithm VS10 uses to estimate scene peak brightness from HDR10+ dynamic metadata during mapping."
 msgstr ""
 
 msgctxt "#69529"
@@ -27596,7 +27596,7 @@ msgid "Generate dynamic RPU before HDR10 enters VS10 (L1/L5)"
 msgstr ""
 
 msgctxt "#69549"
-msgid "Original format requires display support for this dynamic HDR format. Discarding the metadata uses the HDR10 or HLG output setting for the base layer. Mapping uses the source dynamic metadata when available."
+msgid "Original format requires display support for this dynamic HDR format. Discarding metadata ignores it and follows the base-layer HDR10 or HLG output mode. Mapping via VS10 uses the source dynamic metadata when available."
 msgstr ""
 
 msgctxt "#69550"
