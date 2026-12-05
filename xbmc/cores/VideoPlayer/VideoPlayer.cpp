@@ -1261,7 +1261,7 @@ void CVideoPlayer::OpenDefaultStreams(bool reset, uint64_t pvrSwitch)
   if (!valid)
   {
     if (pvrSwitch)
-      m_VideoPlayerVideo->CancelPvrSwitch("channel has no playable video");
+      m_VideoPlayerVideo->CancelPvrSwitch(pvrSwitch, "channel has no playable video");
     CloseStream(m_CurrentVideo, true);
     m_processInfo->ResetVideoCodecInfo();
   }
@@ -1931,7 +1931,7 @@ void CVideoPlayer::Prepare(uint64_t pvrSwitch)
   if (!OpenInputStream())
   {
     if (pvrSwitch)
-      m_VideoPlayerVideo->CancelPvrSwitch("channel input open failed");
+      m_VideoPlayerVideo->CancelPvrSwitch(pvrSwitch, "channel input open failed");
     m_bAbortRequest = true;
     m_error = true;
     return;
@@ -1969,7 +1969,7 @@ void CVideoPlayer::Prepare(uint64_t pvrSwitch)
   if (OpenDemuxStream() == DemuxOpenResult::FAILED)
   {
     if (pvrSwitch)
-      m_VideoPlayerVideo->CancelPvrSwitch("channel demux open failed");
+      m_VideoPlayerVideo->CancelPvrSwitch(pvrSwitch, "channel demux open failed");
     m_bAbortRequest = true;
     m_error = true;
     return;
@@ -4817,12 +4817,12 @@ void CVideoPlayer::HandleMessages()
         pvrSwitch = m_VideoPlayerVideo->BeginPvrSwitch();
         if (m_bCloseRequest || m_bAbortRequest)
         {
-          m_VideoPlayerVideo->CancelPvrSwitch("stop during channel switch", true);
+          m_VideoPlayerVideo->CancelPvrSwitch(pvrSwitch, "stop during channel switch", true);
           pvrSwitch = 0;
         }
         else if (m_displayLost)
         {
-          m_VideoPlayerVideo->CancelPvrSwitch("display loss during channel switch");
+          m_VideoPlayerVideo->CancelPvrSwitch(pvrSwitch, "display loss during channel switch");
           pvrSwitch = 0;
         }
       }

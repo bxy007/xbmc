@@ -334,6 +334,7 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
   m_vc1Parser.reset();
   m_mpeg2_sequence.reset();
   m_h264_sequence.reset();
+  m_pvrSps = {};
   m_hints = hints;
   m_hints.pClock = hints.pClock;
 
@@ -437,6 +438,8 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
       // under streamers can have issues when seeking.
       if (m_hints.extradata && m_hints.extradata.GetData()[0] == 1)
       {
+        if (m_hints.extradata.GetSize() > 4)
+          m_nalLengthSize = (m_hints.extradata.GetData()[4] & 0x3) + 1;
         m_bitstream = std::make_unique<CBitstreamConverter>(m_hints);
         m_bitstream->Open(true);
         m_bitstream->ResetStartDecode();
@@ -776,6 +779,7 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
   }
 
   m_aspect_ratio = m_hints.aspect;
+  m_pvrSps = ReadPvrExtradata();
 
   m_Codec = std::make_shared<CAMLCodec>(m_processInfo, m_hints, manageHdr);
   if (!m_Codec)
@@ -867,7 +871,7 @@ void CDVDVideoCodecAmlogic::Close(void)
 
   m_opened = false;
   m_openFailed = false;
-  m_pvrHeadersChecked = false;
+  m_pvrSps = {};
 
   m_freePackages.clear();
   m_last_added = true;
@@ -1309,15 +1313,10 @@ bool CDVDVideoCodecAmlogic::DualLayerConvert(uint8_t *pData, uint32_t iSize, con
 
 bool CDVDVideoCodecAmlogic::SingleLayerConvert(uint8_t* data,
                                                uint32_t size,
-                                               const DemuxPacket& packet,
-                                               bool checkPvrSignal)
+                                               const DemuxPacket& packet)
 {
   if (!m_bitstream->Convert(data, size, packet.pts))
     return false;
-
-  if (checkPvrSignal && m_Codec->HasPendingPvrSwitch())
-    CheckPvrVideoSignal(CBitstreamConverter::H26xAnnexBVideoSignal(
-        m_hints.codec, m_bitstream->GetConvertBuffer(), m_bitstream->GetConvertSize()));
 
   if (!m_bitstream->CanStartDecode())
   {
@@ -2051,36 +2050,22 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
 
   if (pData)
   {
-    if (!m_pvrHeadersChecked && packet.iSize > 0 && m_Codec && m_Codec->HasPendingPvrSwitch())
+    if (packet.iSize > 0 && m_last_added && !m_hints.cryptoSession &&
+        (m_hints.codec == AV_CODEC_ID_H264 || m_hints.codec == AV_CODEC_ID_HEVC))
     {
-      m_pvrHeadersChecked = true;
-      const auto* extra = m_hints.extradata.GetData();
-      const size_t size = m_hints.extradata.GetSize();
-      H26xVideoSignal signal;
-      if (m_hints.codec == AV_CODEC_ID_HEVC && size && extra[0] == 1)
-        CBitstreamConverter::hevc_extract_sps_vui_transfer(extra, size, &signal);
-      else
-        signal = CBitstreamConverter::H26xAnnexBVideoSignal(m_hints.codec, extra, size);
-      CheckPvrVideoSignal(signal);
-    }
-
-    const bool checkPvr = packet.iSize > 0 && m_Codec && m_Codec->HasPendingPvrSwitch();
-    if (checkPvr)
-    {
-      if (packet.isDualStream)
+      const bool pending = m_Codec && m_Codec->HasPendingPvrSwitch();
+      // Scan the original access unit before conversion can strip SEI or RPUs.
+      auto signal = CBitstreamConverter::H26xPacketVideoSignal(
+          m_hints.codec, pData, iSize, m_nalLengthSize, pending);
+      if (pending && packet.isDualStream)
         m_Codec->RejectPvrFrame();
-      else if (PacketHasHdr10PlusSideData(packet))
-        m_Codec->RejectPvrFrame(StreamHdrType::HDR_TYPE_HDR10PLUS, AVCOL_TRC_SMPTE2084);
-      else if (m_hints.codec == AV_CODEC_ID_HEVC && m_nalLengthSize)
+      if (pending && signal.hdr != StreamHdrType::HDR_TYPE_DOLBYVISION &&
+          PacketHasHdr10PlusSideData(packet))
       {
-        // Inspect the unconverted access unit for an RPU that the converter may strip.
-        AMLFrameMetadata metadata;
-        AMLLatchHevcDoviRpu(pData, iSize, m_nalLengthSize, metadata);
-        if (!metadata.doviRpu.empty())
-          m_Codec->RejectPvrFrame();
+        signal.hdr = StreamHdrType::HDR_TYPE_HDR10PLUS;
+        signal.transfer = AVCOL_TRC_SMPTE2084;
       }
-      else if (!m_bitstream || m_hints.codec == AV_CODEC_ID_HEVC)
-        CheckPvrVideoSignal(CBitstreamConverter::H26xAnnexBVideoSignal(m_hints.codec, pData, iSize));
+      CheckPvrVideoSignal(signal);
     }
 
     if (m_dualLayer && m_streamMeta.structure != "dt-dl")
@@ -2123,9 +2108,7 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
         }
         else
         {
-          const bool checkConvertedSignal =
-              checkPvr && (m_nalLengthSize || m_hints.codec == AV_CODEC_ID_H264);
-          if (!SingleLayerConvert(pData, iSize, packet, checkConvertedSignal))
+          if (!SingleLayerConvert(pData, iSize, packet))
           {
             m_pendingMeta = m_streamMeta;
             return true;
@@ -2250,6 +2233,12 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
                                 m_stripHdr10Plus ? nullptr : hdr10plus,
                                 m_stripHdr10Plus ? 0 : hdr10plusSize,
                                 avs2 ? &needsReset : nullptr);
+  if (!m_last_added && m_opened && !m_Codec->IsOpen())
+  {
+    ReplaceFailedDecoder();
+    Reset();
+    return true;
+  }
   if (needsReset)
   {
     Reset();
@@ -2385,18 +2374,52 @@ void CDVDVideoCodecAmlogic::Reset(void)
 
 bool CDVDVideoCodecAmlogic::CanKeepPvrFrame() const
 {
-  return !m_dualLayer && m_Codec && m_Codec->CanKeepPvrFrame();
+  if (m_dualLayer || !m_Codec || !m_Codec->CanKeepPvrFrame())
+    return false;
+  if (!m_pvrSps.spsParsed)
+    return true;
+
+  const bool validBitDepth = m_pvrSps.bitDepth == 8 ||
+                             (m_hints.codec == AV_CODEC_ID_HEVC && m_pvrSps.bitDepth == 10);
+  const bool primariesMatch = m_pvrSps.primaries == AVCOL_PRI_UNSPECIFIED ||
+                              m_pvrSps.bt2020 == (m_hints.colorPrimaries == AVCOL_PRI_BT2020);
+  return validBitDepth && primariesMatch && m_pvrSps.chromaFormat == 1 &&
+         m_pvrSps.hdr == StreamHdrType::HDR_TYPE_NONE &&
+         m_pvrSps.transfer != AVCOL_TRC_SMPTE2084 && m_pvrSps.transfer != AVCOL_TRC_ARIB_STD_B67 &&
+         CAMLCodec::CanKeepPvrFrame(m_hints, m_pvrSps.interlaced);
 }
 
 void CDVDVideoCodecAmlogic::SetPvrSwitch(uint64_t generation)
 {
   m_Codec->SetPvrSwitch(generation);
-  m_pvrHeadersChecked = false;
+  m_pvrSps = {};
+  CheckPvrVideoSignal(ReadPvrExtradata());
+}
+
+H26xVideoSignal CDVDVideoCodecAmlogic::ReadPvrExtradata() const
+{
+  if (m_hints.cryptoSession)
+    return {};
+  const auto* extra = m_hints.extradata.GetData();
+  const size_t size = m_hints.extradata.GetSize();
+  if (m_hints.codec == AV_CODEC_ID_HEVC && size && extra[0] == 1)
+  {
+    H26xVideoSignal signal;
+    if (const auto transfer = CBitstreamConverter::hevc_extract_sps_vui_transfer(extra, size, &signal))
+      signal.transfer = static_cast<AVColorTransferCharacteristic>(*transfer);
+    return signal;
+  }
+  return CBitstreamConverter::H26xAnnexBVideoSignal(m_hints.codec, extra, size);
 }
 
 void CDVDVideoCodecAmlogic::CheckPvrVideoSignal(const H26xVideoSignal& signal)
 {
-  if (!m_opened && signal.bitDepth)
+  if (signal.spsParsed)
+    m_pvrSps = signal;
+  if (!m_Codec || !m_Codec->HasPendingPvrSwitch())
+    return;
+
+  if (!m_opened && signal.spsParsed)
     m_hints.bitdepth = signal.bitDepth;
 
   auto hdr = signal.hdr;
@@ -2407,7 +2430,7 @@ void CDVDVideoCodecAmlogic::CheckPvrVideoSignal(const H26xVideoSignal& signal)
     else if (signal.transfer == AVCOL_TRC_ARIB_STD_B67)
       hdr = StreamHdrType::HDR_TYPE_HLG;
   }
-  const bool hasVuiPrimaries = signal.primaries != AVCOL_PRI_UNSPECIFIED;
+  const bool hasVuiPrimaries = signal.spsParsed && signal.primaries != AVCOL_PRI_UNSPECIFIED;
   const bool primariesMismatch =
       hasVuiPrimaries &&
       ((signal.primaries == AVCOL_PRI_BT2020) != (m_hints.colorPrimaries == AVCOL_PRI_BT2020));
@@ -2416,13 +2439,20 @@ void CDVDVideoCodecAmlogic::CheckPvrVideoSignal(const H26xVideoSignal& signal)
 
   if (hdr == StreamHdrType::HDR_TYPE_DOLBYVISION)
     m_Codec->RejectPvrFrame(); // Leave source configuration to the normal DoVi parser.
-  else if (hdr != StreamHdrType::HDR_TYPE_NONE || signal.interlaced || primariesMismatch ||
-           signal.chromaFormat != 1 || !CanKeepPvrFrame())
+  else if (hdr != StreamHdrType::HDR_TYPE_NONE || !CanKeepPvrFrame())
   {
     const std::optional<bool> bt2020 =
         hasVuiPrimaries ? std::optional<bool>(signal.primaries == AVCOL_PRI_BT2020) : std::nullopt;
     m_Codec->RejectPvrFrame(hdr, signal.transfer, bt2020);
   }
+}
+
+void CDVDVideoCodecAmlogic::ReplaceFailedDecoder()
+{
+  // Queued pictures still refer to the closed decoder and cannot release frames
+  // against the next capture queue, which restarts its buffer indices at zero.
+  m_Codec = m_Codec->CreateReplacement();
+  m_opened = false;
 }
 
 void CDVDVideoCodecAmlogic::ResetForPvrSwitch(uint64_t generation)
@@ -2436,8 +2466,13 @@ void CDVDVideoCodecAmlogic::ResetForPvrSwitch(uint64_t generation)
   }
   else if (m_hints.codec == AV_CODEC_ID_CAVS)
     RestoreCavsSequence();
-  if (!m_Codec->Reset(generation) && m_hints.codec == AV_CODEC_ID_CAVS)
-    m_cavsFallback = true;
+  if (!m_Codec->Reset(generation, generation && CanKeepPvrFrame()))
+  {
+    if (m_hints.codec == AV_CODEC_ID_CAVS)
+      m_cavsFallback = true;
+    else
+      ReplaceFailedDecoder();
+  }
 
   m_last_added = true;
   m_openFailed = false;

@@ -24,6 +24,7 @@
 #include <deque>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 
 extern "C" {
 #include <amcodec/codec.h>
@@ -265,11 +266,13 @@ public:
 
   bool          OpenDecoder(bool restart, bool cavsFrameMode = false);
   void          CloseDecoder(bool restart);
-  bool          Reset(uint64_t pvrSwitch = 0);
+  bool          IsOpen() const { return m_opened; }
+  std::shared_ptr<CAMLCodec> CreateReplacement() const;
+  bool          Reset(uint64_t pvrSwitch = 0, bool allowPvrKeep = true);
   void          Abort();
   bool          CanKeepPvrFrame() const;
-  static bool   CanKeepPvrFrame(const CDVDStreamInfo& hints);
-  void          SetPvrSwitch(uint64_t generation) { m_incomingPvrSwitch = generation; }
+  static bool   CanKeepPvrFrame(const CDVDStreamInfo& hints, bool interlaced = false);
+  void          SetPvrSwitch(uint64_t generation);
   bool          HasPendingPvrSwitch() const;
   void          RejectPvrFrame(StreamHdrType hdr = StreamHdrType::HDR_TYPE_NONE,
                                AVColorTransferCharacteristic transfer = AVCOL_TRC_UNSPECIFIED,
@@ -310,6 +313,9 @@ private:
   void          SetPollDevice(int device);
   void          SetVideoRect(const CRect& dst);
   bool          CanKeepPvrOutput(uint64_t outputGeneration) const;
+  static AML::PlaybackResources CancelHeldFrame(uint64_t generation, const char* reason);
+  static AML::PlaybackResources CheckPvrSwitchLocked(uint64_t generation);
+  void          CloseDecoderSession(bool releasePlayback);
   void          ClosePlaybackResources();
   void          OpenPlaybackOutput();
   void          ReleasePrimaryProvider();
@@ -343,8 +349,12 @@ private:
   bool             m_presentable{false}; // Protected by the VD1 submission lock.
   bool             m_fullSource{false};
   bool             m_canKeepCaptureFrame{false};
+  bool             m_captureInterlaced{false};
+  bool             m_awaitingFirstToggle{false};
   uint64_t         m_outgoingPvrSwitch{0};
-  std::atomic_uint64_t m_incomingPvrSwitch{0};
+  uint64_t         m_incomingPvrSwitch{0};
+  // Keep the presentation fence's identity after clearing a completed or canceled handoff.
+  uint64_t         m_presentationPvrSwitch{0};
   AML::PlaybackResources m_playback;
   bool             m_fieldRateHeld = false;
   bool             m_drain = false;

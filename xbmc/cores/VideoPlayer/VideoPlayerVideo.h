@@ -62,6 +62,7 @@ public:
   bool OpenStream(CDVDStreamInfo hint, uint64_t pvrSwitch);
   uint64_t BeginPvrSwitch();
   void CancelPvrSwitch(const char* reason, bool stopPresenting = false);
+  void CancelPvrSwitch(uint64_t generation, const char* reason, bool stopPresenting = false);
   void PvrDisplayLost();
   void PvrDisplayReset();
   void CloseStream(bool bWaitForBuffers) override;
@@ -147,6 +148,7 @@ protected:
   int m_telecineTwoFieldPackets;
   std::chrono::steady_clock::time_point m_telecineProbeStart;
   std::string m_vfmt;
+  int m_vfmtCheckCount{0};
   int m_iLateFrames;
   int m_iDroppedFrames;
   int m_iDroppedRequest;

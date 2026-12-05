@@ -39,6 +39,8 @@ typedef struct
   const uint8_t* end;
   int head;
   uint64_t cache;
+  int zeroBytes;
+  bool error;
 } nal_bitstream;
 
 typedef struct mpeg2_sequence
@@ -61,6 +63,7 @@ typedef struct h264_sequence
 
 struct H26xVideoSignal
 {
+  bool spsParsed{false};
   int bitDepth{0};
   int chromaFormat{1}; // 4:2:0
   bool interlaced{false};
@@ -259,6 +262,11 @@ public:
                                                               size_t size,
                                                               H26xVideoSignal* signal = nullptr);
   static H26xVideoSignal H26xAnnexBVideoSignal(AVCodecID codec, const uint8_t* data, size_t size);
+  static H26xVideoSignal H26xPacketVideoSignal(AVCodecID codec,
+                                              const uint8_t* data,
+                                              size_t size,
+                                              unsigned int nalLengthSize,
+                                              bool inspectHdr);
 
 protected:
   void InvalidateDoViCache() {

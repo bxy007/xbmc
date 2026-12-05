@@ -115,7 +115,8 @@ CVideoPlayerVideo::CVideoPlayerVideo(
 , m_messageParent(parent)
 , m_pvrSwitchWatchdog([this] {
 #ifdef HAS_LIBAMCODEC
-    CAMLCodec::CheckPvrSwitch(m_latestPvrSwitch.load());
+    if (!CAMLCodec::CheckPvrSwitch(m_latestPvrSwitch.load()))
+      m_pvrSwitchWatchdog.Stop(false);
 #endif
   })
 , m_renderManager(renderManager)
@@ -165,7 +166,7 @@ uint64_t CVideoPlayerVideo::BeginPvrSwitch()
   m_pvrSwitchWatchdog.Stop(true);
   const uint64_t generation = CAMLCodec::BeginPvrSwitch();
   m_latestPvrSwitch = generation;
-  if (!m_pvrSwitchWatchdog.Start(AML::VideoHandoff::TIMEOUT))
+  if (!m_pvrSwitchWatchdog.Start(250ms, true))
   {
     CAMLCodec::CancelPvrSwitch(generation, "watchdog could not start");
     return 0;
@@ -178,9 +179,15 @@ uint64_t CVideoPlayerVideo::BeginPvrSwitch()
 
 void CVideoPlayerVideo::CancelPvrSwitch(const char* reason, bool stopPresenting)
 {
+  CancelPvrSwitch(m_latestPvrSwitch.load(), reason, stopPresenting);
+}
+
+void CVideoPlayerVideo::CancelPvrSwitch(uint64_t generation, const char* reason, bool stopPresenting)
+{
 #ifdef HAS_LIBAMCODEC
-  CAMLCodec::CancelPvrSwitch(m_latestPvrSwitch.load(), reason, stopPresenting);
+  CAMLCodec::CancelPvrSwitch(generation, reason, stopPresenting);
 #else
+  (void)generation;
   (void)reason;
   (void)stopPresenting;
 #endif
@@ -189,6 +196,8 @@ void CVideoPlayerVideo::CancelPvrSwitch(const char* reason, bool stopPresenting)
 void CVideoPlayerVideo::CancelDecoderPvrSwitch(const char* reason)
 {
 #ifdef HAS_LIBAMCODEC
+  if (m_flushedPvrSwitch && m_flushedPvrSwitch != m_decoderPvrSwitch)
+    CAMLCodec::CancelPvrSwitch(m_flushedPvrSwitch, reason);
   CAMLCodec::CancelPvrSwitch(m_decoderPvrSwitch, reason);
 #else
   (void)reason;
@@ -269,10 +278,6 @@ bool CVideoPlayerVideo::OpenStream(CDVDStreamInfo hint, uint64_t pvrSwitch)
 
   if (m_messageQueue.IsInited())
   {
-#ifdef HAS_LIBAMCODEC
-    if (pvrSwitch && !CAMLCodec::CanKeepPvrFrame(hint))
-      CAMLCodec::CancelPvrSwitch(pvrSwitch, "replacement stream is incompatible");
-#endif
     {
       std::scoped_lock lock(m_codecMutex);
       if (m_pVideoCodec && !m_processInfo.IsVideoHwDecoder())
@@ -289,14 +294,6 @@ bool CVideoPlayerVideo::OpenStream(CDVDStreamInfo hint, uint64_t pvrSwitch)
         m_processInfo.ResetVideoCodecInfo();
     }
 
-#ifdef HAS_LIBAMCODEC
-    if (pvrSwitch)
-    {
-      const auto* aml = dynamic_cast<const CDVDVideoCodecAmlogic*>(codec.get());
-      if (!aml || !aml->CanKeepPvrFrame())
-        CAMLCodec::CancelPvrSwitch(pvrSwitch, "replacement codec is incompatible");
-    }
-#endif
     SendMessage(std::make_shared<CDVDMsgVideoCodecChange>(hint, std::move(codec), pvrSwitch, epoch),
                 0);
   }
@@ -409,20 +406,25 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint,
   }
 
 #ifdef HAS_LIBAMCODEC
-  if (pvrSwitch)
-  {
-    auto* aml = dynamic_cast<CDVDVideoCodecAmlogic*>(codec.get());
-    if (aml && aml->CanKeepPvrFrame())
+  const auto bindPvrCodec = [pvrSwitch](CDVDVideoCodec* replacement) {
+    auto* aml = dynamic_cast<CDVDVideoCodecAmlogic*>(replacement);
+    if (aml)
       aml->SetPvrSwitch(pvrSwitch);
-    else
+    if (!aml || !aml->CanKeepPvrFrame())
       CAMLCodec::CancelPvrSwitch(pvrSwitch, "replacement codec is incompatible");
-  }
-  else
+  };
+  if (!pvrSwitch)
     CAMLCodec::CancelPvrSwitch(epoch, "video stream changed");
+  else if (codec)
+    bindPvrCodec(codec.get());
+  else if (!CAMLCodec::CanKeepPvrFrame(hint))
+    CAMLCodec::CancelPvrSwitch(pvrSwitch, "replacement stream is incompatible");
 #else
   (void)epoch;
 #endif
-  if (!pvrSwitch && previous && previous->Reconfigure(hint))
+  const bool reconfigured = !pvrSwitch && !m_flushedPvrSwitch && previous &&
+                            previous->Reconfigure(hint);
+  if (reconfigured)
     codec = std::move(previous);
   previous.reset();
 
@@ -433,12 +435,23 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint,
     hint.pClock = m_pClock;
     hint.codecOptions |= CODEC_ALLOW_FALLBACK;
     codec = CDVDFactoryCodec::CreateVideoCodec(hint, m_processInfo);
+#ifdef HAS_LIBAMCODEC
+    if (pvrSwitch)
+      bindPvrCodec(codec.get());
+#endif
     if (!codec)
     {
       CLog::Log(LOGERROR, "CVideoPlayerVideo::OpenStream - could not open video codec");
       m_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_ABORT));
       StopThread();
     }
+  }
+
+  if (!reconfigured)
+  {
+    m_vfmt.clear();
+    m_vfmtCheckCount = codec && m_processInfo.IsVideoHwDecoder() ? 16 : 0;
+    m_renderManager.SetDeinterlaceDelay(0);
   }
 
   if (codec && hint.codec == AV_CODEC_ID_CAVS && hint.fpsrate_doubled &&
@@ -451,6 +464,7 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint,
     std::scoped_lock lock(m_codecMutex);
     m_pVideoCodec = std::move(codec);
   }
+  m_flushedPvrSwitch = 0;
   m_decoderPvrSwitch = pvrSwitch;
   m_hints = hint;
   m_telecineProbe = 0;
@@ -577,9 +591,6 @@ void CVideoPlayerVideo::Process()
   int iDropDirective;
   bool onlyPrioMsgs = false;
 
-  m_vfmt.clear();
-  int vfmtCheckCount = 0;
-
   m_picture.Reset();
   m_swBlockResetPending = true;
   m_videoStats.Start();
@@ -592,6 +603,8 @@ void CVideoPlayerVideo::Process()
   while (!m_bStop)
   {
 #ifdef HAS_LIBAMCODEC
+    if (m_flushedPvrSwitch && m_flushedPvrSwitch != m_decoderPvrSwitch)
+      CAMLCodec::CheckPvrSwitch(m_flushedPvrSwitch);
     if (m_decoderPvrSwitch)
       CAMLCodec::CheckPvrSwitch(m_decoderPvrSwitch);
 #endif
@@ -652,13 +665,16 @@ void CVideoPlayerVideo::Process()
     }
     else if (ret == MSGQ_TIMEOUT)
     {
+      if (m_flushedPvrSwitch)
+        continue;
+
       if (m_outputSate == OUTPUT_AGAIN &&
           m_picture.videoBuffer)
       {
         m_outputSate = OutputPicture(m_picture);
         if (m_processInfo.IsVideoHwDecoder())
         {
-          vfmtCheckCount = 16;
+          m_vfmtCheckCount = 16;
           LOG_THROTTLE_PERIODIC(LOGDEBUG, LOGVIDEO, 1000, "CVideoPlayerVideo - OUTPUT_AGAIN - vfmt, interlace should be checked.");
         }
         if (m_outputSate == OUTPUT_AGAIN)
@@ -746,7 +762,7 @@ void CVideoPlayerVideo::Process()
       logComponentM(LOGDEBUG, LOGVIDEO, "CVideoPlayerVideo - CDVDMsg::GENERAL_RESYNC({:f})", pts);
       if (m_processInfo.IsVideoHwDecoder())
       {
-        vfmtCheckCount = 16;
+        m_vfmtCheckCount = 16;
         logComponentM(LOGDEBUG, LOGVIDEO, "CVideoPlayerVideo - OUTPUT_AGAIN - vfmt, interlace should be checked.");
       }
     }
@@ -757,6 +773,9 @@ void CVideoPlayerVideo::Process()
     }
     else if (pMsg->IsType(CDVDMsg::GENERAL_RESET))
     {
+      if (m_flushedPvrSwitch)
+        continue;
+
       m_swBlockResetPending = true;
       if(m_pVideoCodec)
         m_pVideoCodec->Reset();
@@ -863,7 +882,7 @@ void CVideoPlayerVideo::Process()
       auto msg = std::static_pointer_cast<CDVDMsgVideoCodecChange>(pMsg);
       if (msg->m_epoch != m_latestPvrSwitch.load())
         continue;
-      const bool alreadyFlushed = msg->m_pvrSwitch && msg->m_pvrSwitch == m_flushedPvrSwitch;
+      const bool alreadyFlushed = m_flushedPvrSwitch != 0;
 
       m_isEOS = false;
       if (m_telecineProbe > 0 && m_processInfo.IsVideoHwDecoder())
@@ -891,6 +910,12 @@ void CVideoPlayerVideo::Process()
     }
     else if (pMsg->IsType(CDVDMsg::VIDEO_DRAIN) || pMsg->IsType(CDVDMsg::VIDEO_DRAIN_FINAL))
     {
+      if (m_flushedPvrSwitch)
+      {
+        m_isEOS = true;
+        continue;
+      }
+
       m_isEOS = false;
       bool drainYielded = false;
       if (m_telecineProbe > 0 && m_processInfo.IsVideoHwDecoder())
@@ -954,6 +979,9 @@ void CVideoPlayerVideo::Process()
     }
     else if (pMsg->IsType(CDVDMsg::DEMUXER_PACKET))
     {
+      if (m_flushedPvrSwitch)
+        continue;
+
       DemuxPacket* pPacket = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacket();
       bool bPacketDrop = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacketDrop();
 
@@ -1051,7 +1079,7 @@ void CVideoPlayerVideo::Process()
           onlyPrioMsgs = true;
         }
 
-        if (vfmtCheckCount > 0 && --vfmtCheckCount % 5 == 0)
+        if (m_vfmtCheckCount > 0 && --m_vfmtCheckCount % 5 == 0)
         {
           CSysfsPath frame_format{"/sys/class/deinterlace/di0/frame_format"};
           if (frame_format.Exists())
