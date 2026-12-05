@@ -26,7 +26,6 @@
 #include "settings/DisplaySettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
-#include "utils/AMLUtils.h"
 #include "utils/StringUtils.h"
 #include "video/ViewModeSettings.h"
 #include "video/dialogs/GUIDialogFullScreenInfo.h"
@@ -245,8 +244,7 @@ bool CGUIWindowFullScreen::OnMessage(CGUIMessage& message)
       CServiceBroker::GetSettingsComponent()->GetSettings()->Save();
 
       CServiceBroker::GetWinSystem()->GetGfxContext().SetFullScreenVideo(false);
-
-      aml_dv_set_xbmc_osd(true);
+      CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->OnFullScreenVideoExit();
 
       return true;
     }

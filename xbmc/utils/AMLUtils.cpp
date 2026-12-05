@@ -28,6 +28,7 @@
 #include <unordered_map>
 #include <limits>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cctype>
 #include <pthread.h>
@@ -66,6 +67,7 @@
 #include "settings/AdvancedSettings.h"
 #include "HDR10PlusConvert.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/AMLFrameMetadata.h"
+#include "cores/VideoPlayer/VideoRenderers/DolbyVisionL5.h"
 
 #include "platform/linux/SysfsPath.h"
 
@@ -335,11 +337,63 @@ struct amdv_hdr_wire_request {
 #define AMDV_HDR_WIRE_F_ATTEMPTED (1U << 7)
 #endif
 
+#ifndef AMDV_IOC_GET_L5_STATE
+#define AMDV_L5_STATE_VERSION 1U
+#define AMDV_L5_F_COMMITTED (1U << 0)
+#define AMDV_L5_F_HAS_SRC_L5 (1U << 1)
+#define AMDV_L5_F_TUNNEL_L5 (1U << 2)
+#define AMDV_L5_F_TRANSIENT (1U << 3)
+
+struct amdv_l5_state_snapshot
+{
+  __u32 version;
+  __u32 struct_size;
+  __u32 flags;
+  __u32 output_generation;
+  __u32 sample_seq;
+  __u32 session_cookie;
+  __u32 session_epoch;
+  __u16 src_width;
+  __u16 src_height;
+  __u16 src_l5[4];
+  __u16 out_width;
+  __u16 out_height;
+  __u16 out_l5[4];
+  __u8 origin;
+  __u8 reserved[3];
+};
+#define AMDV_IOC_GET_L5_STATE _IOR(AMDV_IOC_MAGIC, 0x06, struct amdv_l5_state_snapshot)
+#else
+using KODI::VIDEO::DVL5::Origin;
+static_assert(AMDV_L5_ORIGIN_NONE == static_cast<int>(Origin::None));
+static_assert(AMDV_L5_ORIGIN_NATIVE_DV == static_cast<int>(Origin::NativeDv));
+static_assert(AMDV_L5_ORIGIN_SYNTH_HDR10 == static_cast<int>(Origin::SynthHdr10));
+static_assert(AMDV_L5_ORIGIN_SYNTH_HDR10PLUS == static_cast<int>(Origin::SynthHdr10Plus));
+static_assert(AMDV_L5_ORIGIN_SYNTH_VIVID_PQ == static_cast<int>(Origin::SynthVividPq));
+static_assert(AMDV_L5_ORIGIN_SYNTH_VIVID_HLG == static_cast<int>(Origin::SynthVividHlg));
+static_assert(AMDV_L5_ORIGIN_LEGACY_VS10 == static_cast<int>(Origin::LegacyVs10));
+static_assert(AMDV_L5_ORIGIN_FALLBACK == static_cast<int>(Origin::Fallback));
+static_assert(AMDV_L5_ORIGIN_PASSTHROUGH == static_cast<int>(Origin::Passthrough));
+#endif
+
 static_assert(sizeof(struct amdv_output_meta_snapshot) == 264,
               "amdv_output_meta_snapshot size mismatch");
 static_assert(sizeof(amdv_hdr_policy_config) == 32);
 static_assert(sizeof(amdv_hdr_state_snapshot) == 56);
 static_assert(sizeof(amdv_hdr_wire_request) == 24);
+static_assert(sizeof(amdv_l5_state_snapshot) == 56);
+static_assert(offsetof(amdv_l5_state_snapshot, flags) == 8);
+static_assert(offsetof(amdv_l5_state_snapshot, output_generation) == 12);
+static_assert(offsetof(amdv_l5_state_snapshot, sample_seq) == 16);
+static_assert(offsetof(amdv_l5_state_snapshot, session_cookie) == 20);
+static_assert(offsetof(amdv_l5_state_snapshot, session_epoch) == 24);
+static_assert(offsetof(amdv_l5_state_snapshot, src_width) == 28);
+static_assert(offsetof(amdv_l5_state_snapshot, src_l5) == 32);
+static_assert(offsetof(amdv_l5_state_snapshot, out_width) == 40);
+static_assert(offsetof(amdv_l5_state_snapshot, out_l5) == 44);
+static_assert(offsetof(amdv_l5_state_snapshot, origin) == 52);
+static_assert(offsetof(amdv_l5_state_snapshot, reserved) == 53);
+static_assert(AMDV_IOC_GET_L5_STATE == 0x80384406);
 
 static int aml_dv_ioctl_device()
 {
@@ -349,6 +403,46 @@ static int aml_dv_ioctl_device()
   if (fd < 0)
     fd = open("/dev/amdolby_vision", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
   return fd;
+}
+
+KODI::VIDEO::DVL5::ReadResult aml_dv_read_l5_state(KODI::VIDEO::DVL5::Sample& sample)
+{
+  using namespace KODI::VIDEO::DVL5;
+  static std::atomic_bool unsupported{false};
+  sample = {};
+  if (unsupported.load(std::memory_order_relaxed))
+    return ReadResult::Unsupported;
+
+  amdv_l5_state_snapshot state{};
+  const int fd = aml_dv_ioctl_device();
+  if (fd < 0)
+    return ReadResult::Unavailable;
+  if (ioctl(fd, AMDV_IOC_GET_L5_STATE, &state) != 0)
+  {
+    if (errno == ENOTTY)
+    {
+      unsupported.store(true, std::memory_order_relaxed);
+      return ReadResult::Unsupported;
+    }
+    return ReadResult::Unavailable;
+  }
+  if (state.version != AMDV_L5_STATE_VERSION || state.struct_size != sizeof(state))
+    return ReadResult::Unavailable;
+
+  sample.origin = static_cast<Origin>(state.origin);
+  sample.outputGeneration = state.output_generation;
+  sample.sampleSeq = state.sample_seq;
+  sample.sessionCookie = state.session_cookie;
+  sample.sessionEpoch = state.session_epoch;
+  sample.committed = (state.flags & AMDV_L5_F_COMMITTED) != 0;
+  sample.hasSourceL5 = (state.flags & AMDV_L5_F_HAS_SRC_L5) != 0;
+  sample.tunnelL5 = (state.flags & AMDV_L5_F_TUNNEL_L5) != 0;
+  sample.transient = (state.flags & AMDV_L5_F_TRANSIENT) != 0;
+  sample.source = {state.src_width, state.src_height,
+                   {state.src_l5[0], state.src_l5[1], state.src_l5[2], state.src_l5[3]}};
+  sample.output = {state.out_width, state.out_height,
+                   {state.out_l5[0], state.out_l5[1], state.out_l5[2], state.out_l5[3]}};
+  return ReadResult::Ready;
 }
 
 static bool aml_dv_get_raw_hdr_state(amdv_hdr_state_snapshot& state)
@@ -394,6 +488,41 @@ bool aml_dv_hdr_discard_metadata_supported()
 
 static std::mutex s_hdrPolicyMutex;
 static std::atomic<uint32_t> s_hdrPolicyCookie{0};
+
+void aml_dv_read_native_l5_compat(KODI::VIDEO::DVL5::Sample& sample)
+{
+  sample = {};
+  const uint32_t cookie = s_hdrPolicyCookie.load(std::memory_order_acquire);
+  if (aml_dv_type() != DV_TYPE_DISPLAY_LED)
+    return;
+
+  if (cookie)
+  {
+    amdv_hdr_state_snapshot state{};
+    if (!aml_dv_get_raw_hdr_state(state) || state.session_cookie != cookie || !state.frame_id ||
+        !state.output_generation || state.committed_vs10_mode != AMDV_TARGET_DV ||
+        state.pending_vs10_mode != AMDV_TARGET_PENDING ||
+        state.selected_dyn_format != AMDV_DYN_FMT_DOVI || state.fallback_reason != AMDV_FB_NONE)
+      return;
+
+    sample.outputGeneration = state.output_generation;
+    sample.sessionCookie = cookie;
+    sample.sessionEpoch = state.session_epoch;
+  }
+  else
+  {
+    if (!aml_dv_playback_active() || !aml_is_dv_enable() ||
+        aml_dv_effective_output_mode() != DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)
+      return;
+
+    sample.outputGeneration = aml_dv_output_generation();
+  }
+
+  sample.origin = KODI::VIDEO::DVL5::Origin::NativeDv;
+  sample.committed = true;
+  sample.tunnelL5 = true;
+}
+
 static uint8_t s_hdrPolicyOverride{AMDV_VS10_OVERRIDE_NONE};
 static std::atomic<unsigned int> s_hdrPolicyInputs{0};
 static std::atomic<unsigned int> s_hdrPolicyAppliedInputs{~0u};
@@ -4006,14 +4135,7 @@ static std::optional<unsigned int> aml_dv_on_impl(
 
   vs10_conversion.store(is_vs10_conversion, std::memory_order_relaxed);
 
-  bool dv_source_level_5(settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5));
-  CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_meta_level_5", dv_source_level_5);
-
-  bool dv_source_level_5_osdst(settings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST));
-  CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_meta_level_5_osd_st", dv_source_level_5_osdst);
-
-  const int dv_l5_subs_signal_mode_val = dv_source_level_5 ? aml_dv_l5_subs_signal_mode() : 0;
-  CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_meta_level_5_subs_st", dv_l5_subs_signal_mode_val > 0);
+  aml_dv_push_l5_flags();
 
   unsigned int xbmc_dv_vsvdb_source_lum_limit_num = 0;
   CSysfsPath("/sys/module/amdolby_vision/parameters/xbmc_dv_vsvdb_source_lum_limit_num", xbmc_dv_vsvdb_source_lum_limit_num);
@@ -5513,15 +5635,36 @@ bool aml_dv_apply_desktop_start(bool force, bool flushHdrSdr)
   return true;
 }
 
+namespace
+{
+constexpr auto DV_L5_SUBS_PATH = "/sys/module/amdolby_vision/parameters/dolby_vision_subtitles";
+constexpr auto DV_L5_OSD_PATH = "/sys/module/amdolby_vision/parameters/dolby_vision_xbmc_osd";
+std::mutex s_dvL5SignalMutex;
+std::optional<bool> s_dvL5Subtitles;
+std::optional<bool> s_dvL5Osd;
+
+void WriteL5Signal(const char* path, std::optional<bool>& last, bool active)
+{
+  if (last == active)
+    return;
+  CSysfsPath(path, active);
+  last = active;
+}
+} // namespace
+
 void aml_dv_set_subtitles(bool visible)
 {
-  static int s_lastSubtitles = -1;
-  const int val = visible ? 1 : 0;
-  if (val == s_lastSubtitles)
-    return;
-  logComponentM(LOGDEBUG, LOGVIDEO, "dolby_vision_subtitles {} -> {}", s_lastSubtitles, val);
-  s_lastSubtitles = val;
-  CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_subtitles", val);
+  std::lock_guard lock(s_dvL5SignalMutex);
+  WriteL5Signal(DV_L5_SUBS_PATH, s_dvL5Subtitles, visible);
+}
+
+void aml_dv_reset_l5_signals()
+{
+  std::lock_guard lock(s_dvL5SignalMutex);
+  s_dvL5Subtitles.reset();
+  s_dvL5Osd.reset();
+  WriteL5Signal(DV_L5_SUBS_PATH, s_dvL5Subtitles, false);
+  WriteL5Signal(DV_L5_OSD_PATH, s_dvL5Osd, false);
 }
 
 int aml_dv_l5_subs_signal_mode()
@@ -5549,12 +5692,8 @@ void aml_dv_push_l5_flags()
 
 void aml_dv_set_xbmc_osd(bool osd_active)
 {
-  const int osd_state = osd_active ? 1 : 0;
-  static int last_osd_active = -1;
-  if (osd_state == last_osd_active) return;
-  last_osd_active = osd_state;
-
-  CSysfsPath("/sys/module/amdolby_vision/parameters/dolby_vision_xbmc_osd", osd_active);
+  std::lock_guard lock(s_dvL5SignalMutex);
+  WriteL5Signal(DV_L5_OSD_PATH, s_dvL5Osd, osd_active);
 }
 
 bool aml_dv_enabled()

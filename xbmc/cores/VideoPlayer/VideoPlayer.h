@@ -363,6 +363,7 @@ public:
   bool SetPlayerState(const std::string& state) override;
 
   void FrameMove() override;
+  void OnFullScreenVideoExit() override;
   void Render(bool clear, uint32_t alpha = 255, bool gui = true) override;
   void FlushRenderer() override;
   void PreInitRenderer() override;

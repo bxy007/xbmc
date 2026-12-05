@@ -37,6 +37,7 @@ public:
   ~CVideoPlayerSubtitle() override;
 
   void UpdatePlaybackPosition(double pts, double offset);
+  void RefreshSubtitleOverlays(double pts, double offset, double delay, bool visible);
   void Flush();
   void FindSubtitles(const char* strFilename);
   int GetSubtitleCount();
@@ -67,6 +68,8 @@ protected:
                      CDVDOverlayContainer* replayContainer = nullptr);
 
 private:
+  void ParseFileOverlays(double pts, double offset);
+
   std::shared_ptr<const CMVCSubtitleOffsets> m_mvcSubtitleOffsets;
   CDVDOverlayContainer* m_pOverlayContainer;
   CRenderManager& m_renderManager;

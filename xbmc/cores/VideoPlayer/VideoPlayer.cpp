@@ -952,6 +952,7 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
   m_brokenFileStallStarveLogged = false;
   m_lastChapterSeekTarget = 0;
   m_renderManager.PreInit();
+  m_renderManager.SetDvL5PlaybackActive(true);
 
   Create();
   m_messenger.Init();
@@ -964,6 +965,7 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
 bool CVideoPlayer::CloseFile(bool reopen)
 {
   CLog::Log(LOGDEBUG, "CVideoPlayer::CloseFile()");
+  m_renderManager.SetDvL5PlaybackActive(false);
   m_bCloseRequest = true;
   m_VideoPlayerVideo->CancelPvrSwitch("playback stopped", true);
 
@@ -4671,6 +4673,7 @@ void CVideoPlayer::SendPlayerMessage(std::shared_ptr<CDVDMsg> pMsg, unsigned int
 void CVideoPlayer::OnExit()
 {
   CLog::Log(LOGDEBUG, "CVideoPlayer::OnExit()");
+  m_renderManager.SetDvL5PlaybackActive(false);
   m_VideoPlayerVideo->CancelPvrSwitch("playback thread exited", true);
   m_renderManager.GetBlurayPip().Select({});
   m_pgsProbe.Reset(false, "");
@@ -5260,6 +5263,13 @@ void CVideoPlayer::HandleMessages()
       SetEnableStream(m_CurrentSubtitle, isVisible);
 
       SetSubtitleVisibleInternal(isVisible);
+      if (m_playSpeed == DVD_PLAYSPEED_PAUSE)
+      {
+        const double pts = m_renderManager.GetHeldPicturePts();
+        if (pts != DVD_NOPTS_VALUE && std::isfinite(pts))
+          m_VideoPlayerSubtitle->RefreshSubtitleOverlays(
+              pts, m_State.time_offset, m_VideoPlayerVideo->GetSubtitleDelay(), isVisible);
+      }
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_SET_PROGRAM))
     {
@@ -5803,8 +5813,6 @@ void CVideoPlayer::SetSubtitleVisible(bool bVisible)
   }
   m_messenger.Put(
       std::make_shared<CDVDMsgBool>(CDVDMsg::PLAYER_SET_SUBTITLESTREAM_VISIBLE, bVisible));
-  if (!bVisible)
-    aml_dv_set_subtitles(false);
 }
 
 void CVideoPlayer::SetEnableStream(CCurrentStream& current, bool isEnabled) const {
@@ -5823,8 +5831,6 @@ void CVideoPlayer::SetSubtitleVisibleInternal(bool bVisible) const {
     std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream)->EnableSubtitleStream(bVisible);
 
   CServiceBroker::GetDataCacheCore().SignalSubtitleInfoChange();
-  if (!bVisible)
-    aml_dv_set_subtitles(false);
 }
 
 void CVideoPlayer::SetSubtitleVerticalPosition(int value, bool save)
@@ -8163,6 +8169,11 @@ void CVideoPlayer::FrameMove()
     else if (live && m_renderManager.IsConfigured() && !m_renderManager.CanRunAsyncVideoWorker())
       StopHwVideoRenderThread(false);
   }
+}
+
+void CVideoPlayer::OnFullScreenVideoExit()
+{
+  m_renderManager.OnFullScreenVideoExit();
 }
 
 void CVideoPlayer::Render(bool clear, uint32_t alpha, bool gui)

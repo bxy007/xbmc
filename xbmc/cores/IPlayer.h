@@ -214,6 +214,7 @@ public:
 
   virtual bool OnAction(const CAction& action) { return false; }
   virtual bool OnFullscreenBack() { return false; }
+  virtual void OnFullScreenVideoExit() {}
 
   //returns a state that is needed for resuming from a specific time
   virtual std::string GetPlayerState() { return ""; }

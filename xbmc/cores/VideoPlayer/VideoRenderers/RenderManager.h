@@ -10,6 +10,7 @@
 
 #include "DVDClock.h"
 #include "DebugRenderer.h"
+#include "DolbyVisionL5.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/DataCacheCore.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
@@ -70,6 +71,8 @@ public:
   void GetVideoRect(CRect& source, CRect& dest, CRect& view) const;
   float GetAspectRatio() const;
   void FrameMove();
+  void OnFullScreenVideoExit();
+  void SetDvL5PlaybackActive(bool active);
   void SetAsyncVideoWorkerActive(bool active);
   void RequestAsyncVideoWorkerStop();
   bool AsyncVideoWorkerIteration();
@@ -121,7 +124,10 @@ public:
   bool AddVideoPicture(const VideoPicture& picture, volatile std::atomic_bool& bStop, EINTERLACEMETHOD deintMethod, bool wait);
   void AddOverlay(std::shared_ptr<CDVDOverlay> o, double pts, uint64_t generation);
   uint64_t GetSubtitleGeneration() const { return m_subtitleGeneration.load(); }
-  void ReplaceSubtitleOverlays(const VecOverlays& overlays, double delay, bool visible);
+  void ReplaceSubtitleOverlays(const VecOverlays& overlays,
+                               double delay,
+                               bool visible,
+                               std::optional<double> heldPts = std::nullopt);
   void ShowVideo(bool enable);
   void PauseAsyncVideoLayerPoll();
   void WaitAsyncMainPace();
@@ -151,6 +157,7 @@ public:
    * configure, flush or discard is presented
    */
   double GetDisplayedPts();
+  double GetHeldPicturePts() const;
 
   struct OnScreenClock
   {
@@ -233,9 +240,19 @@ protected:
 
   void UpdateVideoLatencyTweak();
   void CheckEnableClockSync();
-  void UpdateActiveAreaInfo();
-  void UpdateDvOsdLift();
-  void FillDoViActiveAreaMeta(DOVIFrameMetadata& meta);
+  struct DvL5Frame
+  {
+    KODI::VIDEO::DVL5::Sample sample;
+    uint64_t revision;
+  };
+  DvL5Frame UpdateDvL5Frame(bool presenting);
+  DvL5Frame GetDvL5Frame();
+  void ResetDvL5();
+  std::optional<KODI::VIDEO::DVL5::Offsets> GetNativeL5();
+  void UpdateActiveAreaInfo(const DvL5Frame& frame,
+                            const std::optional<KODI::VIDEO::DVL5::Offsets>& native);
+  void UpdateDvOsdLift(const DvL5Frame& frame,
+                       const std::optional<KODI::VIDEO::DVL5::Offsets>& native);
 
   CBaseRenderer *m_pRenderer = nullptr;
   OVERLAY::CRenderer m_overlays;
@@ -247,12 +264,6 @@ protected:
   int m_lastActiveAreaBottomPct{-1};
   int m_lastActiveAreaTopPx{-1};
   int m_lastActiveAreaBottomPx{-1};
-  int m_contentAreaTopPx{0};
-  int m_contentAreaBottomPx{0};
-  int m_kernelFrameWidth{0};
-  int m_kernelFrameHeight{0};
-  uint64_t m_lastKernelDimsKey{0};
-  std::chrono::steady_clock::time_point m_kernelFrameDimsRead{};
   CDebugRenderer m_debugRenderer;
   mutable CCriticalSection m_statelock;
   CCriticalSection m_resolutionlock;
@@ -408,8 +419,11 @@ protected:
   int m_asyncGuiHeldSource{-1};
   uint64_t m_lastAsyncPaceTick{0};
   std::optional<bool> m_lastPublishedClockSync;
+  std::mutex m_dvL5Lock;
+  KODI::VIDEO::DVL5::State m_dvL5State;
+  uint64_t m_dvL5Revision{0};
+  bool m_dvL5PlaybackActive{false};
   std::vector<CRect> m_l5Bars;
-  int m_lastOsdKey = -1;
 
   void RenderCapture(CRenderCapture* capture) const;
   void RemoveCaptures();

@@ -265,6 +265,19 @@ void CVideoPlayerSubtitle::UpdatePlaybackPosition(double pts, double offset)
   m_wakeEvent.Set();
 }
 
+void CVideoPlayerSubtitle::RefreshSubtitleOverlays(double pts,
+                                                   double offset,
+                                                   double delay,
+                                                   bool visible)
+{
+  std::lock_guard lock(m_section);
+  if (visible && m_pSubtitleFileParser && m_pOverlayContainer->GetSize() < 5)
+    ParseFileOverlays(pts + offset - delay, offset);
+
+  std::lock_guard overlays(*m_pOverlayContainer);
+  m_renderManager.ReplaceSubtitleOverlays(*m_pOverlayContainer->GetOverlays(), delay, visible, pts);
+}
+
 bool CVideoPlayerSubtitle::OpenStream(CDVDStreamInfo &hints, std::string &filename)
 {
   CloseStream(false);
@@ -364,24 +377,23 @@ void CVideoPlayerSubtitle::ProcessParser(double pts, double offset)
     if(m_pOverlayContainer->GetSize() >= 5)
       return;
 
-    std::shared_ptr<CDVDOverlay> pOverlay = m_pSubtitleFileParser->Parse(pts);
-    // add all overlays which fit the pts
-    while(pOverlay)
-    {
-      // File events stay relative to the title. Only the overlay bounds use video PTS.
-      if (pOverlay->IsOverlayType(DVDOVERLAY_TYPE_TEXT) ||
-          pOverlay->IsOverlayType(DVDOVERLAY_TYPE_SSA))
-        static_cast<CDVDOverlayLibass&>(*pOverlay).SetFileTimeOffset(offset);
-
-      pOverlay->iPTSStartTime -= offset;
-      if(pOverlay->iPTSStopTime != 0.0)
-        pOverlay->iPTSStopTime -= offset;
-
-      m_pOverlayContainer->ProcessAndAddOverlayIfValid(pOverlay);
-      pOverlay = m_pSubtitleFileParser->Parse(pts);
-    }
-
+    ParseFileOverlays(pts, offset);
     m_lastPts = pts;
+  }
+}
+
+void CVideoPlayerSubtitle::ParseFileOverlays(double pts, double offset)
+{
+  while (const auto overlay = m_pSubtitleFileParser->Parse(pts))
+  {
+    // File events stay relative to the title. Only the overlay bounds use video PTS.
+    if (overlay->IsOverlayType(DVDOVERLAY_TYPE_TEXT) || overlay->IsOverlayType(DVDOVERLAY_TYPE_SSA))
+      static_cast<CDVDOverlayLibass&>(*overlay).SetFileTimeOffset(offset);
+
+    overlay->iPTSStartTime -= offset;
+    if (overlay->iPTSStopTime != 0.0)
+      overlay->iPTSStopTime -= offset;
+    m_pOverlayContainer->ProcessAndAddOverlayIfValid(overlay);
   }
 }
 

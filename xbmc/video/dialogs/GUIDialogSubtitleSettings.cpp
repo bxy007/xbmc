@@ -438,21 +438,8 @@ void CGUIDialogSubtitleSettings::InitializeSettings()
         CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5, "true",
         SettingDependencyOperator::Equals, false, globalSM));
 
-    CSettingDependency depL5Gate(SettingDependencyType::Visible, globalSM);
-    auto l5GateOr = depL5Gate.Or();
-    l5GateOr->Add(std::make_shared<CSettingDependencyCondition>(
-        CSettings::SETTING_SUBTITLES_RESTRICT_TO_ACTIVE_AREA, "false",
-        SettingDependencyOperator::Equals, false, globalSM));
-    l5GateOr->Add(std::make_shared<CSettingDependencyCondition>(
-        CSettings::SETTING_SUBTITLES_PGSVERTICALMODE, "0", SettingDependencyOperator::Equals, true,
-        globalSM));
-    l5GateOr->Add(std::make_shared<CSettingDependencyCondition>(
-        CSettings::SETTING_SUBTITLES_ALIGN, "5", SettingDependencyOperator::Equals, true,
-        globalSM));
-
     SettingDependencies depsL5;
     depsL5.push_back(depL5DV);
-    depsL5.push_back(depL5Gate);
 
     TranslatableIntegerSettingOptions l5ModeEntries;
     l5ModeEntries.emplace_back(60322, 0);

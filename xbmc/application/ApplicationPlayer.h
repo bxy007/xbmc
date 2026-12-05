@@ -142,6 +142,7 @@ public:
   void LoadPage(int p, int sp, unsigned char* buffer);
   bool OnAction(const CAction &action);
   bool OnFullscreenBack();
+  void OnFullScreenVideoExit();
   void OnNothingToQueueNotify();
   void Pause();
   bool QueueNextFile(const CFileItem &file);

@@ -864,13 +864,6 @@
             </dependency>
             <dependency type="visible" setting="coreelec.amlogic.dolbyvision.type" operator="is">0</dependency>
             <dependency type="visible" setting="coreelec.amlogic.dolbyvision.std.source.metadata.level5" operator="is">true</dependency>
-            <dependency type="visible">
-              <or>
-                <condition setting="subtitles.restrict.to.active.area" operator="is">false</condition>
-                <condition setting="subtitles.pgsverticalmode" operator="!is">0</condition>
-                <condition setting="subtitles.align" operator="!is">5</condition>
-              </or>
-            </dependency>
           </dependencies>
           <constraints>
             <options>

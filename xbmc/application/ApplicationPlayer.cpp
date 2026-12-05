@@ -645,6 +645,12 @@ bool CApplicationPlayer::OnFullscreenBack()
   return player && player->OnFullscreenBack();
 }
 
+void CApplicationPlayer::OnFullScreenVideoExit()
+{
+  if (const auto player = GetInternal())
+    player->OnFullScreenVideoExit();
+}
+
 int CApplicationPlayer::GetAudioStreamCount() const
 {
   const std::shared_ptr<const IPlayer> player = GetInternal();

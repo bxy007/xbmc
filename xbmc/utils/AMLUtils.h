@@ -25,6 +25,12 @@ extern "C" {
 #include <string>
 #include <vector>
 
+namespace KODI::VIDEO::DVL5
+{
+enum class ReadResult;
+struct Sample;
+}
+
 enum AML_DEVICE_TYPE
 {
   AML_DEVICE_TYPE_UNINIT   = -2,
@@ -363,6 +369,9 @@ void aml_dv_mark_deferred_desktop_reconcile(bool forceReapply);
 uint64_t aml_dv_playback_session_generation();
 void aml_dv_process_deferred_close();
 void aml_dv_set_subtitles(bool visible);
+KODI::VIDEO::DVL5::ReadResult aml_dv_read_l5_state(KODI::VIDEO::DVL5::Sample& sample);
+void aml_dv_read_native_l5_compat(KODI::VIDEO::DVL5::Sample& sample);
+void aml_dv_reset_l5_signals();
 int aml_dv_l5_subs_signal_mode();
 void aml_dv_push_l5_flags();
 void aml_dv_set_xbmc_osd(bool osd_active);

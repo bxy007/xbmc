@@ -27,7 +27,6 @@
 #include "guilib/StereoscopicsManager.h"
 #include "guilib/WindowIDs.h"
 #include "messaging/ApplicationMessenger.h"
-#include "platform/linux/SysfsPath.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
@@ -55,6 +54,7 @@
 #include <vector>
 
 using namespace std::chrono_literals;
+namespace DVL5 = KODI::VIDEO::DVL5;
 
 namespace
 {
@@ -74,8 +74,6 @@ public:
       if (const auto settings = settingsComponent->GetSettings())
         settings->RegisterCallback(this,
                                    {CSettings::SETTING_SUBTITLES_RESTRICT_TO_ACTIVE_AREA,
-                                    CSettings::SETTING_SUBTITLES_ALIGN,
-                                    CSettings::SETTING_SUBTITLES_MARGINVERTICAL,
                                     CSettings::SETTING_SUBTITLES_DOLBYVISION_L5_SIGNAL_MODE,
                                     CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5,
                                     CSettings::SETTING_COREELEC_AMLOGIC_DV_STD_SOURCE_LEVEL_5_OSDST});
@@ -86,8 +84,6 @@ public:
   void OnSettingChanged(const std::shared_ptr<const CSetting>&) override { Refresh(); }
 
   std::atomic<bool> m_restrictToActiveArea{false};
-  std::atomic<int> m_subtitleAlign{0};
-  std::atomic<float> m_verticalMarginPerc{0.0f};
   std::atomic<int> m_dvL5SubsSignalMode{1};
   std::atomic<bool> m_dvStdL5{false};
   std::atomic<bool> m_dvStdL5Osdst{false};
@@ -101,13 +97,8 @@ private:
     if (!settingsComponent)
       return;
     if (const auto subSettings = settingsComponent->GetSubtitlesSettings())
-    {
       m_restrictToActiveArea.store(subSettings->GetRestrictToActiveArea(),
                                    std::memory_order_release);
-      m_subtitleAlign.store(static_cast<int>(subSettings->GetAlignment()),
-                            std::memory_order_release);
-      m_verticalMarginPerc.store(subSettings->GetVerticalMarginPerc(), std::memory_order_release);
-    }
     if (const auto settings = settingsComponent->GetSettings())
     {
       m_dvL5SubsSignalMode.store(
@@ -148,14 +139,13 @@ CRenderManager::~CRenderManager()
   delete m_pRenderer;
 }
 
-void CRenderManager::FillDoViActiveAreaMeta(DOVIFrameMetadata& meta)
+std::optional<DVL5::Offsets> CRenderManager::GetNativeL5()
 {
-  uint16_t t = 0, b = 0, l = 0, r = 0;
-  meta.has_level5_metadata = m_dataCacheCore.GetVideoDoViActiveAreaRect(t, b, l, r);
-  meta.level5_active_area_top_offset = t;
-  meta.level5_active_area_bottom_offset = b;
-  meta.level5_active_area_left_offset = l;
-  meta.level5_active_area_right_offset = r;
+  DVL5::Offsets offsets;
+  if (m_dataCacheCore.GetVideoDoViActiveAreaRect(offsets.top, offsets.bottom, offsets.left,
+                                               offsets.right))
+    return offsets;
+  return std::nullopt;
 }
 
 void CRenderManager::SetVsyncAdjust(double adjustment)
@@ -389,8 +379,6 @@ bool CRenderManager::Configure()
     m_lastActiveAreaBottomPct = -1;
     m_lastActiveAreaTopPx = -1;
     m_lastActiveAreaBottomPx = -1;
-    m_contentAreaTopPx = 0;
-    m_contentAreaBottomPx = 0;
     m_dataCacheCore.SetVideoActiveArea(0, 0, 0, 0);
 
     m_renderState = STATE_CONFIGURED;
@@ -470,6 +458,7 @@ void CRenderManager::FrameMove()
     if (m_renderState == STATE_UNCONFIGURED)
     {
       lock.unlock();
+      ResetDvL5();
       m_playerPort->UpdateGuiRender(m_overlays.HasMenu() ||
                                     m_renderedOverlay.load(std::memory_order_relaxed));
       return;
@@ -479,13 +468,17 @@ void CRenderManager::FrameMove()
       if (!VideoWorkerParked())
       {
         lock.unlock();
+        ResetDvL5();
         m_playerPort->UpdateGuiRender(m_overlays.HasMenu() ||
                                       m_renderedOverlay.load(std::memory_order_relaxed));
         return;
       }
       lock.unlock();
       if (!Configure())
+      {
+        ResetDvL5();
         return;
+      }
       UpdateVideoLatencyTweak();
       firstFrame = true;
       FrameWait(50ms);
@@ -510,13 +503,17 @@ void CRenderManager::FrameMove()
   bool presenting = false;
   {
     std::unique_lock lock(m_statelock);
-    presenting = m_pRenderer && m_presentstarted && (m_renderState == STATE_CONFIGURED);
+    std::unique_lock presentLock(m_presentlock);
+    const bool held = m_asyncVideoWorkerActive ? m_asyncMirror.valid : m_displayedPts != DVD_NOPTS_VALUE;
+    presenting = m_pRenderer && m_presentstarted && held && m_renderState == STATE_CONFIGURED;
   }
 
+  const auto l5 = UpdateDvL5Frame(presenting);
   if (presenting)
   {
-    UpdateActiveAreaInfo();
-    UpdateDvOsdLift();
+    const auto native = l5.sample.Native() ? GetNativeL5() : std::nullopt;
+    UpdateActiveAreaInfo(l5, native);
+    UpdateDvOsdLift(l5, native);
   }
 }
 
@@ -1068,6 +1065,7 @@ void CRenderManager::PreInit()
 
 void CRenderManager::UnInit()
 {
+  ResetDvL5();
   if (!CServiceBroker::GetAppMessenger()->IsProcessThread())
   {
     m_initEvent.Reset();
@@ -1150,6 +1148,7 @@ bool CRenderManager::FlushForPvrSwitch()
 
 bool CRenderManager::Flush(bool wait, bool saveBuffers)
 {
+  ResetDvL5();
   if (!m_pRenderer)
     return true;
 
@@ -1453,165 +1452,115 @@ RESOLUTION CRenderManager::GetResolution() const {
   return res;
 }
 
-void CRenderManager::UpdateActiveAreaInfo()
+void CRenderManager::SetDvL5PlaybackActive(bool active)
 {
-  if (!m_pRenderer)
+  std::lock_guard lock(m_dvL5Lock);
+  if (m_dvL5PlaybackActive == active)
     return;
 
+  m_dvL5PlaybackActive = active;
+  ++m_dvL5Revision;
+  m_dvL5State.Reset();
+  aml_dv_reset_l5_signals();
+}
+
+void CRenderManager::ResetDvL5()
+{
+  std::lock_guard lock(m_dvL5Lock);
+  ++m_dvL5Revision;
+  if (m_dvL5State.Reset())
+    aml_dv_reset_l5_signals();
+}
+
+CRenderManager::DvL5Frame CRenderManager::UpdateDvL5Frame(bool presenting)
+{
+  std::lock_guard lock(m_dvL5Lock);
+  DVL5::Sample next;
+  if (presenting && m_showVideo && m_dvL5PlaybackActive)
+  {
+    const auto result = aml_dv_read_l5_state(next);
+    const bool nativeStream = m_picture.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION;
+    if (result == DVL5::ReadResult::Unsupported && nativeStream)
+      aml_dv_read_native_l5_compat(next);
+    next = DVL5::SelectSample(result, next, nativeStream);
+  }
+  const auto clear = m_dvL5State.Update(next);
+  if (clear == DVL5::SignalClear::All)
+    aml_dv_reset_l5_signals();
+  else if (clear == DVL5::SignalClear::Subtitles)
+    aml_dv_set_subtitles(false);
+  return {m_dvL5State.Current(), ++m_dvL5Revision};
+}
+
+CRenderManager::DvL5Frame CRenderManager::GetDvL5Frame()
+{
+  std::lock_guard lock(m_dvL5Lock);
+  return {m_dvL5State.Current(), m_dvL5Revision};
+}
+
+void CRenderManager::UpdateActiveAreaInfo(const DvL5Frame& frame,
+                                         const std::optional<DVL5::Offsets>& native)
+{
   CRect src, dst, view;
   GetGuiVideoRect(src, dst, view);
-  int frameW = static_cast<int>(src.Width());
-  int frameH = static_cast<int>(src.Height());
-  if (frameH <= 0)
-    return;
+  const auto area = DVL5::Report(frame.sample, native, m_picture.iWidth, m_picture.iHeight,
+                                src, dst, view);
 
-  const auto nowDims = std::chrono::steady_clock::now();
-  if (nowDims - m_kernelFrameDimsRead >= std::chrono::seconds(1))
+  std::lock_guard lock(m_dvL5Lock);
+  if (frame.revision == m_dvL5Revision &&
+      (area.percent.top != m_lastActiveAreaTopPct || area.percent.bottom != m_lastActiveAreaBottomPct ||
+       area.lines.top != m_lastActiveAreaTopPx || area.lines.bottom != m_lastActiveAreaBottomPx))
   {
-    m_kernelFrameDimsRead = nowDims;
-    m_kernelFrameWidth = CSysfsPath("/sys/class/video/frame_width").GetOrDefault<int>();
-    m_kernelFrameHeight = CSysfsPath("/sys/class/video/frame_height").GetOrDefault<int>();
-  }
-
-  const bool kernelDimsUsable =
-      m_kernelFrameWidth > 0 && m_kernelFrameHeight > 0 &&
-      m_kernelFrameHeight * 100 >= frameH * 85 && m_kernelFrameHeight * 100 <= frameH * 115 &&
-      m_kernelFrameWidth * 100 >= frameW * 85 && m_kernelFrameWidth * 100 <= frameW * 115;
-  if (kernelDimsUsable)
-  {
-    frameW = m_kernelFrameWidth;
-    frameH = m_kernelFrameHeight;
-  }
-
-  {
-    const uint64_t dimsKey =
-        (static_cast<uint64_t>(kernelDimsUsable ? 1 : 0) << 63) |
-        (static_cast<uint64_t>(static_cast<uint16_t>(m_kernelFrameHeight)) << 32) |
-        static_cast<uint64_t>(static_cast<uint32_t>(frameH));
-    if (dimsKey != m_lastKernelDimsKey)
-    {
-      m_lastKernelDimsKey = dimsKey;
-      logComponentM(LOGDEBUG, LOGVIDEO,
-                    "active-area frame dims: src {}x{} kernel {}x{} using {}x{}",
-                    static_cast<int>(src.Width()), static_cast<int>(src.Height()),
-                    m_kernelFrameWidth, m_kernelFrameHeight, frameW, frameH);
-    }
-  }
-
-  const bool narrowContainer = frameW * 10 > frameH * 19;
-  if (narrowContainer)
-  {
-    m_contentAreaTopPx = 0;
-    m_contentAreaBottomPx = 0;
-  }
-  else
-  {
-    uint16_t l5Top = 0;
-    uint16_t l5Bottom = 0;
-    if (m_picture.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION &&
-        m_dataCacheCore.GetVideoDoViActiveArea(l5Top, l5Bottom) && (l5Top > 0 || l5Bottom > 0))
-    {
-      m_contentAreaTopPx = static_cast<int>(l5Top);
-      m_contentAreaBottomPx = static_cast<int>(l5Bottom);
-    }
-    else
-    {
-      m_contentAreaTopPx = 0;
-      m_contentAreaBottomPx = 0;
-    }
-  }
-  int topPx = m_contentAreaTopPx;
-  int botPx = m_contentAreaBottomPx;
-
-  int geoTopPx = 0;
-  int geoBotPx = 0;
-  if (dst.Height() > 0.0f)
-  {
-    const float toSrc = frameH / dst.Height();
-    geoTopPx = static_cast<int>(std::max(0.0f, dst.y1 - view.y1) * toSrc + 0.5f);
-    geoBotPx = static_cast<int>(std::max(0.0f, view.y2 - dst.y2) * toSrc + 0.5f);
-  }
-  topPx += geoTopPx;
-  botPx += geoBotPx;
-  const int totalH = frameH + geoTopPx + geoBotPx;
-
-  const int topPct = static_cast<int>((static_cast<int64_t>(topPx) * 100 + totalH / 2) / totalH);
-  const int botPct = static_cast<int>((static_cast<int64_t>(botPx) * 100 + totalH / 2) / totalH);
-  if (topPct != m_lastActiveAreaTopPct || botPct != m_lastActiveAreaBottomPct ||
-      topPx != m_lastActiveAreaTopPx || botPx != m_lastActiveAreaBottomPx)
-  {
-    m_lastActiveAreaTopPct = topPct;
-    m_lastActiveAreaBottomPct = botPct;
-    m_lastActiveAreaTopPx = topPx;
-    m_lastActiveAreaBottomPx = botPx;
-    m_dataCacheCore.SetVideoActiveArea(topPct, botPct, topPx, botPx);
+    m_lastActiveAreaTopPct = area.percent.top;
+    m_lastActiveAreaBottomPct = area.percent.bottom;
+    m_lastActiveAreaTopPx = area.lines.top;
+    m_lastActiveAreaBottomPx = area.lines.bottom;
+    m_dataCacheCore.SetVideoActiveArea(area.percent.top, area.percent.bottom,
+                                      area.lines.top, area.lines.bottom);
   }
 }
 
-void CRenderManager::UpdateDvOsdLift()
+void CRenderManager::UpdateDvOsdLift(const DvL5Frame& frame,
+                                     const std::optional<DVL5::Offsets>& native)
 {
-  bool osdInBars = false;
-  bool videoMenu = false;
-  bool avChangeExt = false;
-  bool guiInFront = false;
-  if (m_picture.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION &&
-      CRenderSettingsCache::Get().m_dvStdL5.load(std::memory_order_acquire) &&
-      CRenderSettingsCache::Get().m_dvStdL5Osdst.load(std::memory_order_acquire))
+  const auto& settings = CRenderSettingsCache::Get();
+  const bool enabled = settings.m_dvStdL5.load(std::memory_order_acquire) &&
+                       settings.m_dvStdL5Osdst.load(std::memory_order_acquire);
+  const bool fullscreen = CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenVideo();
+  bool signal = false;
+  if (enabled && frame.sample.tunnelL5)
   {
     auto& wmgr = CServiceBroker::GetGUI()->GetWindowManager();
-    videoMenu = wmgr.IsWindowVisible(WINDOW_VIDEO_MENU);
-    guiInFront = wmgr.GetActiveWindow() != WINDOW_FULLSCREEN_VIDEO;
-    avChangeExt = CServiceBroker::GetDataCacheCore().GetAVChangeExtended();
-    DOVIFrameMetadata doviFrameMeta{};
-    FillDoViActiveAreaMeta(doviFrameMeta);
-    if (doviFrameMeta.has_level5_metadata)
+    const bool background = !fullscreen || wmgr.GetActiveWindow() != WINDOW_FULLSCREEN_VIDEO;
+    const bool videoMenu = wmgr.IsWindowVisible(WINDOW_VIDEO_MENU);
+    const bool avChangeExtended = m_dataCacheCore.GetAVChangeExtended();
+    bool inBars = false;
+    if (!background && !videoMenu && !avChangeExtended)
     {
-      CRect osdSrc, osdDst, osdView;
-      GetGuiVideoRect(osdSrc, osdDst, osdView);
-      if (osdSrc.Height() > 0 && osdSrc.Width() > 0)
-      {
-        const float osdScaleV = osdDst.Height() / osdSrc.Height();
-        const float osdScaleH = osdDst.Width() / osdSrc.Width();
-        const float topEdge = osdDst.y1 + doviFrameMeta.level5_active_area_top_offset * osdScaleV;
-        const float botEdge =
-            osdDst.y2 - doviFrameMeta.level5_active_area_bottom_offset * osdScaleV;
-        const float leftEdge = osdDst.x1 + doviFrameMeta.level5_active_area_left_offset * osdScaleH;
-        const float rightEdge =
-            osdDst.x2 - doviFrameMeta.level5_active_area_right_offset * osdScaleH;
-        m_l5Bars.clear();
-        if (topEdge > osdView.y1)
-          m_l5Bars.emplace_back(osdView.x1, osdView.y1, osdView.x2, topEdge);
-        if (botEdge < osdView.y2)
-          m_l5Bars.emplace_back(osdView.x1, botEdge, osdView.x2, osdView.y2);
-        if (leftEdge > osdView.x1)
-          m_l5Bars.emplace_back(osdView.x1, osdView.y1, leftEdge, osdView.y2);
-        if (rightEdge < osdView.x2)
-          m_l5Bars.emplace_back(rightEdge, osdView.y1, osdView.x2, osdView.y2);
-        if (!m_l5Bars.empty())
-          osdInBars = wmgr.HasVisibleDialogContentInRegions(m_l5Bars);
-      }
+      CRect src, dst, view;
+      GetGuiVideoRect(src, dst, view);
+      DVL5::OsdRegions(frame.sample, native, src, dst, view, m_l5Bars);
+      inBars = !m_l5Bars.empty() && wmgr.HasVisibleDialogContentInRegions(m_l5Bars);
     }
-    else
-    {
-      CRect osdSrc, osdDst, osdView;
-      GetGuiVideoRect(osdSrc, osdDst, osdView);
-      if (osdView.Height() > 0)
-        osdInBars = wmgr.HasVisibleDialogContentInRegions({osdView});
-    }
-
-    const int osdKey =
-        (osdInBars ? 1 : 0) | (videoMenu ? 2 : 0) | (avChangeExt ? 4 : 0) | (guiInFront ? 8 : 0);
-    if (osdKey != m_lastOsdKey)
-    {
-      m_lastOsdKey = osdKey;
-      logComponentM(LOGDEBUG, LOGVIDEO,
-                    "L5 OSD decision osdInBars={} videoMenu={} avChangeExt={} guiInFront={} "
-                    "hasVisDialog={} topDialog={}",
-                    osdInBars, videoMenu, avChangeExt, guiInFront, wmgr.HasVisibleDialog(),
-                    wmgr.GetTopmostDialog());
-    }
+    signal = DVL5::OsdSignal(frame.sample, enabled, background, inBars, videoMenu, avChangeExtended);
   }
-  aml_dv_set_xbmc_osd(osdInBars || videoMenu || avChangeExt || guiInFront);
+
+  std::lock_guard lock(m_dvL5Lock);
+  if (frame.revision != m_dvL5Revision)
+    return;
+  aml_dv_set_xbmc_osd(signal);
+  if (!fullscreen)
+    aml_dv_set_subtitles(false);
+}
+
+void CRenderManager::OnFullScreenVideoExit()
+{
+  const auto& settings = CRenderSettingsCache::Get();
+  const bool enabled = settings.m_dvStdL5.load(std::memory_order_acquire) &&
+                       settings.m_dvStdL5Osdst.load(std::memory_order_acquire);
+  std::lock_guard lock(m_dvL5Lock);
+  aml_dv_set_xbmc_osd(DVL5::OsdSignal(m_dvL5State.Current(), enabled, true, false, false, false));
+  aml_dv_set_subtitles(false);
 }
 
 void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
@@ -1632,6 +1581,11 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     if (m_renderState != STATE_CONFIGURED ||
         (!m_presentstarted && (!async || !m_overlays.HasPip())))
     {
+      if (gui)
+      {
+        std::lock_guard dvLock(m_dvL5Lock);
+        aml_dv_set_subtitles(false);
+      }
       presentLock.unlock();
       lock.unlock();
       submission.unlock();
@@ -1641,7 +1595,6 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
         m_renderedOverlay.store(hasMenu, std::memory_order_relaxed);
         if (hasMenu)
           m_overlays.RenderMenuPlane(gfx.GetViewWindow());
-        aml_dv_set_subtitles(false);
       }
       return;
     }
@@ -1670,15 +1623,10 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
 
     const auto& settings = CRenderSettingsCache::Get();
     const bool restrictSubsOn = settings.m_restrictToActiveArea.load(std::memory_order_acquire);
-    const auto subAlign = static_cast<KODI::SUBTITLES::Align>(
-        settings.m_subtitleAlign.load(std::memory_order_acquire));
     const int pgsMode = m_overlays.GetPgsVerticalMode();
-    const bool restrictAppliesToText =
-        restrictSubsOn && pgsMode == 0 && subAlign == KODI::SUBTITLES::Align::ORIGINAL;
-    const bool restrictAppliesToImage = restrictAppliesToText;
     const bool needsActiveArea = pgsMode == 1 || pgsMode == 2 || restrictSubsOn;
-    const bool dolbyVision = m_picture.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION;
-    const bool dvSourceLevel5 = dolbyVision && settings.m_dvStdL5.load(std::memory_order_acquire);
+    const auto l5 = GetDvL5Frame();
+    const bool dvSourceLevel5 = l5.sample.tunnelL5 && settings.m_dvStdL5.load(std::memory_order_acquire);
     const int subsSignalMode =
         dvSourceLevel5 ? settings.m_dvL5SubsSignalMode.load(std::memory_order_acquire) : 0;
 
@@ -1686,7 +1634,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
     double guiPts;
     bool hasOverlay;
     CRect src, dst, view;
-    DOVIFrameMetadata doviFrameMeta{};
+    std::optional<DVL5::Offsets> native;
     KODI::UTILS::CScopeGuard<int, -1, void(int)> releaseGuiSource([this](int) {
       std::unique_lock lock(m_presentlock);
       m_asyncGuiHeldSource = -1;
@@ -1709,10 +1657,11 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
         guiPts = present.pts;
       }
       hasOverlay = m_overlays.HasOverlay(guiSource);
-      if (hasOverlay && guiSource >= 0 && dolbyVision && (needsActiveArea || subsSignalMode == 2))
+      if (hasOverlay && guiSource >= 0 && l5.sample.Native() &&
+          (needsActiveArea || subsSignalMode == 2))
       {
         m_dataCacheCore.SetVideoDoViLookupPts(guiPts);
-        FillDoViActiveAreaMeta(doviFrameMeta);
+        native = GetNativeL5();
       }
     }
 
@@ -1740,60 +1689,17 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
       {
         m_overlays.SetVideoRect(src, dst, view);
 
-        int topRdPx = 0;
-        int botRdPx = 0;
+        DVL5::VerticalOffsets placement;
         if (guiSource >= 0 && needsActiveArea)
         {
-          int topPx = 0, botPx = 0;
-          bool haveOffsets = false;
-          const int frameH = static_cast<int>(src.Height());
-
-          bool l5UsableForMode = false;
-          if (doviFrameMeta.has_level5_metadata)
-          {
-            if (pgsMode == 1)
-              l5UsableForMode = (doviFrameMeta.level5_active_area_bottom_offset > 0);
-            else
-              l5UsableForMode = (doviFrameMeta.level5_active_area_top_offset > 0);
-          }
-
-          if (l5UsableForMode)
-          {
-            topPx = doviFrameMeta.level5_active_area_top_offset;
-            botPx = doviFrameMeta.level5_active_area_bottom_offset;
-            haveOffsets = true;
-          }
-
-          {
-            static int64_t s_lastAaKey = -1;
-            const int64_t aaKey = static_cast<int64_t>(pgsMode) |
-                                  (static_cast<int64_t>(haveOffsets) << 3) |
-                                  (static_cast<int64_t>(l5UsableForMode) << 4) |
-                                  (static_cast<int64_t>(topPx & 0xFFFF) << 8) |
-                                  (static_cast<int64_t>(botPx & 0xFFFF) << 24);
-            if (aaKey != s_lastAaKey)
-            {
-              s_lastAaKey = aaKey;
-              logComponentM(LOGDEBUG, LOGVIDEO,
-                            "ActiveArea pgsMode={} doviL5={} l5Usable={} "
-                            "topPx={} botPx={} haveOffsets={} frameH={}",
-                            pgsMode, doviFrameMeta.has_level5_metadata, l5UsableForMode,
-                            topPx, botPx, haveOffsets, frameH);
-            }
-          }
-
-          if (haveOffsets && frameH > 0)
-          {
-            const float scale = dst.Height() / static_cast<float>(frameH);
-            topRdPx = static_cast<int>(topPx * scale + 0.5f);
-            botRdPx = static_cast<int>(botPx * scale + 0.5f);
-          }
+          placement = DVL5::Placement(l5.sample, native, m_picture.iWidth, m_picture.iHeight,
+                                      src, dst, pgsMode);
         }
-        if (topRdPx != m_lastPushedActiveTopPx || botRdPx != m_lastPushedActiveBottomPx)
+        if (placement.top != m_lastPushedActiveTopPx || placement.bottom != m_lastPushedActiveBottomPx)
         {
-          m_overlays.SetActiveAreaPx(topRdPx, botRdPx);
-          m_lastPushedActiveTopPx = topRdPx;
-          m_lastPushedActiveBottomPx = botRdPx;
+          m_overlays.SetActiveAreaPx(placement.top, placement.bottom);
+          m_lastPushedActiveTopPx = placement.top;
+          m_lastPushedActiveBottomPx = placement.bottom;
         }
 
         if (m_overlays.HasPip() && m_picture.iWidth > 0 && m_picture.iHeight > 0)
@@ -1872,71 +1778,16 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
       }
     }
 
-    bool signalSubtitles = false;
-    if (hasOverlay && guiSource >= 0)
-    {
-      if (subsSignalMode == 1)
-      {
-        signalSubtitles = true;
-      }
-      else if (subsSignalMode == 2)
-      {
-        int subTopPx = 0, subBotPx = 0;
-        bool subImageVisible = false;
-        const bool subVisible = m_overlays.GetVisibleSubtitleSpan(subTopPx, subBotPx, subImageVisible);
-
-        uint16_t sigTop = 0, sigBottom = 0;
-        if (doviFrameMeta.has_level5_metadata)
-        {
-          sigTop = doviFrameMeta.level5_active_area_top_offset;
-          sigBottom = doviFrameMeta.level5_active_area_bottom_offset;
-        }
-
-        if (!subVisible)
-        {
-          signalSubtitles = false;
-        }
-        else if (sigTop == 0 && sigBottom == 0)
-        {
-          signalSubtitles = true;
-        }
-        else if ((pgsMode == 3 || pgsMode == 4 || pgsMode == 5) && subImageVisible)
-        {
-          signalSubtitles = true;
-        }
-        else
-        {
-          signalSubtitles = true;
-          if (src.Height() > 0)
-          {
-            const float scaleY = dst.Height() / src.Height();
-            const float topBarEdge = dst.y1 + sigTop * scaleY;
-            const float botBarEdge = dst.y2 - sigBottom * scaleY;
-            const bool inTop = sigTop > 0 && static_cast<float>(subTopPx) < topBarEdge;
-            const bool inBottom = sigBottom > 0 && static_cast<float>(subBotPx) > botBarEdge;
-            signalSubtitles = inTop || inBottom;
-          }
-        }
-
-        if (signalSubtitles && restrictAppliesToText)
-          signalSubtitles = false;
-
-        static int s_lastSig = -1;
-        static int s_lastBars = -1;
-        const int barsKey = (static_cast<int>(sigTop) << 16) | static_cast<int>(sigBottom);
-        if (static_cast<int>(signalSubtitles) != s_lastSig || barsKey != s_lastBars)
-        {
-          s_lastSig = static_cast<int>(signalSubtitles);
-          s_lastBars = barsKey;
-          logComponentM(LOGDEBUG, LOGVIDEO,
-                        "L5 subs decision signal={} subVisible={} imgVis={} subTopPx={} subBotPx={} pgsMode={} "
-                        "sigTop={} sigBottom={} restrictText={} restrictImage={} renderPts={:.0f}",
-                        signalSubtitles, subVisible, subImageVisible, subTopPx, subBotPx, pgsMode, sigTop,
-                        sigBottom, restrictAppliesToText, restrictAppliesToImage, guiPts);
-        }
-      }
-    }
-    aml_dv_set_subtitles(signalSubtitles);
+    DVL5::SubtitleSpan span;
+    if (hasOverlay && guiSource >= 0 && subsSignalMode)
+      span.visible = m_overlays.GetVisibleSubtitleSpan(span.top, span.bottom, span.image);
+    const bool signalSubtitles =
+        hasOverlay && guiSource >= 0 &&
+        DVL5::SubtitleSignal(l5.sample, native, src, dst, view, span, subsSignalMode, pgsMode,
+                             gfx.IsFullScreenVideo());
+    std::lock_guard lock(m_dvL5Lock);
+    if (l5.revision == m_dvL5Revision)
+      aml_dv_set_subtitles(signalSubtitles);
   }
 
   if (!async)
@@ -2345,16 +2196,23 @@ void CRenderManager::AddOverlay(std::shared_ptr<CDVDOverlay> o, double pts, uint
   m_overlays.AddOverlay(std::move(o), pts, m_free.front());
 }
 
-void CRenderManager::ReplaceSubtitleOverlays(const VecOverlays& overlays, double delay, bool visible)
+void CRenderManager::ReplaceSubtitleOverlays(const VecOverlays& overlays,
+                                             double delay,
+                                             bool visible,
+                                             std::optional<double> heldPts)
 {
   std::unique_lock<CCriticalSection> presentLock(m_presentlock);
+  if (heldPts && *heldPts != (m_asyncVideoWorkerActive ? m_asyncMirror.pts : m_displayedPts))
+    return;
+
   std::unique_lock<CCriticalSection> dataLock(m_datalock);
   ++m_subtitleGeneration; // Reject a concurrently collected old-track snapshot.
   std::array<double, NUM_BUFFERS> pts;
   pts.fill(std::numeric_limits<double>::quiet_NaN());
   const auto include = [&](int index)
   {
-    if (index >= 0 && index < NUM_BUFFERS) pts[index] = m_Queue[index].pts;
+    if (index >= 0 && index < NUM_BUFFERS && m_Queue[index].pts != DVD_NOPTS_VALUE)
+      pts[index] = m_Queue[index].pts;
   };
   if (m_presentstarted)
     include(m_presentsource);
@@ -2364,6 +2222,12 @@ void CRenderManager::ReplaceSubtitleOverlays(const VecOverlays& overlays, double
   include(m_asyncMirror.presentsource);
   include(m_asyncGuiHeldSource);
   m_overlays.ReplaceSubtitleOverlays(overlays, pts, delay, visible);
+  if (heldPts)
+  {
+    dataLock.unlock();
+    presentLock.unlock();
+    m_playerPort->UpdateGuiRender(true);
+  }
 }
 
 bool CRenderManager::Supports(ERENDERFEATURE feature) const
@@ -2583,6 +2447,7 @@ void CRenderManager::PrepareNextRender()
 
 void CRenderManager::DiscardBuffer()
 {
+  ResetDvL5();
   std::unique_lock lock2(m_presentlock);
 
   DiscardBufferLocked();
@@ -2625,6 +2490,14 @@ double CRenderManager::GetDisplayedPts()
   std::unique_lock lock(m_presentlock);
 
   return m_displayedPts;
+}
+
+double CRenderManager::GetHeldPicturePts() const
+{
+  std::unique_lock lock(m_presentlock);
+  if (m_asyncVideoWorkerActive)
+    return m_asyncMirror.pts;
+  return m_presentstarted ? m_displayedPts : DVD_NOPTS_VALUE;
 }
 
 CRenderManager::OnScreenClock CRenderManager::GetOnScreenClock()

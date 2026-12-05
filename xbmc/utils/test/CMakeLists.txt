@@ -9,6 +9,7 @@ set(SOURCES TestAlarmClock.cpp
             TestCrc32.cpp
             TestDatabaseUtils.cpp
             TestDigest.cpp
+            TestDolbyVisionL5.cpp
             TestEndianSwap.cpp
             TestExecString.cpp
             TestFileOperationJob.cpp
