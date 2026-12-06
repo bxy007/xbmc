@@ -103,7 +103,7 @@ reasons are debug logged without text.
 
 `subtitles.identifypgs` is default-on below preferred subtitle language in
 Player / Language / Subtitles. Immediately below are default-on
-`subtitles.pgsautoswitch`, `subtitles.pgsautoswitchbluraymenu` (controls whether
+`subtitles.pgsautoswitch`, default-off `subtitles.pgsautoswitchbluraymenu` (controls whether
 automatic switching is allowed during full Blu-ray menu playback; when disabled,
 tracks are still identified and labelled without overriding the disc menu), and
 `subtitles.pgspreferredtype` (0 Simplified, 1 Traditional, 2 Simplified/English

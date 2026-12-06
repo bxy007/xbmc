@@ -716,7 +716,7 @@
         <setting id="subtitles.pgsautoswitchbluraymenu" type="boolean" label="44418" help="44419">
           <requirement>HAS_PGS_OCR</requirement>
           <level>0</level>
-          <default>true</default>
+          <default>false</default>
           <dependencies>
             <dependency type="enable">
               <and>
