@@ -3574,7 +3574,11 @@ int CAMLCodec::ReleaseFrame(const uint32_t index, bool drop)
     }
   }
 
-  if (ret != 0) LOG_THROTTLE_PERIODIC(LOGERROR, LOGVIDEO, 1000, "VIDIOC_QBUF failed: [{}] [{}]", ret, strerror(ret));
+  if (ret == ENOENT)
+    logComponentM(LOGDEBUG, LOGVIDEO, "amlqbuf: ignore retired idx={} drop={}", index, drop);
+  else if (ret != 0)
+    LOG_THROTTLE_PERIODIC(LOGERROR, LOGVIDEO, 1000, "VIDIOC_QBUF failed: [{}] [{}]", ret,
+                          strerror(ret));
 
   return ret;
 }

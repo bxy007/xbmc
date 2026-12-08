@@ -3570,11 +3570,6 @@ void aml_dv_service_hdr_route()
   const uint32_t cookie = s_hdrPolicyCookie.load(std::memory_order_acquire);
   if (!cookie)
     return;
-  static int64_t nextCheck = 0;
-  const int64_t now = aml_steady_ms();
-  if (now < nextCheck)
-    return;
-  nextCheck = now + 25;
 
   if (aml_dv_hdr_policy_needs_refresh())
   {
@@ -3588,16 +3583,37 @@ void aml_dv_service_hdr_route()
   }
 
   CDVCoreGuard core(__FUNCTION__, CDVCoreGuard::Acquire::TryOnce);
-  if (!core.Owns())
+  if (!core.Owns() || cookie != s_hdrPolicyCookie.load(std::memory_order_acquire))
+    return;
+
+  struct WirePoll
+  {
+    uint32_t pollCookie{0};
+    int64_t nextCheck{0};
+
+    bool PollDue(uint32_t cookie, int64_t now) const
+    {
+      return cookie != pollCookie || now >= nextCheck;
+    }
+    void PollComplete(uint32_t cookie, int64_t now)
+    {
+      pollCookie = cookie;
+      nextCheck = now + 25;
+    }
+  };
+  static WirePoll poll;
+  const int64_t now = aml_steady_ms();
+  if (!poll.PollDue(cookie, now))
     return;
 
   const int fd = aml_dv_ioctl_device();
   amdv_hdr_wire_request req{};
   if (!aml_dv_get_hdr_wire(fd, cookie, req))
+  {
+    if (req.version == AMDV_HDR_WIRE_VERSION)
+      poll.PollComplete(cookie, now);
     return;
-
-  if (s_pendingDvOutput && s_pendingDvOutput->wireCookie == cookie)
-    s_pendingDvOutput.reset();
+  }
 
   static PreparedWire prepared;
   static PreparedWire lastCommitted;
@@ -3608,7 +3624,10 @@ void aml_dv_service_hdr_route()
   const bool committed = (req.flags & AMDV_HDR_WIRE_F_COMMITTED) != 0;
   const bool attempted = (req.flags & AMDV_HDR_WIRE_F_ATTEMPTED) != 0;
   if (current && committed && now < prepared.nextVerification)
+  {
+    poll.PollComplete(cookie, now);
     return;
+  }
 
   CAmlHdmiWireGuard guard(__FUNCTION__, CAmlHdmiWireGuard::Acquire::TryOnce);
   if (!guard.Serialised())
@@ -3628,6 +3647,12 @@ void aml_dv_service_hdr_route()
   const bool hdr10OverIpt = mode == DOLBY_VISION_OUTPUT_MODE_HDR10 && (vp == 1 || vp == 2);
   const unsigned int engineMode = hdr10OverIpt ? DOLBY_VISION_OUTPUT_MODE_IPT : mode;
 
+  // Keep deferred output until the request is selected or explicitly rejected.
+  const auto consumePendingOutput = [cookie]()
+  {
+    if (s_pendingDvOutput && s_pendingDvOutput->wireCookie == cookie)
+      s_pendingDvOutput.reset();
+  };
   auto ack = [&](uint8_t decision)
   {
     const int result = aml_dv_ack_hdr_wire(req, decision);
@@ -3648,6 +3673,7 @@ void aml_dv_service_hdr_route()
   {
     if (ack(AMDV_HDR_WIRE_F_REJECT) != 0)
       return;
+    consumePendingOutput();
     logM(LOGWARNING,
          "VS10 wire rejected reason={} flags=0x{:02x}(committed={},attempted={}) token={} "
          "cookie={} epoch={} gen={} elapsed={}ms reloaded={} dv={}/{} timing={}/{} "
@@ -3680,6 +3706,18 @@ void aml_dv_service_hdr_route()
   if (approved && (!capabilities || (!wireStage && policyGeneration != req.policy_generation)))
     return;
 
+  struct PollCompletion
+  {
+    WirePoll& poll;
+    uint32_t cookie;
+    bool complete{true};
+    ~PollCompletion()
+    {
+      if (complete)
+        poll.PollComplete(cookie, aml_steady_ms());
+    }
+  } completion{poll, cookie};
+
   if (current && !timingMatches(prepared.tx))
   {
     // A real timing change invalidates this plan and asks for a fresh token.
@@ -3711,6 +3749,7 @@ void aml_dv_service_hdr_route()
     prepared.tx = tx;
     prepared.plan = std::move(plan);
     prepared.approvedAt = approvedAt;
+    consumePendingOutput();
   };
 
   const auto applyWireConfig = [&](const AmlHdmiWirePlan& plan,
@@ -3905,7 +3944,10 @@ void aml_dv_service_hdr_route()
   if (tx.eotf.empty() || tx.dvTransport < 0 || tx.appliedDvTransport < 0 ||
       tx.colourSpace.empty() || tx.colourDepth.empty() ||
       tx.physicalColourSpace.empty() || tx.physicalColourDepth.empty())
+  {
+    completion.complete = false;
     return;
+  }
 
   if (!prepared.plan.verified)
     return reject("plan", prepared.plan, 0, prepared.reloaded);
@@ -6062,15 +6104,9 @@ static GuiHdr aml_gui_hdr(StreamHdrType hdrType, unsigned int bitDepth)
 
 bool aml_has_frac_rate_policy()
 {
-  static int has_frac_rate_policy = -1;
-
-  if (has_frac_rate_policy == -1)
-  {
-    CSysfsPath amhdmitx0_frac_rate_policy{"/sys/class/amhdmitx/amhdmitx0/frac_rate_policy"};
-    has_frac_rate_policy = static_cast<int>(amhdmitx0_frac_rate_policy.Exists());
-  }
-
-  return (has_frac_rate_policy == 1);
+  static const bool hasFracRatePolicy =
+      CSysfsPath("/sys/class/amhdmitx/amhdmitx0/frac_rate_policy").Exists();
+  return hasFracRatePolicy;
 }
 
 void aml_video_mute(bool mute)

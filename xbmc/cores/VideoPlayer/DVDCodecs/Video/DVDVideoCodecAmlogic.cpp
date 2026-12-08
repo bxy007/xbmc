@@ -2054,18 +2054,24 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
         (m_hints.codec == AV_CODEC_ID_H264 || m_hints.codec == AV_CODEC_ID_HEVC))
     {
       const bool pending = m_Codec && m_Codec->HasPendingPvrSwitch();
-      // Scan the original access unit before conversion can strip SEI or RPUs.
-      auto signal = CBitstreamConverter::H26xPacketVideoSignal(
-          m_hints.codec, pData, iSize, m_nalLengthSize, pending);
-      if (pending && packet.isDualStream)
+      const bool eligible = !(packet.isDualStream || m_dualLayer || m_hints.is_dual_track) &&
+                            CAMLCodec::CanKeepPvrFrame(m_hints, false);
+
+      if (pending && !eligible)
         m_Codec->RejectPvrFrame();
-      if (pending && signal.hdr != StreamHdrType::HDR_TYPE_DOLBYVISION &&
-          PacketHasHdr10PlusSideData(packet))
+      else if (eligible)
       {
-        signal.hdr = StreamHdrType::HDR_TYPE_HDR10PLUS;
-        signal.transfer = AVCOL_TRC_SMPTE2084;
+        // Scan the original access unit before conversion can strip SEI or RPUs.
+        auto signal = CBitstreamConverter::H26xPacketVideoSignal(
+            m_hints.codec, pData, iSize, m_nalLengthSize, pending);
+        if (pending && signal.hdr != StreamHdrType::HDR_TYPE_DOLBYVISION &&
+            PacketHasHdr10PlusSideData(packet))
+        {
+          signal.hdr = StreamHdrType::HDR_TYPE_HDR10PLUS;
+          signal.transfer = AVCOL_TRC_SMPTE2084;
+        }
+        CheckPvrVideoSignal(signal);
       }
-      CheckPvrVideoSignal(signal);
     }
 
     if (m_dualLayer && m_streamMeta.structure != "dt-dl")
