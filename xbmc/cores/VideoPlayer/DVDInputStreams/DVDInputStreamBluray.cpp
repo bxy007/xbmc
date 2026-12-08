@@ -1118,6 +1118,8 @@ void CDVDInputStreamBluray::Close()
   CloseMVCDemux();
   ReplaceTitleInfo(nullptr);
   FreePrevTitleInfo();
+  m_playlist = MAX_PLAYLIST_ID + 1;
+  m_angle = 0;
   m_crossPlaylistPending = false;
   m_videoCompatBoundary = false;
   m_naturalChainBoundary = false;
@@ -4962,6 +4964,13 @@ bool CDVDInputStreamBluray::SetState(const std::string& xmlstate)
   {
     logM(LOGERROR, "failed to select playlist {}", idx);
     return false;
+  }
+
+  if (!m_navmode)
+  {
+    // The active playlist can have additional stream information after selection.
+    if (auto* activeTitle = bd_get_playlist_info(m_bd, playlist, 0))
+      ReplaceTitleInfo(activeTitle);
   }
 
   return true;
