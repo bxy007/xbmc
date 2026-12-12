@@ -314,9 +314,12 @@ private:
 };
 
 #ifdef BD_FILE_OPEN_DIRECT_IO_HINT
-bool IsRemoteUdfImage(const std::string& root)
+bool ShouldReadMvcOnDemand(const std::string& root)
 {
-  return CURL(root).IsProtocol("udf") && URIUtils::IsRemote(root);
+  // libbluray opens the base view before ProcessItem(). Keep its normal cache when
+  // the demuxer cannot use MVC. Loopback HTTP URLs can redirect to a remote ISO.
+  return aml_display_support_3d() && CURL(root).IsProtocol("udf") &&
+         (URIUtils::IsRemote(root) || URIUtils::IsNetworkFilesystem(root));
 }
 #endif
 
@@ -406,7 +409,7 @@ BD_FILE_H* file_open(void* handle, const char* relPath)
     flags = XFILE::READ_AUDIO_VIDEO;
 #ifdef BD_FILE_OPEN_DIRECT_IO_HINT
     // Read MVC packets on demand so two cache workers cannot reposition the same UDF stream.
-    if (bd_file_open_use_direct_io() && IsRemoteUdfImage(access.rootPath))
+    if (bd_file_open_use_direct_io() && ShouldReadMvcOnDemand(access.rootPath))
     {
       flags = XFILE::READ_NO_CACHE;
       CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::OpenFile - reading {} on demand", relPath);
@@ -4556,6 +4559,17 @@ bool CDVDInputStreamBluray::ProcessItem(int playitem)
         if (mpls->ext_sub_path[i].type == 8
           && mpls->ext_sub_path[i].sub_playitem_count == mpls->list_count)
         {
+          // CDVDDemuxFFmpeg::AddStream only combines the two views on a 3D display.
+          // Opening an unused extension starts a second cache reader on the same ISO.
+          if (!aml_display_support_3d())
+          {
+            CLog::Log(LOGDEBUG,
+                      "CDVDInputStreamBluray - skipping MVC extension for playlist {} "
+                      "(no 3D display support)",
+                      playitem);
+            break;
+          }
+
           CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - Enabling BD3D MVC demuxing");
           logComponentM(LOGDEBUG, LOGBLURAY, "MVC_Base_view_R_flag: {}", mvcBaseViewRFlag);
           m_bMVCPlayback = true;
@@ -4680,7 +4694,7 @@ bool CDVDInputStreamBluray::OpenMVCDemux(int playItem)
   {
     unsigned int flags = 0;
 #ifdef BD_FILE_OPEN_DIRECT_IO_HINT
-    if (IsRemoteUdfImage(m_root))
+    if (ShouldReadMvcOnDemand(m_root))
       flags = XFILE::READ_NO_CACHE;
 #endif
     CFileItem fileitem(CURL(strFileName), false);

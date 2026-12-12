@@ -971,7 +971,8 @@ udfread_block_input* CUDFBlockInput::GetBlockInput(const std::string& file)
     {
       m_bi->fp = fp;
       m_bi->filePath = file;
-      m_bi->isRemote = URIUtils::IsRemote(file);
+      // Loopback HTTP/DAV endpoints can serve or redirect network images.
+      m_bi->isRemote = URIUtils::IsRemote(file) || URIUtils::IsNetworkFilesystem(file);
 
       XFILE::SReadRange probe{};
       const bool supportsRange = (fp->IoControl(XFILE::IOCTRL_READ_RANGE, &probe) == 0);
