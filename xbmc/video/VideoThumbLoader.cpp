@@ -508,6 +508,14 @@ std::string CVideoThumbLoader::GetLocalArt(const CFileItem &item, const std::str
   if (item.SkipLocalArt())
     return "";
 
+  // InitCurrentItem runs alongside the player. Looking for artwork beside a
+  // playlist inside an image can mount the disc again after the player failed.
+  // Leave cached/library art, embedded art and background lookups available.
+  if (!item.m_bIsFolder && URIUtils::IsBlurayPath(item.GetDynPath()) &&
+      URIUtils::IsProtocol(item.GetDynURL().GetHostName(), "udf") &&
+      CServiceBroker::GetAppMessenger()->IsProcessThread())
+    return "";
+
   /* Cache directory for (sub) folders with Curl("streamed") filesystems. We need to do this
      else entering (new) directories from the app thread becomes much slower. This
      is caused by the fact that Curl Stat/Exist() is really slow and that the

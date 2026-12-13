@@ -721,7 +721,8 @@ bool CBlurayDirectory::GetDirectory(const CURL& url, CFileItemList& items)
   // Resolve the path but leave the disc closed.
   // Most requests are now served from the disc cache or by parsing a single playlist.
   // Neither needs libbluray or disc.inf, so both are deferred.
-  SetRealPath(root);
+  if (!SetRealPath(root))
+    return false;
 
   //
   // These options also return 'All Titles' and 'Menu' options (if supported on disc)
@@ -827,7 +828,7 @@ bool CBlurayDirectory::GetDirectory(const CURL& url, CFileItemList& items)
   return true;
 }
 
-void CBlurayDirectory::SetRealPath(const std::string& root)
+bool CBlurayDirectory::SetRealPath(const std::string& root)
 {
   m_realPath = root;
 
@@ -836,7 +837,14 @@ void CBlurayDirectory::SetRealPath(const std::string& root)
 
 #if defined(HAS_UDFREAD)
   m_udfMount.emplace(root);
+  if (CURL(root).IsProtocol("udf") && !m_udfMount->IsMounted())
+  {
+    CLog::LogF(LOGERROR, "Failed to mount UDF image for Blu-ray directory");
+    m_realPath.clear();
+    return false;
+  }
 #endif
+  return true;
 }
 
 bool CBlurayDirectory::EnsureBlurayOpen()
@@ -879,8 +887,7 @@ bool CBlurayDirectory::EnsureBlurayOpen()
 
 bool CBlurayDirectory::InitializeBluray(const std::string& root)
 {
-  SetRealPath(root);
-  return EnsureBlurayOpen();
+  return SetRealPath(root) && EnsureBlurayOpen();
 }
 
 bool CBlurayDirectory::HasMenuSupport()

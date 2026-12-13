@@ -30,7 +30,7 @@ using namespace std::chrono_literals;
 namespace
 {
 /*!
- \brief How long a volume stays mounted after the last reader lets go of it.
+ \brief How long a volume stays mounted between probes before playback.
 
  Examining a disc opens, reads and closes the volume several times in a row - the simple menu
  probes for index.bdmv, the directory lists the playlists, the player opens the disc - and each
@@ -48,7 +48,10 @@ constexpr auto CLEANUP_INTERVAL{1s};
 
 struct MountEntry
 {
-  std::shared_ptr<CUDFContext> context;
+  std::weak_ptr<CUDFContext> context;
+  // Only for the gaps between probes. Keeping this during playback would leave the
+  // metadata and media transfers open on the server after the player closes the disc.
+  std::shared_ptr<CUDFContext> keepAlive;
 
   //! Refreshed for as long as the volume has a reader, so a mount in use is never let go
   std::chrono::steady_clock::time_point lastUsed;
@@ -94,7 +97,15 @@ void CleanupThreadFunc()
 
     for (auto it = registry.mounts.begin(); it != registry.mounts.end();)
     {
-      if (it->second.context.use_count() > 1)
+      if (!it->second.keepAlive)
+      {
+        // Playback owns the lifetime. Only the weak lookup can be left behind.
+        if (it->second.context.expired())
+          it = registry.mounts.erase(it);
+        else
+          ++it;
+      }
+      else if (it->second.keepAlive.use_count() > 1)
       {
         // Something is reading from this volume, so its idle time starts again
         it->second.lastUsed = now;
@@ -103,7 +114,7 @@ void CleanupThreadFunc()
       else if (now - it->second.lastUsed >= MOUNT_GRACE)
       {
         CLog::LogF(LOGDEBUG, "Unmounting UDF volume of {}", CURL::GetRedacted(it->first));
-        expired.emplace_back(std::move(it->second.context));
+        expired.emplace_back(std::move(it->second.keepAlive));
         it = registry.mounts.erase(it);
       }
       else
@@ -158,7 +169,7 @@ bool CUDFContext::Mount(const std::string& image)
   return true;
 }
 
-std::shared_ptr<CUDFContext> CUDFContext::Get(const std::string& image)
+std::shared_ptr<CUDFContext> CUDFContext::Get(const std::string& image, UDFMountMode mode)
 {
   MountRegistry& registry{GetMountRegistry()};
 
@@ -168,8 +179,16 @@ std::shared_ptr<CUDFContext> CUDFContext::Get(const std::string& image)
 
   if (const auto it{registry.mounts.find(image)}; it != registry.mounts.end())
   {
-    it->second.lastUsed = std::chrono::steady_clock::now();
-    return it->second.context;
+    if (auto context = it->second.context.lock())
+    {
+      // Take the player's reference first. Later file/dir opens share the same
+      // volume without reinstating the grace period, even during bd_close.
+      if (mode == UDFMountMode::PLAYBACK)
+        it->second.keepAlive.reset();
+      it->second.lastUsed = std::chrono::steady_clock::now();
+      return context;
+    }
+    registry.mounts.erase(it);
   }
 
   // Cannot use make_shared as the constructor is private
@@ -181,16 +200,17 @@ std::shared_ptr<CUDFContext> CUDFContext::Get(const std::string& image)
   // that is re-mounting for every file
   CLog::LogF(LOGDEBUG, "Mounted UDF volume of {}", CURL::GetRedacted(image));
 
-  registry.mounts[image] = MountEntry{context, std::chrono::steady_clock::now()};
+  registry.mounts[image] = MountEntry{context, mode == UDFMountMode::PLAYBACK ? nullptr : context,
+                                      std::chrono::steady_clock::now()};
 
   return context;
 }
 
 
-CUDFMount::CUDFMount(const std::string& path)
+CUDFMount::CUDFMount(const std::string& path, UDFMountMode mode)
 {
   if (const CURL url{path}; url.IsProtocol("udf"))
-    m_context = CUDFContext::Get(url.GetHostName());
+    m_context = CUDFContext::Get(url.GetHostName(), mode);
 }
 
 uint64_t CUDFMount::StartMvc(const std::string& base,

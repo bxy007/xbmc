@@ -17,6 +17,13 @@ struct udfread;
 
 namespace XFILE
 {
+//! Playback holds its own reference until libbluray finishes closing the disc.
+enum class UDFMountMode
+{
+  DEFAULT,
+  PLAYBACK
+};
+
 /*!
  \brief A mounted UDF volume, shared by everything reading from the same image.
 
@@ -42,15 +49,14 @@ public:
 
   /*!
    \brief Get the mounted volume of an image, mounting it if nothing holds it mounted already.
-   The volume is unmounted once the last holder has let go of it and a short grace period has
-   passed, so that the run of opens examining a disc costs makes it through - the menu probing
-   for index.bdmv, the directory listing the playlists, the player opening the disc - without
-   re-mounting each time. Holding a mount across a run of opens with a CUDFMount still saves the
-   mount of the first one.
+   A short grace period bridges the gaps between probing index.bdmv, listing playlists and
+   starting playback. Once playback takes over, the last holder releases the volume immediately.
    \param image path to the image
+   \param mode PLAYBACK ends the grace period for this volume
    \return the mounted volume, or nullptr if the image could not be mounted
    */
-  static std::shared_ptr<CUDFContext> Get(const std::string& image);
+  static std::shared_ptr<CUDFContext> Get(const std::string& image,
+                                          UDFMountMode mode = UDFMountMode::DEFAULT);
 
   udfread* GetHandle() const { return m_udf; }
   int GetSourceChunkSize() const { return m_blockInput.GetSourceChunkSize(); }
@@ -79,7 +85,7 @@ public:
   /*!
    \param path any path or URL. Nothing is held unless it is a udf:// URL.
    */
-  explicit CUDFMount(const std::string& path);
+  explicit CUDFMount(const std::string& path, UDFMountMode mode = UDFMountMode::DEFAULT);
 
   ~CUDFMount() = default;
   CUDFMount(const CUDFMount&) = delete;
@@ -88,6 +94,7 @@ public:
   CUDFMount(CUDFMount&&) noexcept = default;
   CUDFMount& operator=(CUDFMount&&) noexcept = default;
 
+  bool IsMounted() const { return m_context != nullptr; }
   bool CanCacheMvc() const { return m_context && m_context->m_blockInput.CanCacheMvc(); }
   uint64_t StartMvc(const std::string& base,
                     const std::string& dependent,

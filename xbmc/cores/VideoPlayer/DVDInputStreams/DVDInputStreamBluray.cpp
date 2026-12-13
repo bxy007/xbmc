@@ -192,7 +192,7 @@ struct BlurayFileAccess
   explicit BlurayFileAccess(const std::string& root)
     : rootPath(root)
 #if defined(HAS_UDFREAD)
-    , udfMount(root)
+    , udfMount(root, XFILE::UDFMountMode::PLAYBACK)
 #endif
   {
   }
@@ -881,6 +881,14 @@ bool CDVDInputStreamBluray::Open()
   else
   {
     m_fileAccess = std::make_unique<BlurayFileAccess>(root);
+#if defined(HAS_UDFREAD)
+    // A failed image mount must not be retried by each libbluray callback.
+    if (CURL(root).IsProtocol("udf") && !m_fileAccess->udfMount.IsMounted())
+    {
+      CLog::Log(LOGERROR, "CDVDInputStreamBluray::Open - failed to mount UDF image");
+      return false;
+    }
+#endif
     if (!bd_open_files(m_bd, m_fileAccess.get(), dir_open, file_open))
     {
       CLog::Log(LOGERROR, "CDVDInputStreamBluray::Open - failed to open {} in files mode",

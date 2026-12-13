@@ -118,9 +118,10 @@ private:
   };
 
   /*!
-   \brief Resolve the disc's path through its directory handler, without touching the disc.
+   \brief Resolve the disc's path and hold the volume for a UDF image.
+   \return false if the image could not be mounted
    */
-  void SetRealPath(const std::string& root);
+  bool SetRealPath(const std::string& root);
 
   /*!
    \brief Open the disc with libbluray, unless already open.
