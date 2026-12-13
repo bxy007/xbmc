@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 
 using namespace std::chrono_literals;
@@ -36,6 +37,32 @@ namespace XFILE
 
     // IFIle methods
     bool Open(const CURL& url) override;
+
+    //! Minimum history guaranteed by a single memory window (zero for disk caching).
+    static size_t WindowHistory();
+
+    //! Take exclusive read access to an already positioned, cancellable source.
+    //! Only read [start, end), using absolute source offsets. On failure the
+    //! source remains with the caller. On success Close() cancels the source.
+    //! validate runs on the producer thread before each physical read.
+    bool OpenWindow(const std::shared_ptr<CFile>& source,
+                    int64_t start,
+                    int64_t end,
+                    uint32_t rate,
+                    std::function<bool(int64_t, size_t)> validate = {});
+    enum class WindowResult
+    {
+      HIT,
+      MISS,
+      IO_ERROR, //!< Timeout, failed source read or premature EOF.
+    };
+
+    //! Serve a complete range without seeking. Only IO_ERROR is retryable.
+    WindowResult ReadWindow(int64_t offset,
+                            void* buffer,
+                            size_t size,
+                            const std::atomic_bool* abort = nullptr);
+
     void Close() override;
     bool Exists(const CURL& url) override;
     int Stat(const CURL& url, struct __stat64* buffer) override;
@@ -58,11 +85,15 @@ namespace XFILE
     }
 
   private:
+    void StartCache(int64_t start, uint32_t rate);
     int64_t SeekInternal(int64_t iTarget);
 
     std::unique_ptr<CCacheStrategy> m_pCache;
     std::atomic<int> m_seekPossible{0};
     CFile m_source;
+    std::shared_ptr<CFile> m_windowSource;
+    std::function<bool(int64_t, size_t)> m_windowValidate;
+    int64_t m_windowStart{0};
     std::string m_sourcePath;
     CEvent m_seekEvent;
     CEvent m_seekEnded;

@@ -26,6 +26,8 @@
 #include <cassert>
 #include <inttypes.h>
 #include <memory>
+#include <new>
+#include <utility>
 
 #ifdef TARGET_POSIX
 #include "platform/posix/ConvUtils.h"
@@ -40,6 +42,87 @@ std::chrono::milliseconds GetThrottleWait(uint32_t bytesPerSecond)
   const double megabits = bytesPerSecond / 1024.0 / 1024.0 * 8.0;
   return std::chrono::milliseconds(std::clamp(static_cast<int>(110.0 - megabits), 30, 100));
 }
+
+// Two logical streams can request interleaved regions of the same physical
+// file. Keep the ring's cursor at the furthest delivered byte, even when the
+// next request consumes an earlier region. All offsets are absolute.
+class CWindowCache final : public CCircularCache
+{
+public:
+  using CCircularCache::CCircularCache;
+
+  using WindowResult = CFileCache::WindowResult;
+
+  void MarkSourceError()
+  {
+    std::lock_guard lock(m_sync);
+    m_sourceError = true;
+  }
+
+  WindowResult ReadAt(int64_t offset,
+                      char* buffer,
+                      size_t size,
+                      std::atomic<int64_t>& highWater,
+                      const std::atomic_bool* abort)
+  {
+    std::unique_lock lock(m_sync);
+    if (offset < m_beg || offset - m_end > static_cast<int64_t>(m_size_back) ||
+        size > m_size_back)
+      return WindowResult::MISS;
+
+    const int64_t end = offset + static_cast<int64_t>(size);
+    if (end > m_end)
+    {
+      // Free space before waiting. A forward gap and the request each fit
+      // in one quarter of the ring, leaving room for a full producer chunk.
+      m_cur = std::max(m_cur, std::min(offset, m_end));
+      highWater = m_cur;
+      m_space.Set();
+      const auto deadline = std::chrono::steady_clock::now() + 10s;
+      while (end > m_end)
+      {
+        if (abort && abort->load())
+          return WindowResult::MISS;
+        if (IsEndOfInput())
+          return m_sourceError ? WindowResult::IO_ERROR : WindowResult::MISS;
+        if (std::chrono::steady_clock::now() >= deadline)
+          return WindowResult::IO_ERROR;
+        lock.unlock();
+        m_written.Wait(50ms);
+        lock.lock();
+      }
+    }
+
+    // Keep the lock across both halves of a wrapped read and restore the
+    // high water mark before allowing the producer to reclaim any space.
+    const int64_t previous = m_cur;
+    m_cur = offset;
+    while (size > 0)
+    {
+      const int n = ReadFromCache(buffer, size);
+      if (n <= 0)
+      {
+        m_cur = previous;
+        return WindowResult::MISS;
+      }
+      buffer += n;
+      size -= n;
+    }
+    m_cur = std::max(previous, m_cur);
+    highWater = m_cur;
+    return WindowResult::HIT;
+  }
+
+  void EndOfInput() override
+  {
+    std::lock_guard lock(m_sync);
+    CCircularCache::EndOfInput();
+    m_written.Set();
+  }
+
+private:
+  bool m_sourceError{false};
+};
 } // namespace
 
 class CWriteRate
@@ -211,10 +294,85 @@ bool CFileCache::Open(const CURL& url)
     return false;
   }
 
-  m_readPos = 0;
-  m_writePos = 0;
+  StartCache(0, 1024 * 1024);
+  return true;
+}
+
+size_t CFileCache::WindowHistory()
+{
+  const auto component = CServiceBroker::GetSettingsComponent();
+  const auto settings = component ? component->GetSettings() : nullptr;
+  const int memory = settings ? settings->GetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE) : 0;
+  constexpr size_t MIB = 1024 * 1024;
+  if (memory <= 0 || static_cast<size_t>(memory) > UINT32_MAX / MIB)
+    return 0;
+  return static_cast<size_t>(memory) * MIB / 4;
+}
+
+bool CFileCache::OpenWindow(const std::shared_ptr<CFile>& source,
+                            int64_t start,
+                            int64_t end,
+                            uint32_t rate,
+                            std::function<bool(int64_t, size_t)> validate)
+{
+  Close();
+  std::lock_guard lock(m_sync);
+  if (!source || start < 0 || end <= start || !rate || source->GetPosition() != start ||
+      source->IoControl(IOCTRL_CANCEL_POSSIBLE, nullptr) != 1)
+    return false;
+
+  const auto component = CServiceBroker::GetSettingsComponent();
+  const auto settings = component ? component->GetSettings() : nullptr;
+  if (!settings)
+    return false;
+
+  const int chunk = CFile::DetermineChunkSize(
+      source->GetChunkSize(), settings->GetInt(CSettings::SETTING_FILECACHE_CHUNKSIZE));
+  // Disk caching or insufficient capacity for a bounded lookahead.
+  const size_t back = WindowHistory();
+  if (chunk <= 0 || static_cast<size_t>(chunk) > back)
+    return false;
+
+  auto cache = std::make_unique<CWindowCache>(3 * back, back);
+  if (cache->Open() != CACHE_RC_OK)
+    return false;
+  cache->Reset(start);
+  m_pCache = std::move(cache);
+  m_fileSize = end;
+  m_windowSource = source;
+  m_windowValidate = std::move(validate);
+  m_windowStart = start;
+  m_sourcePath = "sequential window";
+  m_seekPossible = 0;
+  m_chunkSize = chunk;
+  m_maxForward = m_forwardCacheSize = 3 * back;
+  CLog::Log(LOGDEBUG,
+            "MVC cache open start={} end={} memoryMiB={} chunk={} rate={}", start,
+            end, back * 4 / (1024 * 1024), chunk, rate);
+  StartCache(start, rate);
+  return true;
+}
+
+CFileCache::WindowResult CFileCache::ReadWindow(int64_t offset,
+                                                void* buffer,
+                                                size_t size,
+                                                const std::atomic_bool* abort)
+{
+  std::lock_guard lock(m_sync);
+  const int64_t end = m_fileSize;
+  if (!m_windowSource || !buffer || offset < 0 || offset > end ||
+      size > static_cast<uint64_t>(end - offset))
+    return WindowResult::MISS;
+  return static_cast<CWindowCache&>(*m_pCache)
+      .ReadAt(offset, static_cast<char*>(buffer), size, m_readPos, abort);
+}
+
+void CFileCache::StartCache(int64_t start, uint32_t rate)
+{
+  m_readPos = start;
+  m_writePos = start;
   m_deferredEofPos.store(-1, std::memory_order_relaxed);
-  m_writeRate = 1024 * 1024;
+  m_writeRate = rate;
   m_writeRateActual = 0;
   m_writeRateLowSpeed = 0;
   m_bFilling = true;
@@ -222,8 +380,6 @@ bool CFileCache::Open(const CURL& url)
   m_seekEnded.Reset();
 
   CThread::Create(false);
-
-  return true;
 }
 
 void CFileCache::Process()
@@ -236,7 +392,7 @@ void CFileCache::Process()
   }
 
   // create our read buffer
-  std::unique_ptr<char[]> buffer(new char[m_chunkSize]);
+  std::unique_ptr<char[]> buffer(new (std::nothrow) char[m_chunkSize]);
   if (buffer == nullptr)
   {
     CLog::Log(LOGERROR, "CFileCache::{} - <{}> failed to allocate read buffer", __FUNCTION__,
@@ -254,15 +410,21 @@ void CFileCache::Process()
 
   CWriteRate limiter;
   CWriteRate average;
+  limiter.Reset(m_writePos);
+  average.Reset(m_writePos);
+  CFile& source = m_windowSource ? *m_windowSource : m_source;
 
   while (!m_bStop)
   {
     // Update filesize
-    m_fileSize = m_source.GetLength();
+    if (!m_windowSource)
+      m_fileSize = m_source.GetLength();
 
     // check for seek events
     if (m_seekEvent.Wait(0ms))
     {
+      if (m_windowSource) // Only StopThread may signal a sequential window.
+        break;
       m_seekEvent.Reset();
       const int64_t cacheMaxPos = m_pCache->CachedDataEndPosIfSeekTo(m_seekPos);
       const bool cacheReachEOF = (cacheMaxPos == m_fileSize);
@@ -350,9 +512,25 @@ void CFileCache::Process()
 
     ssize_t iRead = 0;
     if (maxSourceRead > 0)
-      iRead = m_source.Read(buffer.get(), maxSourceRead);
+    {
+      if (m_windowValidate && !m_windowValidate(m_writePos, maxSourceRead))
+      {
+        CLog::Log(LOGDEBUG, "MVC cache boundary offset={} size={}", m_writePos, maxSourceRead);
+        break;
+      }
+      iRead = source.Read(buffer.get(), maxSourceRead);
+    }
     if (iRead <= 0)
     {
+      if (m_windowSource)
+      {
+        // OnExit signals EOF for every exit, including a rejected mapping.
+        // Report only a failed source read before the known end as retryable.
+        if (maxSourceRead > 0 && !m_bStop)
+          static_cast<CWindowCache&>(*m_pCache).MarkSourceError();
+        break;
+      }
+
       // Check for actual EOF and retry as long as we still have data in our cache
       if (m_writePos < m_fileSize && m_pCache->WaitForData(0, 0ms) > 0)
       {
@@ -643,6 +821,14 @@ void CFileCache::Close()
   if (m_pCache)
     m_pCache->Close();
 
+  if (m_windowSource)
+  {
+    CLog::Log(LOGDEBUG, "MVC cache close start={} filled={} forward={}", m_windowStart,
+              m_writePos - m_windowStart, m_writePos - m_readPos.load());
+    m_windowValidate = {};
+    m_pCache.reset();
+    m_windowSource.reset();
+  }
   m_source.Close();
 }
 
@@ -660,6 +846,8 @@ int64_t CFileCache::GetLength()
 void CFileCache::StopThread(bool bWait /*= true*/)
 {
   m_bStop = true;
+  if (m_windowSource)
+    m_windowSource->IoControl(IOCTRL_CANCEL, nullptr);
   //Process could be waiting for seekEvent
   m_seekEvent.Set();
   CThread::StopThread(bWait);

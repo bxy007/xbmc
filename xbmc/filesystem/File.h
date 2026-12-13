@@ -93,6 +93,7 @@ public:
   const std::vector<std::string> GetPropertyValues(XFILE::FileProperty type, const std::string &name = "") const;
   ssize_t LoadFile(const std::string& filename, std::vector<uint8_t>& outputBuffer);
 
+  static bool ShouldCacheMedia(const std::string& path);
   static int DetermineChunkSize(const int srcChunkSize, const int reqChunkSize);
 
   const std::unique_ptr<BitstreamStats>& GetBitstreamStats() const { return m_bitStreamStats; }

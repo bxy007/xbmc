@@ -242,6 +242,19 @@ bool CFile::Open(const std::string& strFileName, const unsigned int flags)
   return Open(pathToUrl, flags);
 }
 
+bool CFile::ShouldCacheMedia(const std::string& path)
+{
+  const auto component = CServiceBroker::GetSettingsComponent();
+  const auto settings = component ? component->GetSettings() : nullptr;
+  const int mode = settings ? settings->GetInt(CSettings::SETTING_FILECACHE_BUFFERMODE)
+                            : CACHE_BUFFER_MODE_NETWORK;
+  return (mode == CACHE_BUFFER_MODE_INTERNET && URIUtils::IsInternetStream(path, true)) ||
+         (mode == CACHE_BUFFER_MODE_TRUE_INTERNET && URIUtils::IsInternetStream(path, false)) ||
+         (mode == CACHE_BUFFER_MODE_NETWORK && URIUtils::IsNetworkFilesystem(path)) ||
+         (mode == CACHE_BUFFER_MODE_ALL &&
+          (URIUtils::IsNetworkFilesystem(path) || URIUtils::IsHD(path)));
+}
+
 bool CFile::Open(const CURL& file, const unsigned int flags)
 {
   if (m_pFile)
@@ -275,40 +288,14 @@ bool CFile::Open(const CURL& file, const unsigned int flags)
         return false;
     }
 
-    /*
-    * There are 5 buffer modes available (configurable in as.xml)
-    * 0) Buffer all internet filesystems (like 2 but additionally also ftp, webdav, etc.)
-    * 1) Buffer all filesystems (including local)
-    * 2) Only buffer true internet filesystems (streams) (http, etc.)
-    * 3) No buffer
-    * 4) Buffer all remote (non-local) filesystems
-    */
     if (!(m_flags & READ_NO_CACHE))
     {
       const std::string pathToUrl(url.Get());
 
-      if (URIUtils::IsDVD(pathToUrl) || URIUtils::IsBluray(pathToUrl) ||
-          (m_flags & READ_AUDIO_VIDEO))
-      {
-        const auto settingsComponent = CServiceBroker::GetSettingsComponent();
-        const auto settings = settingsComponent ? settingsComponent->GetSettings() : nullptr;
-
-        const int cacheBufferMode =
-            (settings) ? settings->GetInt(CSettings::SETTING_FILECACHE_BUFFERMODE)
-                       : CACHE_BUFFER_MODE_NETWORK;
-
-        if ((cacheBufferMode == CACHE_BUFFER_MODE_INTERNET &&
-             URIUtils::IsInternetStream(pathToUrl, true)) ||
-            (cacheBufferMode == CACHE_BUFFER_MODE_TRUE_INTERNET &&
-             URIUtils::IsInternetStream(pathToUrl, false)) ||
-            (cacheBufferMode == CACHE_BUFFER_MODE_NETWORK &&
-             URIUtils::IsNetworkFilesystem(pathToUrl)) ||
-            (cacheBufferMode == CACHE_BUFFER_MODE_ALL &&
-             (URIUtils::IsNetworkFilesystem(pathToUrl) || URIUtils::IsHD(pathToUrl))))
-        {
-          m_flags |= READ_CACHED;
-        }
-      }
+      if ((URIUtils::IsDVD(pathToUrl) || URIUtils::IsBluray(pathToUrl) ||
+           (m_flags & READ_AUDIO_VIDEO)) &&
+          ShouldCacheMedia(pathToUrl))
+        m_flags |= READ_CACHED;
 
       if (m_flags & READ_CACHED)
       {

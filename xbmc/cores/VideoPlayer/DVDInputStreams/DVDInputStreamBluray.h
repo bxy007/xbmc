@@ -313,6 +313,7 @@ protected:
 
   bool OpenMVCDemux(int playItem);
   bool CloseMVCDemux();
+  void NotifyMvcSeek();
   void SeekMVCDemux(int64_t time);
 
   IVideoPlayer* m_player = nullptr;
@@ -480,6 +481,7 @@ protected:
     HOLD_EXIT
   };
   std::atomic<EHoldState> m_hold{HOLD_NONE};
+  const std::shared_ptr<std::atomic_bool> m_mvcAbort{std::make_shared<std::atomic_bool>(false)};
   BD_EVENT m_event;
   uint32_t m_lastReadEvent = BD_EVENT_NONE;
 #ifdef HAVE_LIBBLURAY_BDJ

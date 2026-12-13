@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -73,8 +74,19 @@ public:
   udfread_block_input* GetBlockInput(const std::string& file);
   int GetSourceChunkSize() const;
 
+  // One paired play item may borrow the dedicated stream. A late close from a
+  // previous playback session must not stop its successor on the shared mount.
+  bool CanCacheMvc() const;
+  uint64_t StartMvc(int64_t start,
+                    int64_t end,
+                    uint32_t rate,
+                    std::function<bool(int64_t, size_t)> validate,
+                    std::shared_ptr<const std::atomic_bool> abort = {});
+  void OnMvcSeek(uint64_t token);
+  void StopMvc(uint64_t token);
 
 private:
+  struct MvcStream;
   struct UDF_BI;
 
   static int Close(udfread_block_input* bi);
@@ -165,6 +177,8 @@ private:
     std::shared_ptr<XFILE::CFile> streamFp{nullptr};
     int64_t streamPos{-1};
     bool streamEverOpened{false};
+    uint64_t mvcGeneration{0};
+    std::unique_ptr<MvcStream> mvc;
   };
 
   std::unique_ptr<UDF_BI> m_bi{nullptr};

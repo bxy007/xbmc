@@ -206,6 +206,12 @@ struct BlurayFileAccess
 #if defined(HAS_UDFREAD)
   // Share the disc's UDF mount across file opens, including during shutdown.
   XFILE::CUDFMount udfMount;
+  uint64_t mvcCacheToken{0};
+  void StopMvcCache()
+  {
+    if (mvcCacheToken)
+      udfMount.StopMvc(std::exchange(mvcCacheToken, 0));
+  }
 #endif
 };
 
@@ -408,11 +414,11 @@ BD_FILE_H* file_open(void* handle, const char* relPath)
   {
     flags = XFILE::READ_AUDIO_VIDEO;
 #ifdef BD_FILE_OPEN_DIRECT_IO_HINT
-    // Read MVC packets on demand so two cache workers cannot reposition the same UDF stream.
+    // Both views read on demand from UDF. Only the backing ISO may prefetch.
     if (bd_file_open_use_direct_io() && ShouldReadMvcOnDemand(access.rootPath))
     {
       flags = XFILE::READ_NO_CACHE;
-      CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::OpenFile - reading {} on demand", relPath);
+      CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::OpenFile - reading {} on demand from UDF", relPath);
     }
 #endif
   }
@@ -548,6 +554,9 @@ CDVDInputStreamBluray::~CDVDInputStreamBluray()
 
 void CDVDInputStreamBluray::Abort()
 {
+  // The reader can be waiting under the UDF stream lock. Signal it without
+  // accessing the file callback or taking any of the player's locks.
+  m_mvcAbort->store(true);
   m_hold = HOLD_EXIT;
   CDVDInputStream::Abort();
 }
@@ -747,6 +756,7 @@ void CDVDInputStreamBluray::PlayMenuSound(uint32_t id)
 
 bool CDVDInputStreamBluray::Open()
 {
+  m_mvcAbort->store(false);
   BdCloseWorker::Instance().WaitForIdle();
 
   if(m_player == nullptr)
@@ -1205,6 +1215,11 @@ void CDVDInputStreamBluray::ReplaceTitleInfo(BLURAY_TITLE_INFO* incoming)
 // the player still plays the title out of its queues until the next stream
 void CDVDInputStreamBluray::ReleaseTitle()
 {
+#if defined(HAS_UDFREAD)
+  // A normal end can leave BD-J idle without a playlist-stop event.
+  if (m_fileAccess)
+    m_fileAccess->StopMvcCache();
+#endif
   const int totalTime = GetTotalTime();
   if (m_titleInfo && m_clip)
     StashBoundaryClip();
@@ -1486,6 +1501,9 @@ void CDVDInputStreamBluray::ProcessEvent() {
 
   case BD_EVENT_SEEK:
     logComponentM(LOGDEBUG, LOGBLURAY, "CDVDInputStreamBluray - BD_EVENT_SEEK");
+    // The disc program can seek within a clip without calling the player's seek methods.
+    if (m_navmode && m_bMVCPlayback)
+      NotifyMvcSeek();
     ResetSeamTimeOffset("seek");
     ResetTitleEnd();
     // a disc program seek after the released title end plays the title again; a seek within the
@@ -1887,6 +1905,10 @@ void CDVDInputStreamBluray::ProcessEvent() {
 
   case BD_EVENT_PLAYLIST_STOP:
     logComponentM(LOGDEBUG, LOGBLURAY, "CDVDInputStreamBluray - BD_EVENT_PLAYLIST_STOP: flush buffers");
+#if defined(HAS_UDFREAD)
+    if (m_fileAccess)
+      m_fileAccess->StopMvcCache();
+#endif
     m_subtitleSelectGen.fetch_add(1, std::memory_order_release);
     m_titleEndWait = false;
     m_playItemStill = false;
@@ -2144,7 +2166,11 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
                           m_event.param);
             m_wrapSeekExempt = true;
             if (m_bMVCPlayback)
+            {
+              // A seamless repeat can keep both views open without a BD_EVENT_SEEK.
+              NotifyMvcSeek();
               m_stereoResyncRequested.store(true, std::memory_order_relaxed);
+            }
             ProcessEvent();
             m_event.event = BD_EVENT_NONE;
             break;
@@ -2924,6 +2950,14 @@ int CDVDInputStreamBluray::GetTime()
   return m_dispTimeBeforeRead;
 }
 
+void CDVDInputStreamBluray::NotifyMvcSeek()
+{
+#if defined(HAS_UDFREAD)
+  if (m_fileAccess && m_fileAccess->mvcCacheToken)
+    m_fileAccess->udfMount.OnMvcSeek(m_fileAccess->mvcCacheToken);
+#endif
+}
+
 bool CDVDInputStreamBluray::PosTime(int ms)
 {
   if (m_navmode && (m_uoMask.load() & BLURAY_UO_TIME_SEARCH_MASK))
@@ -2939,6 +2973,7 @@ bool CDVDInputStreamBluray::PosTime(int ms)
   BdjPopup opening = BdjPopup::OPENING;
   m_bdjPopup.compare_exchange_strong(opening, BdjPopup::CLOSED);
   m_seamlessPlayItem = false;
+  NotifyMvcSeek();
   if(bd_seek_time(m_bd, ms * 90) < 0)
     return false;
 
@@ -3008,6 +3043,7 @@ bool CDVDInputStreamBluray::SeekChapter(int ch)
 {
   const bool joinHeld = IsJoinHeld();
   m_seamlessPlayItem = false;
+  NotifyMvcSeek();
   if(m_titleInfo && bd_seek_chapter(m_bd, ch-1) < 0)
     return false;
 
@@ -3072,6 +3108,7 @@ int64_t CDVDInputStreamBluray::Seek(int64_t offset, int whence)
   else if(whence != SEEK_SET)
     return -1;
 
+  NotifyMvcSeek();
   int64_t pos = bd_seek(m_bd, offset);
   if(pos < 0)
   {
@@ -4666,17 +4703,40 @@ bool CDVDInputStreamBluray::OpenMVCDemux(int playItem)
     return false;
   }
 
+  const auto* subClip = pl->ext_sub_path[m_nMVCSubPathIndex].sub_play_item[playItem].clip;
+  if (!subClip)
+    return false;
+  const std::string dependent(subClip->clip_id);
   std::string strFileName;
   strFileName.append(m_root);
   strFileName.append("/BDMV/STREAM/");
-  strFileName.append(pl->ext_sub_path[m_nMVCSubPathIndex].sub_play_item[playItem].clip->clip_id);
+  strFileName.append(dependent);
   strFileName.append(".m2ts");
 
   CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::OpenMVCDemuxer(): Opening MVC extension stream at {}", strFileName);
 
   std::string relPath = "BDMV/STREAM/";
-  relPath.append(pl->ext_sub_path[m_nMVCSubPathIndex].sub_play_item[playItem].clip->clip_id);
+  relPath.append(dependent);
   relPath.append(".m2ts");
+
+#if defined(HAS_UDFREAD) && defined(BD_FILE_OPEN_DIRECT_IO_HINT)
+  std::string base;
+  uint32_t playlist = 0;
+  uint64_t duration90k = 0;
+  if (m_fileAccess && ShouldReadMvcOnDemand(m_root))
+  {
+    std::lock_guard lock(m_clipTableMutex);
+    if (m_titleInfo && m_titleInfo->angle_count <= 1 &&
+        static_cast<uint32_t>(playItem) < m_titleInfo->clip_count)
+    {
+      const auto& clip = m_titleInfo->clips[playItem];
+      base = clip.clip_id;
+      playlist = m_titleInfo->playlist;
+      if (clip.out_time > clip.in_time)
+        duration90k = clip.out_time - clip.in_time;
+    }
+  }
+#endif
 
   BD_FILE_H* bdFile = bd_open_file_dec(m_bd, relPath.c_str());
   if (bdFile)
@@ -4731,12 +4791,28 @@ bool CDVDInputStreamBluray::OpenMVCDemux(int playItem)
                             "CDVDInputStreamBluray::OpenMVCDemux - clip table changed during open, "
                             "playitem {} not tracked (clips={})",
                             playItem, m_titleInfo ? m_titleInfo->clip_count : 0u);
+#if defined(HAS_UDFREAD) && defined(BD_FILE_OPEN_DIRECT_IO_HINT)
+    if (!m_titleInfo || playlist != m_titleInfo->playlist ||
+        static_cast<uint32_t>(playItem) >= m_titleInfo->clip_count ||
+        base != m_titleInfo->clips[playItem].clip_id)
+      duration90k = 0;
+#endif
   }
+#if defined(HAS_UDFREAD) && defined(BD_FILE_OPEN_DIRECT_IO_HINT)
+  // Finish probing the extension before borrowing the stream for read-ahead.
+  if (duration90k && !m_mvcAbort->load())
+    m_fileAccess->mvcCacheToken =
+        m_fileAccess->udfMount.StartMvc(base, dependent, duration90k, m_mvcAbort);
+#endif
   return true;
 }
 
 bool CDVDInputStreamBluray::CloseMVCDemux()
 {
+#if defined(HAS_UDFREAD)
+  if (m_fileAccess)
+    m_fileAccess->StopMvcCache();
+#endif
   if (m_pMVCDemux)
   {
     delete m_pMVCDemux;

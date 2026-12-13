@@ -11,6 +11,7 @@
 #include "IFileTypes.h"
 #include "URL.h"
 #include "filesystem/File.h"
+#include "filesystem/FileCache.h"
 #include "utils/URIUtils.h"
 #include "utils/log.h"
 
@@ -18,6 +19,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <utility>
 
 #include <udfread/udfread.h>
 
@@ -85,6 +87,108 @@ bool CUDFBlockInput::IsStreamRead()
   return g_streamReadDepth > 0;
 }
 
+// Only accessed under streamLock. The worker exclusively owns the former
+// streamFp and never calls into this block input, even during cancellation.
+struct CUDFBlockInput::MvcStream
+{
+  int64_t start{0};
+  int64_t headMargin{0};
+  int64_t end{0};
+  uint32_t rate{0};
+  std::function<bool(int64_t, size_t)> validate;
+  std::shared_ptr<const std::atomic_bool> abort;
+  std::unique_ptr<XFILE::CFileCache> cache;
+  int64_t lastEnd{-1};
+  uint64_t delivered{0};
+  uint64_t backwards{0};
+  unsigned int misses{0};
+  unsigned int shortWindows{0};
+  unsigned int startFailures{0};
+
+  bool Aborted() const { return abort && abort->load(); }
+
+  int64_t WindowStart(int64_t offset, size_t count) const
+  {
+    // The main file can be requested before the leading dependent extent.
+    if (offset - start <= headMargin)
+      return start;
+
+    // On menu resume the demuxer can probe a view's end in small descending
+    // steps. Leave room for those reads in the same window, otherwise every
+    // step misses and disables read-ahead for the entire feature.
+    if (count <= 64 * 1024)
+      return offset - std::min<int64_t>(1024 * 1024, headMargin);
+    return offset;
+  }
+
+  void CloseWindow()
+  {
+    if (cache)
+    {
+      cache.reset();
+      CLog::Log(LOGDEBUG, "MVC cache delivered={} backwards={} misses={}", delivered, backwards,
+                misses);
+      lastEnd = -1;
+      delivered = backwards = 0;
+    }
+  }
+
+  ~MvcStream() { CloseWindow(); }
+};
+
+bool CUDFBlockInput::CanCacheMvc() const
+{
+  return m_bi && m_bi->enableBackgroundPrefetch && m_bi->allowStreamChannel &&
+         m_bi->supportsReadRange && m_bi->fileSize > 0 &&
+         XFILE::CFile::ShouldCacheMedia(m_bi->filePath);
+}
+
+uint64_t CUDFBlockInput::StartMvc(int64_t start,
+                                 int64_t end,
+                                 uint32_t rate,
+                                 std::function<bool(int64_t, size_t)> validate,
+                                 std::shared_ptr<const std::atomic_bool> abort)
+{
+  if (!CanCacheMvc() || start < 0 || end <= start || end > m_bi->fileSize || !rate || !validate)
+    return 0;
+
+  const size_t history = XFILE::CFileCache::WindowHistory();
+  if (!history)
+    return 0;
+  std::lock_guard lock(m_bi->streamLock);
+  auto mvc = std::make_unique<MvcStream>();
+  mvc->start = start;
+  mvc->headMargin = std::min<size_t>(8 * 1024 * 1024, history / 2);
+  mvc->end = end;
+  mvc->rate = rate;
+  mvc->validate = std::move(validate);
+  mvc->abort = std::move(abort);
+  m_bi->mvc = std::move(mvc);
+  return ++m_bi->mvcGeneration;
+}
+
+void CUDFBlockInput::OnMvcSeek(uint64_t token)
+{
+  if (!m_bi || !token)
+    return;
+
+  std::lock_guard lock(m_bi->streamLock);
+  // Repeated player seeks (especially rewind) do not indicate an unsuitable
+  // disc layout. Keep the current window if the new position is still in it.
+  if (token == m_bi->mvcGeneration && m_bi->mvc)
+    m_bi->mvc->shortWindows = 0;
+}
+
+void CUDFBlockInput::StopMvc(uint64_t token)
+{
+  if (m_bi && token)
+  {
+    std::lock_guard lock(m_bi->streamLock);
+    if (token == m_bi->mvcGeneration)
+      m_bi->mvc.reset();
+  }
+}
+
 CUDFBlockInput::UDF_BI::~UDF_BI()
 {
   StopPrefetch();
@@ -119,6 +223,7 @@ int CUDFBlockInput::Close(udfread_block_input* bi)
   // Consistent lock ordering: streamLock, then ioLock -> cacheLock
   {
     std::lock_guard streamLock(m_bi->streamLock);
+    m_bi->mvc.reset();
     if (m_bi->streamFp)
     {
       m_bi->streamFp->Close();
@@ -707,7 +812,54 @@ int CUDFBlockInput::ReadStream(UDF_BI& bi, uint32_t lba, void* buf, uint32_t blo
   std::lock_guard streamLock(bi.streamLock);
 
   const int64_t offset = static_cast<int64_t>(lba) * UDF_BLOCK_SIZE;
+  if (blocks > SIZE_MAX / UDF_BLOCK_SIZE)
+    return -1;
   const size_t want = static_cast<size_t>(blocks) * UDF_BLOCK_SIZE;
+
+  using WindowResult = XFILE::CFileCache::WindowResult;
+  auto readWindow = [&]()
+  {
+    auto& mvc = *bi.mvc;
+    const auto result = mvc.cache->ReadWindow(offset, buf, want, mvc.abort.get());
+    if (result != WindowResult::HIT)
+      return result;
+    if (offset < mvc.lastEnd)
+      ++mvc.backwards;
+    mvc.lastEnd = offset + want;
+    mvc.delivered += want;
+    return WindowResult::HIT;
+  };
+
+  bool paired = bi.mvc && offset >= bi.mvc->start && offset < bi.mvc->end &&
+                want <= static_cast<uint64_t>(bi.mvc->end - offset);
+  if (paired && bi.mvc->Aborted())
+    return -1;
+  if (bi.mvc && bi.mvc->cache)
+  {
+    if (paired && readWindow() == WindowResult::HIT)
+      return static_cast<int>(blocks);
+
+    // Drop the worker before a chapter jump, a different clip, or a cache
+    // miss. No second media download may compete for the same ISO.
+    auto& mvc = *bi.mvc;
+    if (paired && !mvc.Aborted())
+      ++mvc.misses;
+    constexpr int64_t MAX_LOCAL_JUMP = 64 * 1024 * 1024;
+    const bool nearby = offset >= mvc.lastEnd - MAX_LOCAL_JUMP &&
+                        offset <= mvc.lastEnd + MAX_LOCAL_JUMP;
+    mvc.shortWindows =
+        paired && nearby && mvc.delivered < MAX_LOCAL_JUMP ? mvc.shortWindows + 1 : 0;
+    mvc.CloseWindow();
+    if (paired && mvc.Aborted())
+      return -1;
+    if (mvc.shortWindows >= 3)
+    {
+      // Avoid repeatedly allocating a cache that cannot span this layout.
+      CLog::Log(LOGDEBUG, "MVC cache fallback after repeated local misses");
+      bi.mvc.reset();
+      paired = false;
+    }
+  }
 
   auto openWithOffset = [&](const std::string& targetUrl, int64_t startOff,
                             unsigned int flags) -> std::shared_ptr<XFILE::CFile>
@@ -804,9 +956,10 @@ int CUDFBlockInput::ReadStream(UDF_BI& bi, uint32_t lba, void* buf, uint32_t blo
 
   for (int attempt = 0; attempt < 2; ++attempt)
   {
+    const int64_t start = paired ? bi.mvc->WindowStart(offset, want) : offset;
     if (!bi.streamFp)
     {
-      if (!openStreamAt(offset, attempt == 0))
+      if (!openStreamAt(start, attempt == 0))
       {
         if (!bi.streamEverOpened)
         {
@@ -819,10 +972,10 @@ int CUDFBlockInput::ReadStream(UDF_BI& bi, uint32_t lba, void* buf, uint32_t blo
       }
     }
 
-    if (bi.streamPos != offset)
+    if (bi.streamPos != start)
     {
-      const int64_t pos = bi.streamFp->Seek(offset, SEEK_SET);
-      if (pos != offset)
+      const int64_t pos = bi.streamFp->Seek(start, SEEK_SET);
+      if (pos != start)
       {
         bi.streamFp->Close();
         bi.streamFp.reset();
@@ -831,7 +984,68 @@ int CUDFBlockInput::ReadStream(UDF_BI& bi, uint32_t lba, void* buf, uint32_t blo
           continue;
         return -1;
       }
-      bi.streamPos = offset;
+      bi.streamPos = start;
+    }
+
+    if (paired)
+    {
+      auto& mvc = *bi.mvc;
+      auto cache = std::make_unique<XFILE::CFileCache>(XFILE::READ_AUDIO_VIDEO);
+      if (cache->OpenWindow(bi.streamFp, start, mvc.end, mvc.rate, mvc.validate))
+      {
+        bi.streamFp.reset();
+        bi.streamPos = -1;
+        mvc.cache = std::move(cache);
+        const auto result = readWindow();
+        if (result == WindowResult::HIT)
+        {
+          if (mvc.startFailures)
+          {
+            CLog::Log(LOGDEBUG, "MVC cache recovered after {} failed starts", mvc.startFailures);
+            mvc.startFailures = 0;
+          }
+          return static_cast<int>(blocks);
+        }
+        mvc.CloseWindow();
+        if (mvc.Aborted())
+          return -1;
+
+        // Serve this request directly. Only a source error warrants another
+        // window on the next demand. Seeks must not reset the I/O retry limit.
+        constexpr unsigned int MAX_START_FAILURES = 3;
+        if (result == WindowResult::IO_ERROR && ++mvc.startFailures < MAX_START_FAILURES)
+        {
+          CLog::Log(LOGDEBUG, "MVC cache start I/O failure {}, retry on next demand",
+                    mvc.startFailures);
+        }
+        else
+        {
+          CLog::Log(LOGDEBUG, "MVC cache fallback after failed start, I/O failures={}",
+                    mvc.startFailures);
+          bi.mvc.reset();
+        }
+        paired = false;
+        if (!openStreamAt(offset, false))
+          return STREAM_OPEN_UNAVAILABLE;
+        if (bi.streamPos != offset)
+          continue;
+      }
+      else
+      {
+        bi.mvc.reset();
+        paired = false;
+        // Even if allocation failed after positioning at a pair boundary,
+        // never return that earlier data as the requested view.
+        if (start != offset)
+        {
+          bi.streamPos = bi.streamFp->Seek(offset, SEEK_SET);
+          if (bi.streamPos != offset)
+          {
+            bi.streamFp.reset();
+            continue;
+          }
+        }
+      }
     }
 
     const ssize_t read = bi.streamFp->Read(buf, want);

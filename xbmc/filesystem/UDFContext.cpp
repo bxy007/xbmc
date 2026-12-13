@@ -12,6 +12,7 @@
 #include "threads/CriticalSection.h"
 #include "utils/log.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -190,5 +191,94 @@ CUDFMount::CUDFMount(const std::string& path)
 {
   if (const CURL url{path}; url.IsProtocol("udf"))
     m_context = CUDFContext::Get(url.GetHostName());
+}
+
+uint64_t CUDFMount::StartMvc(const std::string& base,
+                            const std::string& dependent,
+                            uint64_t duration90k,
+                            const std::shared_ptr<const std::atomic_bool>& abort)
+{
+  if (!m_context || !m_context->m_blockInput.CanCacheMvc() || !duration90k ||
+      base.size() != 5 || dependent.size() != 5 || base == dependent ||
+      base.find_first_not_of("0123456789") != std::string::npos ||
+      dependent.find_first_not_of("0123456789") != std::string::npos)
+    return 0;
+
+  // Only inspect file descriptors. libudfread keeps the allocation descriptors
+  // in the open handle, so subsequent file_lba calls require no media reads.
+  auto open = [this](const std::string& name)
+  {
+    const auto path = "BDMV/STREAM/" + name;
+    return std::shared_ptr<UDFFILE>(udfread_file_open(m_context->GetHandle(), path.c_str()),
+                                    udfread_file_close);
+  };
+  const auto ssif = open("SSIF/" + base + ".ssif");
+  if (!ssif)
+    return 0;
+  const auto main = open(base + ".m2ts");
+  const auto sub = open(dependent + ".m2ts");
+  if (!main || !sub)
+    return 0;
+
+  const int64_t bytes = udfread_file_size(ssif.get());
+  const int64_t mainBytes = udfread_file_size(main.get());
+  const int64_t subBytes = udfread_file_size(sub.get());
+  constexpr int64_t MIN_STREAM = 4 * 1024 * 1024;
+  if (mainBytes <= MIN_STREAM || subBytes <= MIN_STREAM || bytes <= mainBytes ||
+      bytes - mainBytes != subBytes || bytes % UDF_BLOCK_SIZE != 0 ||
+      bytes / UDF_BLOCK_SIZE > UINT32_MAX)
+    return 0;
+
+  const uint32_t mainLba = udfread_file_lba(main.get(), 0);
+  const uint32_t subLba = udfread_file_lba(sub.get(), 0);
+  const uint32_t first = std::min(mainLba, subLba);
+  const uint32_t second = std::max(mainLba, subLba);
+  if (!first || first == second || udfread_file_lba(ssif.get(), 0) != first ||
+      bytes / UDF_BLOCK_SIZE > UINT32_MAX - first)
+    return 0;
+
+  // Confirm a switch to the other view and back. A concatenation of two
+  // complete files would otherwise qualify as an interleaved stream.
+  UDFFILE* leading = first == subLba ? sub.get() : main.get();
+  const uint32_t gap = second - first;
+  if (gap >= udfread_file_size(leading) / UDF_BLOCK_SIZE ||
+      udfread_file_lba(leading, gap - 1) != second - 1 ||
+      udfread_file_lba(leading, gap) <= second || udfread_file_lba(ssif.get(), gap) != second)
+    return 0;
+
+  const int64_t start = static_cast<int64_t>(first) * UDF_BLOCK_SIZE;
+  // Validate exactly the part about to be fetched. Stop at any discontinuity.
+  // The byte addresses handed to libudfread always come from the original
+  // m2ts mappings, including after a jump or on a fragmented image.
+  auto contiguous = [ssif, first](int64_t offset, size_t count)
+  {
+    const int64_t last = (offset + count - 1) / UDF_BLOCK_SIZE;
+    for (int64_t block = offset / UDF_BLOCK_SIZE; block <= last; ++block)
+    {
+      if (udfread_file_lba(ssif.get(), static_cast<uint32_t>(block - first)) != block)
+        return false;
+    }
+    return true;
+  };
+
+  // Use the two views together. A play item can use a small excerpt of a
+  // much larger clip, so cap the estimated baseline before Kodi's read factor.
+  const auto rate = static_cast<uint32_t>(
+      std::clamp<uint64_t>(bytes * 99000ULL / duration90k, 1024 * 1024, 16 * 1024 * 1024));
+  CLog::Log(LOGDEBUG, "MVC cache pair={}/{} start={} bytes={} rate={}", base, dependent,
+            start, bytes, rate);
+  return m_context->m_blockInput.StartMvc(start, start + bytes, rate, std::move(contiguous), abort);
+}
+
+void CUDFMount::OnMvcSeek(uint64_t token)
+{
+  if (m_context)
+    m_context->m_blockInput.OnMvcSeek(token);
+}
+
+void CUDFMount::StopMvc(uint64_t token)
+{
+  if (m_context)
+    m_context->m_blockInput.StopMvc(token);
 }
 

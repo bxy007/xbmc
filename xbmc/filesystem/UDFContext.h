@@ -57,6 +57,7 @@ public:
 
 
 private:
+  friend class CUDFMount;
   CUDFContext() = default;
   bool Mount(const std::string& image);
 
@@ -85,6 +86,13 @@ public:
   CUDFMount& operator=(const CUDFMount&) = delete;
   CUDFMount(CUDFMount&&) noexcept = default;
   CUDFMount& operator=(CUDFMount&&) noexcept = default;
+
+  uint64_t StartMvc(const std::string& base,
+                    const std::string& dependent,
+                    uint64_t duration90k,
+                    const std::shared_ptr<const std::atomic_bool>& abort);
+  void OnMvcSeek(uint64_t token);
+  void StopMvc(uint64_t token);
 
 private:
   std::shared_ptr<CUDFContext> m_context;
