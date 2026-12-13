@@ -114,5 +114,8 @@ int CUDFFile::IoControl(EIoControl request, void* param)
   if (request == IOCTRL_SEEK_POSSIBLE)
     return m_file ? 1 : 0;
 
+  if (request == IOCTRL_IS_NETWORK_MOUNT)
+    return m_context && m_context->IsNetworkMount() ? 1 : 0;
+
   return -1;
 }

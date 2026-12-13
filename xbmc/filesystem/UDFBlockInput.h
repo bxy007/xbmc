@@ -73,6 +73,7 @@ public:
 
   udfread_block_input* GetBlockInput(const std::string& file);
   int GetSourceChunkSize() const;
+  bool IsNetworkMount() const;
 
   // One paired play item may borrow the dedicated stream. A late close from a
   // previous playback session must not stop its successor on the shared mount.
@@ -128,6 +129,8 @@ private:
     std::string filePath;
     std::string effectiveUrl;
     bool isRemote{false};
+    std::once_flag mountCheck;
+    bool networkMount{false};
     bool enableRemoteOptimizations{false};
     bool enableBackgroundPrefetch{false};
     std::atomic<bool> supportsReadRange{false};

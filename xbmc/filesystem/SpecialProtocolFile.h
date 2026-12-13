@@ -17,6 +17,10 @@ class CSpecialProtocolFile : public COverrideFile
 public:
   CSpecialProtocolFile(void);
   ~CSpecialProtocolFile(void) override;
+  int IoControl(EIoControl request, void* param) override
+  {
+    return request == IOCTRL_IS_NETWORK_MOUNT ? m_file.IoControl(request, param) : -1;
+  }
 
 protected:
   std::string TranslatePath(const CURL& url) override;

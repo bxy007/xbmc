@@ -242,17 +242,38 @@ bool CFile::Open(const std::string& strFileName, const unsigned int flags)
   return Open(pathToUrl, flags);
 }
 
-bool CFile::ShouldCacheMedia(const std::string& path)
+namespace
+{
+enum class MediaCachePolicy
+{
+  NONE,
+  CACHE,
+  CHECK_MOUNT,
+};
+
+MediaCachePolicy GetMediaCachePolicy(const std::string& path)
 {
   const auto component = CServiceBroker::GetSettingsComponent();
   const auto settings = component ? component->GetSettings() : nullptr;
   const int mode = settings ? settings->GetInt(CSettings::SETTING_FILECACHE_BUFFERMODE)
                             : CACHE_BUFFER_MODE_NETWORK;
-  return (mode == CACHE_BUFFER_MODE_INTERNET && URIUtils::IsInternetStream(path, true)) ||
-         (mode == CACHE_BUFFER_MODE_TRUE_INTERNET && URIUtils::IsInternetStream(path, false)) ||
-         (mode == CACHE_BUFFER_MODE_NETWORK && URIUtils::IsNetworkFilesystem(path)) ||
-         (mode == CACHE_BUFFER_MODE_ALL &&
-          (URIUtils::IsNetworkFilesystem(path) || URIUtils::IsHD(path)));
+  if (mode == CACHE_BUFFER_MODE_NETWORK)
+    return URIUtils::IsNetworkFilesystem(path) ? MediaCachePolicy::CACHE
+                                               : MediaCachePolicy::CHECK_MOUNT;
+
+  if ((mode == CACHE_BUFFER_MODE_INTERNET && URIUtils::IsInternetStream(path, true)) ||
+      (mode == CACHE_BUFFER_MODE_TRUE_INTERNET && URIUtils::IsInternetStream(path, false)) ||
+      (mode == CACHE_BUFFER_MODE_ALL &&
+       (URIUtils::IsNetworkFilesystem(path) || URIUtils::IsHD(path))))
+    return MediaCachePolicy::CACHE;
+
+  return MediaCachePolicy::NONE;
+}
+} // namespace
+
+bool CFile::ShouldCacheMedia(const std::string& path)
+{
+  return GetMediaCachePolicy(path) == MediaCachePolicy::CACHE;
 }
 
 bool CFile::Open(const CURL& file, const unsigned int flags)
@@ -288,14 +309,20 @@ bool CFile::Open(const CURL& file, const unsigned int flags)
         return false;
     }
 
+    bool checkMount = false;
     if (!(m_flags & READ_NO_CACHE))
     {
       const std::string pathToUrl(url.Get());
 
-      if ((URIUtils::IsDVD(pathToUrl) || URIUtils::IsBluray(pathToUrl) ||
-           (m_flags & READ_AUDIO_VIDEO)) &&
-          ShouldCacheMedia(pathToUrl))
-        m_flags |= READ_CACHED;
+      if (URIUtils::IsDVD(pathToUrl) || URIUtils::IsBluray(pathToUrl) ||
+          (m_flags & READ_AUDIO_VIDEO))
+      {
+        const auto policy = GetMediaCachePolicy(pathToUrl);
+        if (policy == MediaCachePolicy::CACHE)
+          m_flags |= READ_CACHED;
+        checkMount = policy == MediaCachePolicy::CHECK_MOUNT && (m_flags & READ_AUDIO_VIDEO) &&
+                     !(m_flags & READ_NO_MOUNT_CACHE);
+      }
 
       if (m_flags & READ_CACHED)
       {
@@ -353,6 +380,25 @@ bool CFile::Open(const CURL& file, const unsigned int flags)
     {
       CLog::Log(LOGERROR, "File::Open - unknown exception when opening {}", file.GetRedacted());
       return false;
+    }
+
+    // Test the actual media handle after path substitution and opening. Transfer
+    // it before attaching a stream buffer so the cache never reopens a slow mount.
+    if (checkMount && (url.GetProtocol().empty() || url.IsProtocol("file") ||
+                       url.IsProtocol("udf") || url.IsProtocol("special")) &&
+        m_pFile->IoControl(IOCTRL_IS_NETWORK_MOUNT, nullptr) == 1)
+    {
+      CLog::Log(LOGDEBUG, "CFile::Open - using media cache for network mount");
+      m_flags |= READ_CACHED;
+      auto cache = std::make_unique<CFileCache>(m_flags);
+      if (!cache->Open(url, [this](CFile& source, unsigned int sourceFlags)
+                       {
+                         source.m_flags = sourceFlags;
+                         source.m_pFile = std::move(m_pFile);
+                       }))
+        return false;
+      m_pFile = std::move(cache);
+      return true;
     }
 
     if (ShouldUseStreamBuffer(url))

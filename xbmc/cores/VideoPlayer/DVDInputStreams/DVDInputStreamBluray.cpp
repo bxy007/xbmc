@@ -415,15 +415,21 @@ BD_FILE_H* file_open(void* handle, const char* relPath)
     flags = XFILE::READ_AUDIO_VIDEO;
 #ifdef BD_FILE_OPEN_DIRECT_IO_HINT
     // Both views read on demand from UDF. Only the backing ISO may prefetch.
-    if (bd_file_open_use_direct_io() && ShouldReadMvcOnDemand(access.rootPath))
+    const bool mvc = bd_file_open_use_direct_io();
+    if (mvc && ShouldReadMvcOnDemand(access.rootPath))
     {
       flags = XFILE::READ_NO_CACHE;
       CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::OpenFile - reading {} on demand from UDF", relPath);
     }
+    else if (mvc && aml_display_support_3d())
+    {
+      // Do not start two independent cache threads on a mounted MVC source.
+      flags |= XFILE::READ_NO_MOUNT_CACHE;
+    }
 #endif
   }
   BD_FILE_H* inner = CBlurayCallback::file_open(&access.rootPath, relPath, flags);
-  if (!inner || flags != XFILE::READ_AUDIO_VIDEO)
+  if (!inner || !(flags & XFILE::READ_AUDIO_VIDEO))
     return inner;
 
   auto* fp = static_cast<XFILE::CFile*>(inner->internal);
@@ -4756,6 +4762,8 @@ bool CDVDInputStreamBluray::OpenMVCDemux(int playItem)
 #ifdef BD_FILE_OPEN_DIRECT_IO_HINT
     if (ShouldReadMvcOnDemand(m_root))
       flags = XFILE::READ_NO_CACHE;
+    else if (aml_display_support_3d())
+      flags = XFILE::READ_NO_MOUNT_CACHE;
 #endif
     CFileItem fileitem(CURL(strFileName), false);
     m_pMVCInput = new CDVDInputStreamFile(fileitem, flags);

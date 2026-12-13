@@ -1,6 +1,7 @@
 set(SOURCES LinuxStorageProvider.cpp)
 
-set(HEADERS LinuxStorageProvider.h)
+set(HEADERS LinuxStorageProvider.h
+            NetworkMount.h)
 
 if(TARGET DBus::DBus)
   list(APPEND SOURCES UDisksProvider.cpp

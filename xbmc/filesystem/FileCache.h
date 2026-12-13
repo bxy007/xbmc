@@ -37,6 +37,8 @@ namespace XFILE
 
     // IFIle methods
     bool Open(const CURL& url) override;
+    //! Attach an already opened source synchronously, before starting the cache thread.
+    bool Open(const CURL& url, const std::function<void(CFile&, unsigned int)>& attach);
 
     //! Minimum history guaranteed by a single memory window (zero for disk caching).
     static size_t WindowHistory();

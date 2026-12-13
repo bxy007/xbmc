@@ -184,6 +184,11 @@ IFile *CFileCache::GetFileImp() const {
 
 bool CFileCache::Open(const CURL& url)
 {
+  return Open(url, {});
+}
+
+bool CFileCache::Open(const CURL& url, const std::function<void(CFile&, unsigned int)>& attach)
+{
   Close();
 
   std::lock_guard lock(m_sync);
@@ -192,10 +197,11 @@ bool CFileCache::Open(const CURL& url)
 
   CLog::Log(LOGDEBUG, "CFileCache::{} - <{}> opening", __FUNCTION__, m_sourcePath);
 
-  // Opening the source file.
-  // The READ_NO_CACHE and READ_NO_BUFFER flags are required to avoid create other intances of
-  // FileCache or StreamBuffer since CFile::Open is called again in loop
-  if (!m_source.Open(url.Get(), READ_NO_CACHE | READ_TRUNCATED | READ_NO_BUFFER))
+  // A cache source must not create another cache or stream buffer.
+  constexpr unsigned int sourceFlags = READ_NO_CACHE | READ_TRUNCATED | READ_NO_BUFFER;
+  if (attach)
+    attach(m_source, sourceFlags);
+  else if (!m_source.Open(url.Get(), sourceFlags))
   {
     CLog::Log(LOGERROR, "CFileCache::{} - <{}> failed to open", __FUNCTION__, m_sourcePath);
     Close();

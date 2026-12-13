@@ -1248,3 +1248,17 @@ int CUDFBlockInput::GetSourceChunkSize() const
 {
   return m_bi ? m_bi->sourceChunkSize : 0;
 }
+
+bool CUDFBlockInput::IsNetworkMount() const
+{
+  if (!m_bi || !m_bi->fp || m_bi->isRemote)
+    return false;
+
+  // All clips share the open ISO. This affects the media cache only, never
+  // UDF's HTTP range handling or its background read strategy.
+  std::call_once(m_bi->mountCheck, [this]()
+  {
+    m_bi->networkMount = m_bi->fp->IoControl(XFILE::IOCTRL_IS_NETWORK_MOUNT, nullptr) == 1;
+  });
+  return m_bi->networkMount;
+}

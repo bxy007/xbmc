@@ -46,6 +46,9 @@ namespace XFILE
 /* indicate that caller want open a file without intermediate buffer regardless to file type */
   static const unsigned int READ_NO_BUFFER = 0x200;
 
+/* Skip automatic mount detection for paired MVC views. Keep explicit and URL cache policies. */
+  static const unsigned int READ_NO_MOUNT_CACHE = 0x400;
+
 struct SNativeIoControl
 {
   unsigned long int   request;
@@ -89,6 +92,7 @@ typedef enum {
   IOCTRL_READ_RANGE    = 32, /**< SReadRange structure: read a bounded byte range keeping connection reusable */
   IOCTRL_CANCEL        = 64, /**< Signal in-flight I/O to abort promptly (thread-safe if supported) */
   IOCTRL_CANCEL_POSSIBLE = 65, /**< Return 1 if the open handle can cancel I/O from another thread */
+  IOCTRL_IS_NETWORK_MOUNT = 66, /**< Return 1 for an open file backed by a network mount */
 } EIoControl;
 
 enum CURLOPTIONTYPE

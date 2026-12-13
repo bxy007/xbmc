@@ -13,6 +13,10 @@
 #include "utils/AliasShortcutUtils.h"
 #include "utils/log.h"
 
+#if defined(TARGET_LINUX)
+#include "platform/linux/storage/NetworkMount.h"
+#endif
+
 #include <algorithm>
 #include <assert.h>
 #include <errno.h>
@@ -228,6 +232,11 @@ int CPosixFile::IoControl(EIoControl request, void* param)
 {
   if (m_fd < 0)
     return -1;
+
+#if defined(TARGET_LINUX)
+  if (request == IOCTRL_IS_NETWORK_MOUNT)
+    return KODI::LINUX::IsNetworkMount(m_fd) ? 1 : 0;
+#endif
 
   if (request == IOCTRL_NATIVE)
   {

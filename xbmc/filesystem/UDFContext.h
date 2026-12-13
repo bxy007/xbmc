@@ -54,6 +54,7 @@ public:
 
   udfread* GetHandle() const { return m_udf; }
   int GetSourceChunkSize() const { return m_blockInput.GetSourceChunkSize(); }
+  bool IsNetworkMount() const { return m_blockInput.IsNetworkMount(); }
 
 
 private:
