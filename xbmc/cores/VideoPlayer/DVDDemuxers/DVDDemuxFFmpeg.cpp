@@ -111,6 +111,8 @@ static const struct StereoModeConversionMap WmvToInternalStereoModeMap[] =
 
 namespace
 {
+constexpr auto READ_FRAME_TIMEOUT = 20s;
+
 int GetNetworkBandwidthKbps()
 {
   const auto component = CServiceBroker::GetSettingsComponent();
@@ -877,9 +879,6 @@ static int dvd_file_read(void* h, uint8_t* buf, int size)
     return AVERROR_EOF;
 
   const int len = demuxer->ReadInput(buf, size);
-  if (interrupt_cb(h))
-    return AVERROR_EXIT;
-
   return len == 0 ? AVERROR_EOF : len;
 }
 
@@ -887,7 +886,7 @@ int CDVDDemuxFFmpeg::ReadInput(uint8_t* buffer, int size)
 {
   const int len = m_pInput->Read(buffer, size);
   if (len <= 0)
-    return len;
+    return Aborted() ? AVERROR_EXIT : len;
 
 #ifdef HAVE_LIBBLURAY
   if (m_pInput->IsStreamType(DVDSTREAM_TYPE_BLURAY))
@@ -916,7 +915,16 @@ int CDVDDemuxFFmpeg::ReadInput(uint8_t* buffer, int size)
 #endif
 
   m_sourceReadBytes += len;
-  return len;
+  if (m_frameReadStartBytes < 0)
+    return Aborted() ? AVERROR_EXIT : len;
+
+  // The input has advanced. Dropping these bytes or interrupting the next read
+  // can truncate a partial PES. Allow time to finish the packet, but don't keep
+  // extending the deadline if FFmpeg scans a broken stream without returning.
+  if (m_sourceReadBytes - m_frameReadStartBytes <= BROKEN_SOURCE_MIN_SCAN_BYTES)
+    m_timeout.Set(READ_FRAME_TIMEOUT);
+
+  return IsAbortRequested() ? AVERROR_EXIT : len;
 }
 
 void CDVDDemuxFFmpeg::MarkBroken()
@@ -1959,10 +1967,11 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
         m_pkt.pkt.size = 0;
         m_pkt.pkt.data = nullptr;
 
-        // timeout reads after 100ms
-        m_timeout.Set(20s);
+        m_frameReadStartBytes = m_sourceReadBytes;
+        m_timeout.Set(READ_FRAME_TIMEOUT);
         m_pkt.result = av_read_frame(m_pFormatContext, &m_pkt.pkt);
         m_timeout.SetInfinite();
+        m_frameReadStartBytes = -1;
       }
 
       if (m_pkt.result == AVERROR(EINTR) || m_pkt.result == AVERROR(EAGAIN))

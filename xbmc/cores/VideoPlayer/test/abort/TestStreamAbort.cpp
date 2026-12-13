@@ -1146,6 +1146,48 @@ TEST(TestStreamAbort, FFmpegCancelsBlockedProbe)
 }
 
 #ifdef KODI_STREAM_ABORT_STANDALONE
+TEST(TestStreamAbort, FFmpegFinishesPacketAfterSlowSuccessfulRead)
+{
+  class PcmInput : public Input
+  {
+  public:
+    PcmInput() { m_content = "audio/l16"; }
+
+    int Read(uint8_t* buffer, int size) override
+    {
+      // Force several callbacks per packet. Only the first one crosses the deadline.
+      if (delay && ++reads == 1)
+        FFmpegCalls::current->clockAdvance += 21s;
+      const int count = std::min(size, 128);
+      std::fill_n(buffer, count, 0x5a);
+      return count;
+    }
+
+    bool delay{false};
+    int reads{0};
+  };
+
+  FFmpegCalls calls;
+  auto input = std::make_shared<PcmInput>();
+  CDVDDemuxFFmpeg demuxer;
+  ASSERT_TRUE(demuxer.Open(input));
+  input->delay = true;
+  // Drain any packets queued by avformat_find_stream_info.
+  for (int i = 0; i < 512 && !input->reads; ++i)
+  {
+    const std::unique_ptr<DemuxPacket, decltype(&CDVDDemuxUtils::FreeDemuxPacket)> packet(
+        demuxer.Read(), CDVDDemuxUtils::FreeDemuxPacket);
+    ASSERT_NE(packet, nullptr);
+    if (input->reads)
+    {
+      EXPECT_GT(input->reads, 1);
+      EXPECT_EQ(packet->iSize, input->reads * 128);
+      EXPECT_EQ(demuxer.m_pFormatContext->pb->error, 0);
+    }
+  }
+  EXPECT_GT(input->reads, 0);
+}
+
 TEST(TestStreamAbort, FFmpegCancelsEvenWhenRealStreamInfoSucceeds)
 {
   auto input = std::make_shared<WaveInput>();

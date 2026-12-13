@@ -205,6 +205,7 @@ protected:
   int m_editionIndex = -1;
 
   XbmcThreads::EndTime<> m_timeout;
+  int64_t m_frameReadStartBytes{-1}; // Set only while av_read_frame is on the stack.
   std::atomic<bool> m_aborted{false};
   std::shared_ptr<CDVDInputStream::IMenus> m_menuInterface;
 
