@@ -729,7 +729,7 @@ std::string CSMBFile::GetAuthenticatedPath(const CURL &url)
 
 int CSMBFile::IoControl(EIoControl request, void* param)
 {
-  if (request == IOCTRL_SEEK_POSSIBLE)
+  if (request == IOCTRL_SEEK_POSSIBLE || request == IOCTRL_IS_NETWORK_SHARE)
     return 1;
 
   if (request == IOCTRL_SET_RETRY)

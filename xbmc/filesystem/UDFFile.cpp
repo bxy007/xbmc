@@ -39,10 +39,10 @@ bool CUDFFile::Open(const CURL& url)
   // Route large sequential media streams (> 4 MiB) to the dedicated streaming channel so
   // multi-GB playback does not contend with or evict the UDF metadata/BD-J page cache.
   // Small clips (<= 4 MiB, e.g. Blu-ray menu stills/intros/loops) stay on the SLRU cache so
-  // repeated opens and menu background loops hit memory without reconnecting.
-  constexpr int64_t STREAM_CHANNEL_MIN_SIZE = 4 * 1024 * 1024;
+  // repeated opens and menu background loops hit memory without reconnecting. The block input
+  // can still serve verified short MVC pairs from their shared window.
   m_isStreamFile = URIUtils::HasExtension(url.GetFileName(), ".m2ts|.ssif|.vob") &&
-                   GetLength() > STREAM_CHANNEL_MIN_SIZE;
+                   GetLength() > CUDFBlockInput::STREAM_CHANNEL_MIN_SIZE;
 
   return true;
 }

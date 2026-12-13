@@ -59,6 +59,8 @@ static_assert(PREFETCH_AHEAD_MAX_PAGES < MAX_COLD_PAGES);
 // Distinct sentinel indicating the dedicated streaming handle could not be opened (e.g. a server
 // enforcing single-connection limits), instructing Read() to fall back seamlessly to Channel 1.
 constexpr int STREAM_OPEN_UNAVAILABLE{-2};
+constexpr uint32_t MAX_SHORT_PAIR_BLOCKS =
+    2 * CUDFBlockInput::STREAM_CHANNEL_MIN_SIZE / UDF_BLOCK_SIZE;
 
 thread_local int g_streamReadDepth{0};
 
@@ -98,6 +100,7 @@ struct CUDFBlockInput::MvcStream
   std::function<bool(int64_t, size_t)> validate;
   std::shared_ptr<const std::atomic_bool> abort;
   std::unique_ptr<XFILE::CFileCache> cache;
+  XFILE::CFileCache::WindowMode mode{XFILE::CFileCache::WindowMode::CANCELLABLE};
   int64_t lastEnd{-1};
   uint64_t delivered{0};
   uint64_t backwards{0};
@@ -121,26 +124,38 @@ struct CUDFBlockInput::MvcStream
     return offset;
   }
 
-  void CloseWindow()
+  void CloseWindow(UDF_BI& bi)
   {
     if (cache)
     {
+      // The worker has exclusive access until it has joined. Always seek
+      // again, including after stopping a clip or switching back to a menu.
+      bi.streamFp = cache->CloseWindow();
+      bi.streamPos = -1;
       cache.reset();
-      CLog::Log(LOGDEBUG, "MVC cache delivered={} backwards={} misses={}", delivered, backwards,
-                misses);
+      CLog::Log(LOGDEBUG, "MVC cache delivered={} backwards={} misses={} retained={}", delivered,
+                backwards, misses, bi.streamFp != nullptr);
       lastEnd = -1;
       delivered = backwards = 0;
     }
   }
-
-  ~MvcStream() { CloseWindow(); }
 };
 
 bool CUDFBlockInput::CanCacheMvc() const
 {
-  return m_bi && m_bi->enableBackgroundPrefetch && m_bi->allowStreamChannel &&
-         m_bi->supportsReadRange && m_bi->fileSize > 0 &&
-         XFILE::CFile::ShouldCacheMedia(m_bi->filePath);
+  if (!m_bi || !m_bi->allowStreamChannel || m_bi->fileSize <= 0)
+    return false;
+  if (m_bi->supportsReadRange)
+    return m_bi->enableBackgroundPrefetch && XFILE::CFile::ShouldCacheMedia(m_bi->filePath);
+
+  // Only mode 4 suppresses automatic mount caches on both views. Never
+  // layer a third reader on top of two independently cached local views.
+  return XFILE::CFile::GetBufferMode() == XFILE::CACHE_BUFFER_MODE_NETWORK && CanReuseMvcSource();
+}
+
+bool CUDFBlockInput::CanReuseMvcSource() const
+{
+  return m_bi && !m_bi->supportsReadRange && (m_bi->isNetworkShare || IsNetworkMount());
 }
 
 uint64_t CUDFBlockInput::StartMvc(int64_t start,
@@ -157,12 +172,19 @@ uint64_t CUDFBlockInput::StartMvc(int64_t start,
     return 0;
   std::lock_guard lock(m_bi->streamLock);
   auto mvc = std::make_unique<MvcStream>();
+  if (CanReuseMvcSource())
+    mvc->mode = XFILE::CFileCache::WindowMode::REUSABLE;
   mvc->start = start;
   mvc->headMargin = std::min<size_t>(8 * 1024 * 1024, history / 2);
   mvc->end = end;
   mvc->rate = rate;
   mvc->validate = std::move(validate);
   mvc->abort = std::move(abort);
+  if (m_bi->mvc)
+    m_bi->mvc->CloseWindow(*m_bi);
+  const bool small = mvc->mode == XFILE::CFileCache::WindowMode::REUSABLE &&
+                     end - start <= MAX_SHORT_PAIR_BLOCKS * UDF_BLOCK_SIZE;
+  m_bi->shortMvcLba = small ? static_cast<uint32_t>(start / UDF_BLOCK_SIZE) : 0;
   m_bi->mvc = std::move(mvc);
   return ++m_bi->mvcGeneration;
 }
@@ -185,7 +207,12 @@ void CUDFBlockInput::StopMvc(uint64_t token)
   {
     std::lock_guard lock(m_bi->streamLock);
     if (token == m_bi->mvcGeneration)
+    {
+      m_bi->shortMvcLba = 0;
+      if (m_bi->mvc)
+        m_bi->mvc->CloseWindow(*m_bi);
       m_bi->mvc.reset();
+    }
   }
 }
 
@@ -832,11 +859,16 @@ int CUDFBlockInput::ReadStream(UDF_BI& bi, uint32_t lba, void* buf, uint32_t blo
 
   bool paired = bi.mvc && offset >= bi.mvc->start && offset < bi.mvc->end &&
                 want <= static_cast<uint64_t>(bi.mvc->end - offset);
+  // The short-clip hint can race a playlist change. Check the actual bounds
+  // under the lock before diverting a read from the metadata page cache.
+  if (!IsStreamRead() && (!paired || !bi.shortMvcLba))
+    return STREAM_OPEN_UNAVAILABLE;
   if (paired && bi.mvc->Aborted())
     return -1;
   if (bi.mvc && bi.mvc->cache)
   {
-    if (paired && readWindow() == WindowResult::HIT)
+    const auto result = paired ? readWindow() : WindowResult::MISS;
+    if (result == WindowResult::HIT)
       return static_cast<int>(blocks);
 
     // Drop the worker before a chapter jump, a different clip, or a cache
@@ -849,7 +881,9 @@ int CUDFBlockInput::ReadStream(UDF_BI& bi, uint32_t lba, void* buf, uint32_t blo
                         offset <= mvc.lastEnd + MAX_LOCAL_JUMP;
     mvc.shortWindows =
         paired && nearby && mvc.delivered < MAX_LOCAL_JUMP ? mvc.shortWindows + 1 : 0;
-    mvc.CloseWindow();
+    mvc.CloseWindow(bi);
+    if (result == WindowResult::IO_ERROR)
+      bi.streamFp.reset();
     if (paired && mvc.Aborted())
       return -1;
     if (mvc.shortWindows >= 3)
@@ -941,6 +975,8 @@ int CUDFBlockInput::ReadStream(UDF_BI& bi, uint32_t lba, void* buf, uint32_t blo
     bi.streamFp = std::move(fp);
     bi.streamPos = bi.streamFp->GetPosition();
     bi.streamEverOpened = true;
+    CLog::Log(LOGDEBUG, "CUDFBlockInput::ReadStream - opened dedicated stream at offset {}",
+              bi.streamPos);
 
     if (bi.supportsReadRange.load(std::memory_order_relaxed))
     {
@@ -956,6 +992,8 @@ int CUDFBlockInput::ReadStream(UDF_BI& bi, uint32_t lba, void* buf, uint32_t blo
 
   for (int attempt = 0; attempt < 2; ++attempt)
   {
+    if (paired && bi.mvc->Aborted())
+      return -1;
     const int64_t start = paired ? bi.mvc->WindowStart(offset, want) : offset;
     if (!bi.streamFp)
     {
@@ -990,8 +1028,10 @@ int CUDFBlockInput::ReadStream(UDF_BI& bi, uint32_t lba, void* buf, uint32_t blo
     if (paired)
     {
       auto& mvc = *bi.mvc;
+      if (mvc.Aborted())
+        return -1;
       auto cache = std::make_unique<XFILE::CFileCache>(XFILE::READ_AUDIO_VIDEO);
-      if (cache->OpenWindow(bi.streamFp, start, mvc.end, mvc.rate, mvc.validate))
+      if (cache->OpenWindow(bi.streamFp, start, mvc.end, mvc.rate, mvc.validate, mvc.mode))
       {
         bi.streamFp.reset();
         bi.streamPos = -1;
@@ -1006,7 +1046,7 @@ int CUDFBlockInput::ReadStream(UDF_BI& bi, uint32_t lba, void* buf, uint32_t blo
           }
           return static_cast<int>(blocks);
         }
-        mvc.CloseWindow();
+        mvc.CloseWindow(bi);
         if (mvc.Aborted())
           return -1;
 
@@ -1025,25 +1065,26 @@ int CUDFBlockInput::ReadStream(UDF_BI& bi, uint32_t lba, void* buf, uint32_t blo
           bi.mvc.reset();
         }
         paired = false;
-        if (!openStreamAt(offset, false))
+        if (result == WindowResult::IO_ERROR)
+          bi.streamFp.reset();
+        if (!bi.streamFp && !openStreamAt(offset, false))
           return STREAM_OPEN_UNAVAILABLE;
-        if (bi.streamPos != offset)
-          continue;
       }
       else
       {
         bi.mvc.reset();
         paired = false;
-        // Even if allocation failed after positioning at a pair boundary,
-        // never return that earlier data as the requested view.
-        if (start != offset)
+      }
+
+      // Reposition a returned handle or undo a seek to the pair boundary
+      // when the window could not start.
+      if (bi.streamPos != offset)
+      {
+        bi.streamPos = bi.streamFp->Seek(offset, SEEK_SET);
+        if (bi.streamPos != offset)
         {
-          bi.streamPos = bi.streamFp->Seek(offset, SEEK_SET);
-          if (bi.streamPos != offset)
-          {
-            bi.streamFp.reset();
-            continue;
-          }
+          bi.streamFp.reset();
+          continue;
         }
       }
     }
@@ -1074,7 +1115,9 @@ int CUDFBlockInput::Read(
   if (!m_bi || !m_bi->fp || blocks == 0)
     return -1;
 
-  if (IsStreamRead() && m_bi->allowStreamChannel.load(std::memory_order_relaxed))
+  const uint32_t first = m_bi->shortMvcLba.load();
+  const bool shortPair = first && lba >= first && lba - first < MAX_SHORT_PAIR_BLOCKS;
+  if ((IsStreamRead() || shortPair) && m_bi->allowStreamChannel.load(std::memory_order_relaxed))
   {
     const int rc = ReadStream(*m_bi, lba, buf, blocks);
     if (rc != STREAM_OPEN_UNAVAILABLE)
@@ -1187,6 +1230,7 @@ udfread_block_input* CUDFBlockInput::GetBlockInput(const std::string& file)
       m_bi->filePath = file;
       // Loopback HTTP/DAV endpoints can serve or redirect network images.
       m_bi->isRemote = URIUtils::IsRemote(file) || URIUtils::IsNetworkFilesystem(file);
+      m_bi->isNetworkShare = fp->IoControl(XFILE::IOCTRL_IS_NETWORK_SHARE, nullptr) == 1;
 
       XFILE::SReadRange probe{};
       const bool supportsRange = (fp->IoControl(XFILE::IOCTRL_READ_RANGE, &probe) == 0);

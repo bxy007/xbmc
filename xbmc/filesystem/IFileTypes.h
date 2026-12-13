@@ -93,6 +93,7 @@ typedef enum {
   IOCTRL_CANCEL        = 64, /**< Signal in-flight I/O to abort promptly (thread-safe if supported) */
   IOCTRL_CANCEL_POSSIBLE = 65, /**< Return 1 if the open handle can cancel I/O from another thread */
   IOCTRL_IS_NETWORK_MOUNT = 66, /**< Return 1 for an open file backed by a network mount */
+  IOCTRL_IS_NETWORK_SHARE = 67, /**< Built-in SMB/NFS handle, independent of the URL scheme */
 } EIoControl;
 
 enum CURLOPTIONTYPE

@@ -43,15 +43,23 @@ namespace XFILE
     //! Minimum history guaranteed by a single memory window (zero for disk caching).
     static size_t WindowHistory();
 
-    //! Take exclusive read access to an already positioned, cancellable source.
+    enum class WindowMode
+    {
+      CANCELLABLE, //!< Cancel the current transfer when closing the window.
+      REUSABLE, //!< Join the reader and return a healthy mount or SMB/NFS handle.
+    };
+
+    //! Take exclusive read access to an already positioned source.
     //! Only read [start, end), using absolute source offsets. On failure the
-    //! source remains with the caller. On success Close() cancels the source.
+    //! source remains with the caller.
     //! validate runs on the producer thread before each physical read.
     bool OpenWindow(const std::shared_ptr<CFile>& source,
                     int64_t start,
                     int64_t end,
                     uint32_t rate,
-                    std::function<bool(int64_t, size_t)> validate = {});
+                    std::function<bool(int64_t, size_t)> validate = {},
+                    WindowMode mode = WindowMode::CANCELLABLE);
+    std::shared_ptr<CFile> CloseWindow();
     enum class WindowResult
     {
       HIT,
@@ -94,6 +102,7 @@ namespace XFILE
     std::atomic<int> m_seekPossible{0};
     CFile m_source;
     std::shared_ptr<CFile> m_windowSource;
+    WindowMode m_windowMode{WindowMode::CANCELLABLE};
     std::function<bool(int64_t, size_t)> m_windowValidate;
     int64_t m_windowStart{0};
     std::string m_sourcePath;

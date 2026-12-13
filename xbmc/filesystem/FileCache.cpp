@@ -53,6 +53,10 @@ public:
 
   using WindowResult = CFileCache::WindowResult;
 
+  // Only for sources where stopping the producer must wait for read() anyway.
+  void SetReadPending(bool pending) { m_readPending = pending; }
+  bool SourceFailed() const { return m_sourceError; } // After joining the producer.
+
   void MarkSourceError()
   {
     std::lock_guard lock(m_sync);
@@ -78,7 +82,7 @@ public:
       m_cur = std::max(m_cur, std::min(offset, m_end));
       highWater = m_cur;
       m_space.Set();
-      const auto deadline = std::chrono::steady_clock::now() + 10s;
+      auto deadline = std::chrono::steady_clock::now() + 10s;
       while (end > m_end)
       {
         if (abort && abort->load())
@@ -86,7 +90,14 @@ public:
         if (IsEndOfInput())
           return m_sourceError ? WindowResult::IO_ERROR : WindowResult::MISS;
         if (std::chrono::steady_clock::now() >= deadline)
-          return WindowResult::IO_ERROR;
+        {
+          // Restarting an uninterruptible read would first wait for it to
+          // finish and then discard its result. Keep checking abort and EOF.
+          if (!m_readPending)
+            return WindowResult::IO_ERROR;
+          CLog::Log(LOGDEBUG, "MVC cache waiting for source at offset={}", m_end);
+          deadline = std::chrono::steady_clock::now() + 10s;
+        }
         lock.unlock();
         m_written.Wait(50ms);
         lock.lock();
@@ -122,6 +133,7 @@ public:
 
 private:
   bool m_sourceError{false};
+  std::atomic_bool m_readPending{false};
 };
 } // namespace
 
@@ -319,12 +331,22 @@ bool CFileCache::OpenWindow(const std::shared_ptr<CFile>& source,
                             int64_t start,
                             int64_t end,
                             uint32_t rate,
-                            std::function<bool(int64_t, size_t)> validate)
+                            std::function<bool(int64_t, size_t)> validate,
+                            WindowMode mode)
 {
   Close();
   std::lock_guard lock(m_sync);
-  if (!source || start < 0 || end <= start || !rate || source->GetPosition() != start ||
-      source->IoControl(IOCTRL_CANCEL_POSSIBLE, nullptr) != 1)
+  if (!source || start < 0 || end <= start || !rate || source->GetPosition() != start)
+    return false;
+  if (mode == WindowMode::REUSABLE)
+  {
+    // UDF has already sought to start. Check the actual media handle too,
+    // as another VFS may have handled the second open.
+    if (source->IoControl(IOCTRL_IS_NETWORK_SHARE, nullptr) != 1 &&
+        source->IoControl(IOCTRL_IS_NETWORK_MOUNT, nullptr) != 1)
+      return false;
+  }
+  else if (source->IoControl(IOCTRL_CANCEL_POSSIBLE, nullptr) != 1)
     return false;
 
   const auto component = CServiceBroker::GetSettingsComponent();
@@ -335,9 +357,13 @@ bool CFileCache::OpenWindow(const std::shared_ptr<CFile>& source,
   const int chunk = CFile::DetermineChunkSize(
       source->GetChunkSize(), settings->GetInt(CSettings::SETTING_FILECACHE_CHUNKSIZE));
   // Disk caching or insufficient capacity for a bounded lookahead.
-  const size_t back = WindowHistory();
+  size_t back = WindowHistory();
   if (chunk <= 0 || static_cast<size_t>(chunk) > back)
     return false;
+  // A short mounted intro can fit in less than the configured history alone.
+  // Retain room for a full producer chunk even on very small clips.
+  if (mode == WindowMode::REUSABLE && static_cast<uint64_t>(end - start) < back)
+    back = std::max<size_t>(chunk, end - start);
 
   auto cache = std::make_unique<CWindowCache>(3 * back, back);
   if (cache->Open() != CACHE_RC_OK)
@@ -346,6 +372,7 @@ bool CFileCache::OpenWindow(const std::shared_ptr<CFile>& source,
   m_pCache = std::move(cache);
   m_fileSize = end;
   m_windowSource = source;
+  m_windowMode = mode;
   m_windowValidate = std::move(validate);
   m_windowStart = start;
   m_sourcePath = "sequential window";
@@ -353,8 +380,8 @@ bool CFileCache::OpenWindow(const std::shared_ptr<CFile>& source,
   m_chunkSize = chunk;
   m_maxForward = m_forwardCacheSize = 3 * back;
   CLog::Log(LOGDEBUG,
-            "MVC cache open start={} end={} memoryMiB={} chunk={} rate={}", start,
-            end, back * 4 / (1024 * 1024), chunk, rate);
+            "MVC cache open start={} end={} memoryMiB={} chunk={} rate={} reusable={}", start,
+            end, back * 4 / (1024 * 1024), chunk, rate, mode == WindowMode::REUSABLE);
   StartCache(start, rate);
   return true;
 }
@@ -419,12 +446,17 @@ void CFileCache::Process()
   limiter.Reset(m_writePos);
   average.Reset(m_writePos);
   CFile& source = m_windowSource ? *m_windowSource : m_source;
+  auto* reusable = m_windowSource && m_windowMode == WindowMode::REUSABLE
+                       ? static_cast<CWindowCache*>(m_pCache.get())
+                       : nullptr;
 
   while (!m_bStop)
   {
     // Update filesize
     if (!m_windowSource)
       m_fileSize = m_source.GetLength();
+    if (m_bStop)
+      break;
 
     // check for seek events
     if (m_seekEvent.Wait(0ms))
@@ -500,6 +532,8 @@ void CFileCache::Process()
       }
     }
 
+    if (m_bStop)
+      break;
     const int64_t maxWrite = m_pCache->GetMaxWriteSize(m_chunkSize);
     int64_t maxSourceRead = m_chunkSize;
     // Cap source read size by space available between current write position and EOF
@@ -524,6 +558,10 @@ void CFileCache::Process()
         CLog::Log(LOGDEBUG, "MVC cache boundary offset={} size={}", m_writePos, maxSourceRead);
         break;
       }
+      if (m_bStop)
+        break;
+      if (reusable)
+        reusable->SetReadPending(true);
       iRead = source.Read(buffer.get(), maxSourceRead);
     }
     if (iRead <= 0)
@@ -532,7 +570,7 @@ void CFileCache::Process()
       {
         // OnExit signals EOF for every exit, including a rejected mapping.
         // Report only a failed source read before the known end as retryable.
-        if (maxSourceRead > 0 && !m_bStop)
+        if (maxSourceRead > 0 && (reusable || !m_bStop))
           static_cast<CWindowCache&>(*m_pCache).MarkSourceError();
         break;
       }
@@ -616,6 +654,8 @@ void CFileCache::Process()
     }
 
     m_writePos += iTotalWrite;
+    if (reusable)
+      reusable->SetReadPending(false);
 
     // under estimate write rate by a second, to
     // avoid uncertainty at start of caching
@@ -820,9 +860,15 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
 
 void CFileCache::Close()
 {
+  CloseWindow();
+}
+
+std::shared_ptr<CFile> CFileCache::CloseWindow()
+{
   StopThread();
 
   std::lock_guard lock(m_sync);
+  std::shared_ptr<CFile> reusable;
   m_deferredEofPos.store(-1, std::memory_order_release);
   if (m_pCache)
     m_pCache->Close();
@@ -831,11 +877,15 @@ void CFileCache::Close()
   {
     CLog::Log(LOGDEBUG, "MVC cache close start={} filled={} forward={}", m_windowStart,
               m_writePos - m_windowStart, m_writePos - m_readPos.load());
+    if (m_windowMode == WindowMode::REUSABLE &&
+        !static_cast<CWindowCache&>(*m_pCache).SourceFailed())
+      reusable = std::move(m_windowSource);
     m_windowValidate = {};
     m_pCache.reset();
     m_windowSource.reset();
   }
   m_source.Close();
+  return reusable;
 }
 
 int64_t CFileCache::GetPosition()
@@ -852,7 +902,7 @@ int64_t CFileCache::GetLength()
 void CFileCache::StopThread(bool bWait /*= true*/)
 {
   m_bStop = true;
-  if (m_windowSource)
+  if (m_windowSource && m_windowMode == WindowMode::CANCELLABLE)
     m_windowSource->IoControl(IOCTRL_CANCEL, nullptr);
   //Process could be waiting for seekEvent
   m_seekEvent.Set();

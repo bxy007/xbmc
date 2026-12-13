@@ -242,6 +242,14 @@ bool CFile::Open(const std::string& strFileName, const unsigned int flags)
   return Open(pathToUrl, flags);
 }
 
+int CFile::GetBufferMode()
+{
+  const auto component = CServiceBroker::GetSettingsComponent();
+  const auto settings = component ? component->GetSettings() : nullptr;
+  return settings ? settings->GetInt(CSettings::SETTING_FILECACHE_BUFFERMODE)
+                  : CACHE_BUFFER_MODE_NETWORK;
+}
+
 namespace
 {
 enum class MediaCachePolicy
@@ -253,10 +261,7 @@ enum class MediaCachePolicy
 
 MediaCachePolicy GetMediaCachePolicy(const std::string& path)
 {
-  const auto component = CServiceBroker::GetSettingsComponent();
-  const auto settings = component ? component->GetSettings() : nullptr;
-  const int mode = settings ? settings->GetInt(CSettings::SETTING_FILECACHE_BUFFERMODE)
-                            : CACHE_BUFFER_MODE_NETWORK;
+  const int mode = CFile::GetBufferMode();
   if (mode == CACHE_BUFFER_MODE_NETWORK)
     return URIUtils::IsNetworkFilesystem(path) ? MediaCachePolicy::CACHE
                                                : MediaCachePolicy::CHECK_MOUNT;

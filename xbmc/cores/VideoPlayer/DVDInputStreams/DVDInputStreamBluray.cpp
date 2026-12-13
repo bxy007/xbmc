@@ -320,12 +320,21 @@ private:
 };
 
 #ifdef BD_FILE_OPEN_DIRECT_IO_HINT
-bool ShouldReadMvcOnDemand(const std::string& root)
+bool ShouldReadMvcOnDemand(const BlurayFileAccess& access)
 {
   // libbluray opens the base view before ProcessItem(). Keep its normal cache when
   // the demuxer cannot use MVC. Loopback HTTP URLs can redirect to a remote ISO.
-  return aml_display_support_3d() && CURL(root).IsProtocol("udf") &&
-         (URIUtils::IsRemote(root) || URIUtils::IsNetworkFilesystem(root));
+  const auto& root = access.rootPath;
+  if (!aml_display_support_3d() || !CURL(root).IsProtocol("udf"))
+    return false;
+  if (URIUtils::IsRemote(root) || URIUtils::IsNetworkFilesystem(root))
+    return true;
+#ifdef HAS_UDFREAD
+  // Mounted images look local. Ask the volume already opened for this disc.
+  return access.udfMount.CanCacheMvc();
+#else
+  return false;
+#endif
 }
 #endif
 
@@ -416,7 +425,7 @@ BD_FILE_H* file_open(void* handle, const char* relPath)
 #ifdef BD_FILE_OPEN_DIRECT_IO_HINT
     // Both views read on demand from UDF. Only the backing ISO may prefetch.
     const bool mvc = bd_file_open_use_direct_io();
-    if (mvc && ShouldReadMvcOnDemand(access.rootPath))
+    if (mvc && ShouldReadMvcOnDemand(access))
     {
       flags = XFILE::READ_NO_CACHE;
       CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::OpenFile - reading {} on demand from UDF", relPath);
@@ -4729,7 +4738,7 @@ bool CDVDInputStreamBluray::OpenMVCDemux(int playItem)
   std::string base;
   uint32_t playlist = 0;
   uint64_t duration90k = 0;
-  if (m_fileAccess && ShouldReadMvcOnDemand(m_root))
+  if (m_fileAccess && ShouldReadMvcOnDemand(*m_fileAccess))
   {
     std::lock_guard lock(m_clipTableMutex);
     if (m_titleInfo && m_titleInfo->angle_count <= 1 &&
@@ -4760,7 +4769,7 @@ bool CDVDInputStreamBluray::OpenMVCDemux(int playItem)
   {
     unsigned int flags = 0;
 #ifdef BD_FILE_OPEN_DIRECT_IO_HINT
-    if (ShouldReadMvcOnDemand(m_root))
+    if (m_fileAccess && ShouldReadMvcOnDemand(*m_fileAccess))
       flags = XFILE::READ_NO_CACHE;
     else if (aml_display_support_3d())
       flags = XFILE::READ_NO_MOUNT_CACHE;

@@ -52,6 +52,8 @@ struct CUDFBlockInputPage
 class CUDFBlockInput
 {
 public:
+  static constexpr int64_t STREAM_CHANNEL_MIN_SIZE = 4 * 1024 * 1024;
+
   /*!
    \brief Marks reads on the current thread as large sequential media stream reads
    (.m2ts/.ssif/.vob), routing them to the dedicated streaming channel so they neither contend
@@ -78,6 +80,7 @@ public:
   // One paired play item may borrow the dedicated stream. A late close from a
   // previous playback session must not stop its successor on the shared mount.
   bool CanCacheMvc() const;
+  bool CanReuseMvcSource() const;
   uint64_t StartMvc(int64_t start,
                     int64_t end,
                     uint32_t rate,
@@ -129,6 +132,7 @@ private:
     std::string filePath;
     std::string effectiveUrl;
     bool isRemote{false};
+    bool isNetworkShare{false};
     std::once_flag mountCheck;
     bool networkMount{false};
     bool enableRemoteOptimizations{false};
@@ -181,6 +185,8 @@ private:
     int64_t streamPos{-1};
     bool streamEverOpened{false};
     uint64_t mvcGeneration{0};
+    // Nonzero only for a verified short MVC pair normally served as metadata.
+    std::atomic<uint32_t> shortMvcLba{0};
     std::unique_ptr<MvcStream> mvc;
   };
 

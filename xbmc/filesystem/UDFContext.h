@@ -88,6 +88,7 @@ public:
   CUDFMount(CUDFMount&&) noexcept = default;
   CUDFMount& operator=(CUDFMount&&) noexcept = default;
 
+  bool CanCacheMvc() const { return m_context && m_context->m_blockInput.CanCacheMvc(); }
   uint64_t StartMvc(const std::string& base,
                     const std::string& dependent,
                     uint64_t duration90k,

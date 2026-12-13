@@ -223,10 +223,14 @@ uint64_t CUDFMount::StartMvc(const std::string& base,
   const int64_t bytes = udfread_file_size(ssif.get());
   const int64_t mainBytes = udfread_file_size(main.get());
   const int64_t subBytes = udfread_file_size(sub.get());
-  constexpr int64_t MIN_STREAM = 4 * 1024 * 1024;
-  if (mainBytes <= MIN_STREAM || subBytes <= MIN_STREAM || bytes <= mainBytes ||
+  constexpr auto MIN_STREAM = CUDFBlockInput::STREAM_CHANNEL_MIN_SIZE;
+  const bool small = mainBytes <= MIN_STREAM && subBytes <= MIN_STREAM;
+  if (mainBytes <= 0 || subBytes <= 0 || bytes <= mainBytes ||
       bytes - mainBytes != subBytes || bytes % UDF_BLOCK_SIZE != 0 ||
       bytes / UDF_BLOCK_SIZE > UINT32_MAX)
+    return 0;
+  if ((mainBytes <= MIN_STREAM || subBytes <= MIN_STREAM) &&
+      !(small && m_context->m_blockInput.CanReuseMvcSource()))
     return 0;
 
   const uint32_t mainLba = udfread_file_lba(main.get(), 0);
@@ -237,13 +241,27 @@ uint64_t CUDFMount::StartMvc(const std::string& base,
       bytes / UDF_BLOCK_SIZE > UINT32_MAX - first)
     return 0;
 
-  // Confirm a switch to the other view and back. A concatenation of two
-  // complete files would otherwise qualify as an interleaved stream.
+  // A short intro can consist of just one extent per view. Verify both
+  // complete mappings before borrowing any blocks from the metadata path.
   UDFFILE* leading = first == subLba ? sub.get() : main.get();
   const uint32_t gap = second - first;
-  if (gap >= udfread_file_size(leading) / UDF_BLOCK_SIZE ||
-      udfread_file_lba(leading, gap - 1) != second - 1 ||
-      udfread_file_lba(leading, gap) <= second || udfread_file_lba(ssif.get(), gap) != second)
+  if (small)
+  {
+    UDFFILE* trailing = first == subLba ? main.get() : sub.get();
+    if (udfread_file_size(leading) != static_cast<int64_t>(gap) * UDF_BLOCK_SIZE)
+      return 0;
+    for (uint32_t i = 0; i < bytes / UDF_BLOCK_SIZE; ++i)
+    {
+      const auto view = i < gap ? udfread_file_lba(leading, i)
+                                : udfread_file_lba(trailing, i - gap);
+      if (view != first + i || udfread_file_lba(ssif.get(), i) != view)
+        return 0;
+    }
+  }
+  // A large pair must switch to the other view and back.
+  else if (gap >= udfread_file_size(leading) / UDF_BLOCK_SIZE ||
+           udfread_file_lba(leading, gap - 1) != second - 1 ||
+           udfread_file_lba(leading, gap) <= second || udfread_file_lba(ssif.get(), gap) != second)
     return 0;
 
   const int64_t start = static_cast<int64_t>(first) * UDF_BLOCK_SIZE;
