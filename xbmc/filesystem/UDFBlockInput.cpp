@@ -59,8 +59,6 @@ static_assert(PREFETCH_AHEAD_MAX_PAGES < MAX_COLD_PAGES);
 // Distinct sentinel indicating the dedicated streaming handle could not be opened (e.g. a server
 // enforcing single-connection limits), instructing Read() to fall back seamlessly to Channel 1.
 constexpr int STREAM_OPEN_UNAVAILABLE{-2};
-constexpr uint32_t MAX_SHORT_PAIR_BLOCKS =
-    2 * CUDFBlockInput::STREAM_CHANNEL_MIN_SIZE / UDF_BLOCK_SIZE;
 
 thread_local int g_streamReadDepth{0};
 
@@ -148,9 +146,12 @@ bool CUDFBlockInput::CanCacheMvc() const
   if (m_bi->supportsReadRange)
     return m_bi->enableBackgroundPrefetch && XFILE::CFile::ShouldCacheMedia(m_bi->filePath);
 
-  // Only mode 4 suppresses automatic mount caches on both views. Never
-  // layer a third reader on top of two independently cached local views.
-  return XFILE::CFile::GetBufferMode() == XFILE::CACHE_BUFFER_MODE_NETWORK && CanReuseMvcSource();
+  // Both views use READ_NO_CACHE when a mounted ISO opts in. Keep mode 1
+  // disk caches when the shared window cannot use memory.
+  const int mode = XFILE::CFile::GetBufferMode();
+  return (mode == XFILE::CACHE_BUFFER_MODE_NETWORK ||
+          (mode == XFILE::CACHE_BUFFER_MODE_ALL && XFILE::CFileCache::WindowHistory() > 0)) &&
+         CanReuseMvcSource();
 }
 
 bool CUDFBlockInput::CanReuseMvcSource() const
@@ -180,12 +181,14 @@ uint64_t CUDFBlockInput::StartMvc(int64_t start,
   mvc->rate = rate;
   mvc->validate = std::move(validate);
   mvc->abort = std::move(abort);
-  if (m_bi->mvc)
-    m_bi->mvc->CloseWindow(*m_bi);
-  const bool small = mvc->mode == XFILE::CFileCache::WindowMode::REUSABLE &&
-                     end - start <= MAX_SHORT_PAIR_BLOCKS * UDF_BLOCK_SIZE;
-  m_bi->shortMvcLba = small ? static_cast<uint32_t>(start / UDF_BLOCK_SIZE) : 0;
+  m_bi->ResetMvc();
   m_bi->mvc = std::move(mvc);
+  if (m_bi->mvc->mode == XFILE::CFileCache::WindowMode::REUSABLE &&
+      end - start <= 2 * STREAM_CHANNEL_MIN_SIZE)
+  {
+    m_bi->shortMvcRange.store({static_cast<uint32_t>(start / UDF_BLOCK_SIZE),
+                               static_cast<uint32_t>(end / UDF_BLOCK_SIZE)});
+  }
   return ++m_bi->mvcGeneration;
 }
 
@@ -207,13 +210,16 @@ void CUDFBlockInput::StopMvc(uint64_t token)
   {
     std::lock_guard lock(m_bi->streamLock);
     if (token == m_bi->mvcGeneration)
-    {
-      m_bi->shortMvcLba = 0;
-      if (m_bi->mvc)
-        m_bi->mvc->CloseWindow(*m_bi);
-      m_bi->mvc.reset();
-    }
+      m_bi->ResetMvc();
   }
+}
+
+void CUDFBlockInput::UDF_BI::ResetMvc()
+{
+  shortMvcRange.store({});
+  if (mvc)
+    mvc->CloseWindow(*this);
+  mvc.reset();
 }
 
 CUDFBlockInput::UDF_BI::~UDF_BI()
@@ -250,7 +256,7 @@ int CUDFBlockInput::Close(udfread_block_input* bi)
   // Consistent lock ordering: streamLock, then ioLock -> cacheLock
   {
     std::lock_guard streamLock(m_bi->streamLock);
-    m_bi->mvc.reset();
+    m_bi->ResetMvc();
     if (m_bi->streamFp)
     {
       m_bi->streamFp->Close();
@@ -861,7 +867,7 @@ int CUDFBlockInput::ReadStream(UDF_BI& bi, uint32_t lba, void* buf, uint32_t blo
                 want <= static_cast<uint64_t>(bi.mvc->end - offset);
   // The short-clip hint can race a playlist change. Check the actual bounds
   // under the lock before diverting a read from the metadata page cache.
-  if (!IsStreamRead() && (!paired || !bi.shortMvcLba))
+  if (!IsStreamRead() && (!paired || !bi.shortMvcRange.load().Contains(lba, blocks)))
     return STREAM_OPEN_UNAVAILABLE;
   if (paired && bi.mvc->Aborted())
     return -1;
@@ -890,7 +896,7 @@ int CUDFBlockInput::ReadStream(UDF_BI& bi, uint32_t lba, void* buf, uint32_t blo
     {
       // Avoid repeatedly allocating a cache that cannot span this layout.
       CLog::Log(LOGDEBUG, "MVC cache fallback after repeated local misses");
-      bi.mvc.reset();
+      bi.ResetMvc();
       paired = false;
     }
   }
@@ -1062,7 +1068,7 @@ int CUDFBlockInput::ReadStream(UDF_BI& bi, uint32_t lba, void* buf, uint32_t blo
         {
           CLog::Log(LOGDEBUG, "MVC cache fallback after failed start, I/O failures={}",
                     mvc.startFailures);
-          bi.mvc.reset();
+          bi.ResetMvc();
         }
         paired = false;
         if (result == WindowResult::IO_ERROR)
@@ -1072,7 +1078,7 @@ int CUDFBlockInput::ReadStream(UDF_BI& bi, uint32_t lba, void* buf, uint32_t blo
       }
       else
       {
-        bi.mvc.reset();
+        bi.ResetMvc();
         paired = false;
       }
 
@@ -1115,9 +1121,8 @@ int CUDFBlockInput::Read(
   if (!m_bi || !m_bi->fp || blocks == 0)
     return -1;
 
-  const uint32_t first = m_bi->shortMvcLba.load();
-  const bool shortPair = first && lba >= first && lba - first < MAX_SHORT_PAIR_BLOCKS;
-  if ((IsStreamRead() || shortPair) && m_bi->allowStreamChannel.load(std::memory_order_relaxed))
+  if ((IsStreamRead() || m_bi->shortMvcRange.load().Contains(lba, blocks)) &&
+      m_bi->allowStreamChannel.load(std::memory_order_relaxed))
   {
     const int rc = ReadStream(*m_bi, lba, buf, blocks);
     if (rc != STREAM_OPEN_UNAVAILABLE)

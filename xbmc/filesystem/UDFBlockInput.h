@@ -127,6 +127,7 @@ private:
   {
     ~UDF_BI();
     void StopPrefetch();
+    void ResetMvc(); // Caller holds streamLock.
 
     struct udfread_block_input bi{};
     std::string filePath;
@@ -185,8 +186,19 @@ private:
     int64_t streamPos{-1};
     bool streamEverOpened{false};
     uint64_t mvcGeneration{0};
-    // Nonzero only for a verified short MVC pair normally served as metadata.
-    std::atomic<uint32_t> shortMvcLba{0};
+    // Publish both bounds together so metadata reads can skip streamLock
+    // even while the player switches between short MVC clips.
+    struct ShortMvcRange
+    {
+      uint32_t first;
+      uint32_t end;
+
+      bool Contains(uint32_t lba, uint32_t blocks) const
+      {
+        return lba >= first && lba < end && blocks <= end - lba;
+      }
+    };
+    std::atomic<ShortMvcRange> shortMvcRange{{0, 0}};
     std::unique_ptr<MvcStream> mvc;
   };
 
