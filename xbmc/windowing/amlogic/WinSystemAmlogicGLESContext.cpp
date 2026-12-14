@@ -149,7 +149,11 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
 {
   RESOLUTION_INFO current_resolution;
   current_resolution.iWidth = current_resolution.iHeight = 0;
-  const RENDER_STEREO_MODE stereo_mode = GetHdmiStereoMode();
+  auto stereo_mode = GetHdmiStereoMode();
+  // The desktop can be restored before the player clears the 3D request.
+  if (stereo_mode == RENDER_STEREO_MODE_HARDWAREBASED &&
+      !(res.dwFlags & D3DPRESENTFLAG_MODE3DFP))
+    stereo_mode = RENDER_STEREO_MODE_OFF;
 
   // check for frac_rate_policy change
   int fractional_rate = (res.fRefreshRate == floor(res.fRefreshRate)) ? 0 : 1;

@@ -134,6 +134,13 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
        "[WHITELIST] Searching the whitelist for: width: {}, height: {}, fps: {:0.3f}, 3D: {}:(0x{:x}), stereo mode: {:d}",
        width, height, fps, is3D ? "true" : "false", dwFlags, stereo_mode);
 
+  // Allow for macroblock padding, e.g. 1088 encoded lines for 1080p.
+  const auto matchesSize = [width, height](const RESOLUTION_INFO& info)
+  {
+    return (height == info.iScreenHeight && width <= info.iScreenWidth + 8) ||
+           (width == info.iScreenWidth && height <= info.iScreenHeight + 32);
+  };
+
   if (noWhiteList)
   {
     CLog::Log(LOGDEBUG,
@@ -145,9 +152,12 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
     for (const auto& c : candidates)
     {
       info = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(c);
-      if (((info.iScreenWidth >= desktop_info.iScreenWidth) ||
+      // Permit 1080p frame packing on a 4K desktop without adding smaller fallback modes.
+      const bool matchingFramePacking =
+          (dwFlags & D3DPRESENTFLAG_MODE3DFP) != 0 && matchesSize(info);
+      if ((matchingFramePacking || info.iScreenWidth >= desktop_info.iScreenWidth ||
            (info.iScreenHeight >= curr.iScreenHeight && info.iScreenWidth >= curr.iScreenWidth)) &&
-           (info.dwFlags & dwFlags) == dwFlags)
+          (info.dwFlags & dwFlags) == dwFlags)
       {
         resString = CDisplaySettings::GetInstance().GetStringFromRes(c);
         indexList.emplace_back(resString);
@@ -167,10 +177,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
     const RESOLUTION_INFO info = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(i);
 
     // allow resolutions that are exact and have the correct refresh rate
-    // allow macroblock alignment / padding errors (e.g. 1080 mod16 == 8)
-    if (((height == info.iScreenHeight && width <= info.iScreenWidth + 8) ||
-         (width == info.iScreenWidth && height <= info.iScreenHeight + 32)) &&
-        (info.dwFlags & dwFlags) == dwFlags &&
+    if (matchesSize(info) && (info.dwFlags & dwFlags) == dwFlags &&
         MathUtils::FloatEquals(info.fRefreshRate, fps, 0.01f))
     {
       CLog::Log(LOGDEBUG,
@@ -206,10 +213,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
       const RESOLUTION_INFO info = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(i);
 
       // allow resolutions that are exact and have double the refresh rate
-      // allow macroblock alignment / padding errors (e.g. 1080 mod16 == 8)
-      if (((height == info.iScreenHeight && width <= info.iScreenWidth + 8) ||
-           (width == info.iScreenWidth && height <= info.iScreenHeight + 32)) &&
-          (info.dwFlags & dwFlags) == dwFlags &&
+      if (matchesSize(info) && (info.dwFlags & dwFlags) == dwFlags &&
           MathUtils::FloatEquals(info.fRefreshRate, fps * 2, 0.01f))
       {
         CLog::Log(LOGDEBUG,
@@ -247,10 +251,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
       const RESOLUTION_INFO info = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(i);
 
       // allow resolutions that are exact and have 2.5 times the refresh rate
-      // allow macroblock alignment / padding errors (e.g. 1080 mod16 == 8)
-      if (((height == info.iScreenHeight && width <= info.iScreenWidth + 8) ||
-           (width == info.iScreenWidth && height <= info.iScreenHeight + 32)) &&
-          (info.dwFlags & dwFlags) == dwFlags &&
+      if (matchesSize(info) && (info.dwFlags & dwFlags) == dwFlags &&
           MathUtils::FloatEquals(info.fRefreshRate, fps * 2.5f, 0.01f))
       {
         CLog::Log(
@@ -426,10 +427,7 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
       const RESOLUTION_INFO info = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(i);
 
       // allow resolutions that are exact and have the correct refresh rate
-      // allow macroblock alignment / padding errors (e.g. 1080 mod16 == 8)
-      if (((height == info.iScreenHeight && width <= info.iScreenWidth + 8) ||
-           (width == info.iScreenWidth && height <= info.iScreenHeight + 32)) &&
-          (info.dwFlags & dwFlags) == dwFlags &&
+      if (matchesSize(info) && (info.dwFlags & dwFlags) == dwFlags &&
           MathUtils::FloatEquals(info.fRefreshRate, curr.fRefreshRate, 0.01f))
       {
         CLog::Log(LOGDEBUG,
