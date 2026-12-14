@@ -400,6 +400,28 @@ void CStereoscopicsManager::OnSettingChanged(const std::shared_ptr<const CSettin
 
   if (settingId == CSettings::SETTING_VIDEOSCREEN_STEREOSCOPICMODE)
   {
+    const auto messenger = CServiceBroker::GetAppMessenger();
+    if (!messenger)
+      return;
+
+    if (!messenger->IsProcessThread())
+    {
+      // The writer holds the setting lock. A synchronous resolution change would wait for
+      // the GUI, which can read the same setting. Apply the latest value on the GUI thread.
+      static KODI::MESSAGING::ThreadMessageCallback apply{
+          [](void*)
+          {
+            if (auto* gui = CServiceBroker::GetGUI(); gui && CServiceBroker::GetWinSystem())
+            {
+              auto& manager = gui->GetStereoscopicsManager();
+              manager.ApplyStereoMode(manager.GetStereoMode());
+            }
+          },
+          nullptr};
+      messenger->PostMsg(TMSG_CALLBACK, -1, -1, &apply);
+      return;
+    }
+
     RENDER_STEREO_MODE mode = GetStereoMode();
     CLog::Log(LOGDEBUG, "StereoscopicsManager: stereo mode setting changed to {}",
               ConvertGuiStereoModeToString(mode));
